@@ -529,6 +529,7 @@ const vi = {
   'model.providers': 'Nhà cung cấp',
   'model.relays': 'Đặc biệt cảm ơn: Trạm vận chuyển',
   'model.noUsageData': 'Không sử dụng dữ liệu có sẵn',
+  'model.reauth': 'Xác thực lại',
   'model.accessKey': 'Chìa khóa Access',
   'model.akSkRequired': 'Access Key cần thiết',
   'model.akSkAccessKey': 'Chìa khóa Access',

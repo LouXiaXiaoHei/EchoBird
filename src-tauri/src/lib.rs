@@ -1104,6 +1104,8 @@ pub fn run() {
                 model_commands::finish_connection_test_batch,
                 model_commands::is_key_destroyed,
                 model_commands::query_model_usage,
+                model_commands::volc_sso_login,
+                model_commands::check_volc_sso,
                 model_commands::save_volc_aksk,
                 model_commands::has_volc_aksk,
                 model_commands::clear_volc_aksk,

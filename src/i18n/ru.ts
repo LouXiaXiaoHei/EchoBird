@@ -540,6 +540,7 @@ const ru = {
   'model.providers': 'Провайдеры',
   'model.relays': 'Особые благодарности: Релейные станции',
   'model.noUsageData': 'Никаких доступных данных использования',
+  'model.reauth': 'Повторная проверка',
   'model.accessKey': 'Доступный ключ',
   'model.akSkRequired': 'Доступный ключ необходим',
   'model.akSkAccessKey': 'Доступный ключ',

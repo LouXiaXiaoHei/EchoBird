@@ -55,6 +55,9 @@ export interface ModelNexusCtx {
   // Volcengine AK/SK (per-model: one account per model)
   volcAkSkMissingIds: Set<string>;
   saveVolcAksk: (internalId: string, accessKey: string, secretKey: string) => Promise<void>;
+  // Volcengine SSO fallback (when a model has no AK/SK yet)
+  volcSsoExpiredIds: Set<string>;
+  volcSsoLogin: (internalId: string) => Promise<void>;
   // Connection tests
   isTesting: boolean;
   modelLatencies: Record<string, number>;

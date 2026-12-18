@@ -135,6 +135,16 @@ export async function queryModelUsage(internalId: string): Promise<UsageResult> 
   return invoke('query_model_usage', { internalId });
 }
 
+/** Run the Volcengine SSO browser login (arkcli) and refresh its default profile. */
+export async function volcSsoLogin(): Promise<boolean> {
+  return invoke('volc_sso_login');
+}
+
+/** Whether the Volcengine SSO login is present and not expired. */
+export async function checkVolcSso(): Promise<boolean> {
+  return invoke('check_volc_sso');
+}
+
 export function hasZenMuxUsageKey(internalId: string): Promise<boolean> {
   return invoke('has_zenmux_usage_key', { internalId });
 }

@@ -510,6 +510,12 @@ pub(crate) fn parse_f64(value: &serde_json::Value) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+/// Build an `arkcli` command with Windows console suppression shared by all
+/// background subprocesses.
+pub(crate) fn arkcli_command() -> std::process::Command {
+    crate::utils::process::command("arkcli")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

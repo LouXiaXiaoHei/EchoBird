@@ -1,7 +1,7 @@
 // ModelCard component
 
 import React from 'react';
-import { KeyRound, Pencil, RefreshCw, Trash2 } from 'lucide-react';
+import { KeyRound, Pencil, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
 import { useBrandColour } from '../../utils/brandColour';
 import '../brandCards.css';
 import './ModelCard.css';
@@ -157,6 +157,8 @@ export interface ModelCardProps {
   isRefreshingUsage?: boolean; // usage refresh in progress
   onAccessKey?: () => void; // open the usage access modal (Volcengine AK/SK, Zhipu team)
   akSkMissing?: boolean; // AK/SK not yet configured -> show hint
+  volcSsoExpired?: boolean; // Volcengine arkcli SSO login expired -> show re-auth action
+  onReauth?: () => void; // re-run the Volcengine SSO login
   dragHandle?: React.ReactNode;
 }
 
@@ -187,6 +189,8 @@ export const ModelCard = React.memo(
     isRefreshingUsage = false,
     onAccessKey,
     akSkMissing,
+    volcSsoExpired,
+    onReauth,
     dragHandle,
   }: ModelCardProps) => {
     const confirm = useConfirm();
@@ -265,8 +269,20 @@ export const ModelCard = React.memo(
           <div className="h-7 min-w-0 flex-1 truncate text-base font-bold leading-7">
             {name || <span className="invisible">-</span>}
           </div>
-          {(onAccessKey || onRefresh || onEdit || onDelete) && (
+          {(onAccessKey || (volcSsoExpired && onReauth) || onRefresh || onEdit || onDelete) && (
             <div className="brand-card-actions">
+              {volcSsoExpired && onReauth && (
+                <button
+                  type="button"
+                  aria-label={t('model.reauth')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onReauth();
+                  }}
+                >
+                  <ShieldAlert size={14} aria-hidden="true" />
+                </button>
+              )}
               {onAccessKey && (
                 <button
                   type="button"
@@ -456,6 +472,7 @@ export const ModelCard = React.memo(
       'isPinging',
       'isRefreshingUsage',
       'akSkMissing',
+      'volcSsoExpired',
       'dragHandle',
     ];
     const p = prev as unknown as Record<string, unknown>;
@@ -466,7 +483,7 @@ export const ModelCard = React.memo(
     // Compare usageData (shallow)
     if (p.usageData !== n.usageData) return false;
     // An action shows only while its callback is given.
-    for (const k of ['onEdit', 'onDelete', 'onRefresh', 'onAccessKey'] as const) {
+    for (const k of ['onEdit', 'onDelete', 'onRefresh', 'onAccessKey', 'onReauth'] as const) {
       if (!prev[k] !== !next[k]) return false;
     }
     return true;

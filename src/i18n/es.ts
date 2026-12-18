@@ -549,6 +549,7 @@ const es = {
   'model.providers': 'proveedores',
   'model.relays': 'Gracias especial: Estaciones de reloj',
   'model.noUsageData': 'No hay datos de uso disponibles',
+  'model.reauth': 'Reautenticar',
   'model.accessKey': 'Acceso clave',
   'model.akSkRequired': 'La clave de acceso requerida',
   'model.akSkAccessKey': 'Acceso clave',

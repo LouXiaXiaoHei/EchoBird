@@ -518,6 +518,7 @@ const ko = {
   'model.providers': '공급자',
   'model.relays': '특별 감사: 리얼리티 스테이션',
   'model.noUsageData': '사용 데이터가 없음',
+  'model.reauth': '재인증',
   'model.accessKey': '액세스 키',
   'model.akSkRequired': '필요한 액세스 키',
   'model.akSkAccessKey': '액세스 키',

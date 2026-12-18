@@ -138,6 +138,8 @@ export function ModelNexusMain() {
     refreshSingleUsage,
     refreshingUsageIds,
     volcAkSkMissingIds,
+    volcSsoExpiredIds,
+    volcSsoLogin,
   } = useModelNexus();
 
   // Drag-reorder: pointer (5px activation so plain clicks pass through) +
@@ -224,6 +226,12 @@ export function ModelNexusMain() {
                 : undefined
         }
         akSkMissing={volcAkSkMissingIds.has(model.internalId)}
+        volcSsoExpired={volcSsoExpiredIds.has(model.internalId)}
+        onReauth={
+          isVolcengineUrl(model.baseUrl, model.anthropicUrl)
+            ? () => volcSsoLogin(model.internalId)
+            : undefined
+        }
       />
     );
   };

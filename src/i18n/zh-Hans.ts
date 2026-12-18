@@ -532,6 +532,7 @@ const zhHans: Partial<Translations> = {
   'model.providers': '模型供应商',
   'model.relays': '特别鸣谢：中转站',
   'model.noUsageData': '暂无用量数据',
+  'model.reauth': '二次验证',
   'model.accessKey': '访问权限',
   'model.akSkRequired': '需要配置访问权限',
   'model.akSkAccessKey': 'Access Key',

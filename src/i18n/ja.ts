@@ -599,6 +599,7 @@ const ja: Partial<Translations> = {
   'model.relays': '特別謝辞：中継ステーション',
   'btn.refreshUsage': '使用量を更新',
   'model.noUsageData': '使用量データなし',
+  'model.reauth': '再認証',
   'model.accessKey': 'アクセス権',
   'model.akSkRequired': 'アクセス権の設定が必要です',
   'model.akSkAccessKey': 'Access Key',

@@ -87,6 +87,7 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
   // Volcengine AK/SK (per-model: one account per model)
   const { showToast } = useToast();
   const [volcAkSkMissingIds, setVolcAkSkMissingIds] = useState<Set<string>>(new Set());
+  const [volcSsoExpiredIds, setVolcSsoExpiredIds] = useState<Set<string>>(new Set());
   const [volcAkSkModelId, setVolcAkSkModelId] = useState<string | null>(null);
   const [zhipuTeamModal, setZhipuTeamModal] = useState<{
     modelId: string;
@@ -398,6 +399,22 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
       if (revision !== (usageAccessRevision.current[modelId] ?? 0)) return;
       if (result.error === 'VOLC_AKSK_REQUIRED') {
         setVolcAkSkMissingIds((prev) => new Set(prev).add(model.internalId));
+        setVolcSsoExpiredIds((prev) => {
+          if (!prev.has(model.internalId)) return prev;
+          const next = new Set(prev);
+          next.delete(model.internalId);
+          return next;
+        });
+        return;
+      }
+      if (result.error === 'SSO_EXPIRED' || result.error === 'ARKCLI_NOT_FOUND') {
+        setVolcSsoExpiredIds((prev) => new Set(prev).add(model.internalId));
+        setVolcAkSkMissingIds((prev) => {
+          if (!prev.has(model.internalId)) return prev;
+          const next = new Set(prev);
+          next.delete(model.internalId);
+          return next;
+        });
         return;
       }
       if (result.success && result.data) {
@@ -407,6 +424,12 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
           [model.internalId]: data,
         }));
         setVolcAkSkMissingIds((prev) => {
+          if (!prev.has(model.internalId)) return prev;
+          const next = new Set(prev);
+          next.delete(model.internalId);
+          return next;
+        });
+        setVolcSsoExpiredIds((prev) => {
           if (!prev.has(model.internalId)) return prev;
           const next = new Set(prev);
           next.delete(model.internalId);
@@ -465,6 +488,27 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
+  // Re-run the Volcengine SSO browser login, then refresh the requesting card.
+  const volcSsoLogin = async (internalId: string) => {
+    try {
+      const ok = await api.volcSsoLogin();
+      if (!ok) {
+        showToast('error', t('model.quota.accessFailed'));
+        return;
+      }
+      await api.checkVolcSso();
+      setVolcSsoExpiredIds((prev) => {
+        if (!prev.has(internalId)) return prev;
+        const next = new Set(prev);
+        next.delete(internalId);
+        return next;
+      });
+      await refreshSingleUsage(internalId);
+    } catch (e) {
+      showToast('error', typeof e === 'string' ? e : String(e));
+    }
+  };
+
   const saveZenMuxUsage = async (modelId: string, key: string | null) => {
     try {
       await api.saveZenMuxUsageKey(modelId, key);
@@ -489,6 +533,8 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
         setModelUsageData,
         volcAkSkMissingIds,
         saveVolcAksk,
+        volcSsoExpiredIds,
+        volcSsoLogin,
         isTesting,
         modelLatencies,
         pingingModelIds,

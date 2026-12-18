@@ -538,6 +538,7 @@ const pt = {
   'model.providers': 'Provedores',
   'model.relays': 'Obrigado especial: Estações de Recolhimento',
   'model.noUsageData': 'Não há dados de utilização disponíveis',
+  'model.reauth': 'Reautenticar',
   'model.accessKey': 'A chave de acesso',
   'model.akSkRequired': 'A chave de acesso necessária',
   'model.akSkAccessKey': 'A chave de acesso',

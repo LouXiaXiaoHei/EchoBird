@@ -550,6 +550,7 @@ const fr = {
   'model.providers': 'Fournisseurs',
   'model.relays': 'Merci spécial : station de récupération',
   'model.noUsageData': "Pas de données d'utilisation disponibles",
+  'model.reauth': 'Réauthentifier',
   'model.accessKey': 'Clé d’accès',
   'model.akSkRequired': "La clé d'accès requise",
   'model.akSkAccessKey': 'Clé d’accès',

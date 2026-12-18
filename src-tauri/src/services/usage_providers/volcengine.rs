@@ -5,7 +5,8 @@
 //! HannibalWangLecter/volcengine-coding-plan-monitor.
 //!
 //! AK/SK are stored AES-encrypted in `~/.echobird/volc_aksk.json`. If absent,
-//! `query_usage` returns `error: "VOLC_AKSK_REQUIRED"` so the frontend shows
+//! `query_usage` falls back to the `arkcli` SSO balance command; when arkcli is
+//! unavailable it returns `error: "VOLC_AKSK_REQUIRED"` so the frontend shows
 //! the [访问权限] button to collect them.
 //!
 //! Caveat (per the upstream repo): the AK/SK API may not expose the full
@@ -357,6 +358,118 @@ fn coding_region(base_url: &str) -> Option<&'static str> {
     .then_some("cn-beijing")
 }
 
+/// Query quota through the `arkcli` CLI using the user's Volcengine SSO login.
+/// This keeps the older SSO flow as a fallback for models without stored
+/// AK/SK; the frontend shows the re-auth action when SSO has expired.
+async fn query_sso_usage() -> Result<UsageResult, String> {
+    let output = crate::utils::process::async_command("arkcli")
+        .args(["usage", "balance", "--type", "plan", "--format", "json"])
+        .output()
+        .await;
+    let output = match output {
+        Ok(output) => output,
+        // No arkcli on this machine: keep the AK/SK prompt that the main flow
+        // already exposes for Volcengine models.
+        Err(_) => {
+            return Ok(UsageResult {
+                success: false,
+                data: None,
+                error: Some("VOLC_AKSK_REQUIRED".to_string()),
+                unsupported: false,
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout} {stderr}");
+    if combined.contains("SSO STS")
+        || combined.contains("sso_expired")
+        || combined.contains("NotLogin")
+        || combined.contains("requires Volc SSO")
+    {
+        return Ok(UsageResult {
+            success: false,
+            data: None,
+            error: Some("SSO_EXPIRED".to_string()),
+            unsupported: false,
+        });
+    }
+    if !output.status.success() {
+        return Ok(UsageResult {
+            success: false,
+            data: None,
+            error: Some(format!("arkcli error: {}", stderr.trim())),
+            unsupported: false,
+        });
+    }
+
+    let body: serde_json::Value = match serde_json::from_str(&stdout) {
+        Ok(body) => body,
+        Err(error) => {
+            return Ok(UsageResult {
+                success: false,
+                data: None,
+                error: Some(format!("Failed to parse arkcli response: {error}")),
+                unsupported: false,
+            });
+        }
+    };
+    let Some(items) = body.get("items").and_then(|value| value.as_array()) else {
+        return Ok(UsageResult {
+            success: false,
+            data: None,
+            error: Some("No usage items".to_string()),
+            unsupported: false,
+        });
+    };
+
+    let mut quotas = Vec::new();
+    for item in items {
+        if item.get("error").is_some() {
+            continue;
+        }
+        let Some(periods) = item.get("periods").and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for period in periods {
+            let Some(percent) = period
+                .get("percent")
+                .and_then(parse_f64)
+                .filter(|value| (0.0..=100.0).contains(value))
+            else {
+                continue;
+            };
+            let label = period
+                .get("label")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let quota_period = normalize_level(label).map(|level| match level {
+                "session" => super::QuotaPeriod::FiveHour,
+                "weekly" => super::QuotaPeriod::Weekly,
+                _ => super::QuotaPeriod::Monthly,
+            });
+            let reset_at = period
+                .get("reset_at")
+                .and_then(|value| value.as_str())
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .map(|value| value.timestamp_millis())
+                .filter(|value| *value > 0)
+                .unwrap_or(0);
+            quotas.push(UsageQuota {
+                percentage: percent,
+                reset_at,
+                period: quota_period,
+                amounts: None,
+                balance: None,
+                balance_unit: None,
+                spent: false,
+            });
+        }
+    }
+    Ok(UsageResult::from_quotas(quotas))
+}
+
 impl VolcengineProvider {
     /// Query usage for a specific model using its own stored AK/SK (per-account).
     pub async fn query_usage_for_model(
@@ -366,12 +479,7 @@ impl VolcengineProvider {
     ) -> Result<UsageResult, String> {
         let region = coding_region(base_url).ok_or("Unsupported Volcengine CodingPlan endpoint")?;
         let Some((access_key, secret_key)) = read_creds(internal_id) else {
-            return Ok(UsageResult {
-                success: false,
-                data: None,
-                error: Some("VOLC_AKSK_REQUIRED".to_string()),
-                unsupported: false,
-            });
+            return query_sso_usage().await;
         };
         let body = serde_json::json!({ "ProjectName": PROJECT_NAME });
         Ok(

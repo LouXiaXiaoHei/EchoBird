@@ -560,6 +560,7 @@ const de = {
   'model.providers': 'Anbieter',
   'model.relays': 'Spezielle Dankbarkeit: Relay Stationen',
   'model.noUsageData': 'Keine verfügbaren Daten',
+  'model.reauth': 'Reauthentifizieren',
   'model.accessKey': 'Zugangsschlüssel',
   'model.akSkRequired': 'Zugangsschlüssel erforderlich',
   'model.akSkAccessKey': 'Zugangsschlüssel',

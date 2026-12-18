@@ -560,6 +560,7 @@ const en = {
   'model.providers': 'Providers',
   'model.relays': 'Special Thanks: Relay Stations',
   'model.noUsageData': 'No usage data available',
+  'model.reauth': 'RE-AUTH',
   'model.accessKey': 'Access Key',
   'model.akSkRequired': 'Access Key required',
   'model.akSkAccessKey': 'Access Key',
