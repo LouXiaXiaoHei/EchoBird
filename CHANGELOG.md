@@ -8,6 +8,17 @@ fork。与上游的整体差异见 [FORK.md](FORK.md)；这里按版本记录**�
 
 ---
 
+## 6.5.9-lxxh-preview.1 — 2026-12-18
+
+**同步上游最新改动，并兼容 CommandCode 会话 ID**
+
+- 同步 edison7009/EchoBird 的 `main` 与所有带独立提交的分支，保留 fork 的网络设置、
+  Command Code 供应商、OpenCode Go 会话头、用量查询、版本检查与本仓库发布流程。
+- 模型请求兼容 CommandCode 的新要求：发往 `commandcode.ai` 的请求统一携带
+  `CommandCode-Session-Id`。优先透传客户端会话头（含 `x-session-id`、`session-id`
+  等兼容头），客户端未提供时按首条用户消息派生稳定 ID；覆盖智能路由、账号代理、
+  Anthropic 代理、MUSECode 代理、Claude Desktop 本地转发与直接模型调用。
+
 ## 6.0.6-lxxh-preview.7 — 2026-10-28
 
 **按 Command Code CLI 的真实调用序列补上 org 作用域**
