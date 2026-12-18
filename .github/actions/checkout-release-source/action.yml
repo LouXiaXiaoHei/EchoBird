@@ -35,7 +35,7 @@ runs:
 
     - name: Checkout the public release tag
       if: inputs.check-only != 'true'
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         ref: refs/tags/${{ inputs.tag }}
         path: release-source
@@ -53,7 +53,7 @@ runs:
 
     - name: Checkout private desktop source
       if: steps.historical.outputs.public != 'true'
-      uses: actions/checkout@v6
+      uses: actions/checkout@v7
       with:
         repository: edison7009/EchoBird-secret-
         ref: ${{ inputs.commit || (inputs.check-only == 'true' && 'refs/heads/main') || format('refs/tags/{0}', inputs.tag) }}
