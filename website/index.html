@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-button-design="a">
+<html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
     <link rel="icon" type="image/png" href="assets/icon.png" />
@@ -7,16 +7,16 @@
     <meta name="robots" content="noindex" />
     <title>EchoBird · 编辑分栏</title>
     <link rel="stylesheet" href="page.css" />
-    <link rel="stylesheet" href="button-options.css" />
   </head>
-  <body class="b">
+  <body>
     <nav id="home">
       <div class="site-brand-area">
         <a class="brand" href="./"><img src="/brand/bird.png" alt="" />EchoBird</a>
       </div>
       <div class="navlinks">
-        <a class="docs-link" href="docs.html" data-i18n="nav.docs">文档</a
-        ><a class="optional" href="#usage-island" data-i18n="nav.explore">探索更多</a
+        <!--open-api-menu-start--><!--open-api-menu-end-->
+        <a class="docs-link" href="docs.html" data-i18n="nav.docs">文档</a>
+        <a class="optional" href="#usage-island" data-i18n="nav.explore">探索更多</a
         ><a
           class="optional"
           href="https://github.com/edison7009/EchoBird"
@@ -39,12 +39,12 @@
       <a href="#smart-access" data-i18n="section.smart">智能接入</a>
       <a href="#ai-assistant" data-i18n="section.assistant">AI 助手</a>
       <a href="#desktop-pets" data-i18n="section.pets">桌面宠物</a>
-      <a href="#download" data-i18n="nav.download">更多下载</a>
+      <a href="#download" data-i18n="section.download">更多下载</a>
     </div>
     <main>
       <section class="hero">
         <div class="herocopy">
-          <div class="eyebrow">EchoBird · All-in-one AI Assistant</div>
+          <p class="hero-simple" data-i18n="hero.simple">界面干净到 连我太奶都会用</p>
           <h1 class="hero-promise">
             <span data-i18n="hero.line1">所有 AI 工具</span
             ><span data-i18n="hero.line2">一个桌面就够</span>
@@ -87,35 +87,6 @@
               ></a
             >
           </div>
-          <div class="platforms" data-i18n="hero.history">
-            始于2026年1月 &nbsp; · &nbsp; Rust 重构于 2026.03 &nbsp; · &nbsp; 智能接入 2026.08
-          </div>
-          <a
-            class="hero-source"
-            href="https://github.com/edison7009/EchoBird"
-            target="_blank"
-            rel="noopener noreferrer"
-            dir="ltr"
-          >
-            <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" focusable="false">
-              <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.65 7.65 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-            </svg>
-            <span dir="auto" data-i18n="hero.source">来偷我们的创意和代码，当大佬（合法地）</span>
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path d="M15 3h6v6" />
-              <path d="M10 14 21 3" />
-              <path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5" />
-            </svg>
-          </a>
         </div>
         <figure class="visual live-demo">
           <div class="live-demo-stage">
@@ -127,6 +98,12 @@
               height="839"
             ></iframe>
           </div>
+          <figcaption class="live-demo-caption">
+            <div class="demo-name" id="hero-eyebrow">EchoBird · All-in-one AI Agent</div>
+            <p class="hero-history" data-i18n="hero.history">
+              <span>始于 2026.01</span><span>2026.03 Rust 重构</span><span>2026.08 智能接入</span>
+            </p>
+          </figcaption>
         </figure>
       </section>
       <section
@@ -382,7 +359,7 @@
           <div class="relay-grid">
             <a
               class="relay-card"
-              href="https://88api.ai/sign-up?aff=knFS"
+              href="https://88api.net/sign-up?aff=knFS"
               target="_blank"
               rel="noopener noreferrer sponsored"
             >
@@ -394,38 +371,26 @@
             </a>
             <a
               class="relay-card"
-              href="https://grooroute.pro/sign-up?aff=FWGVPMYENJQ8"
+              href="https://hubcore.cn"
               target="_blank"
               rel="noopener noreferrer sponsored"
             >
-              <img src="assets/relays/grooroute.png" width="44" height="44" alt="" loading="lazy" />
+              <img src="assets/relays/hubcore.svg" width="44" height="44" alt="" loading="lazy" />
               <div>
-                <h3>GrooRoute Pro</h3>
-                <p data-i18n="relay.groo">GPT-6.1 Sol、Claude Opus 5.5 等模型</p>
+                <h3>HubCore</h3>
+                <p data-i18n="relay.hubcore">GPT 0.08 倍率起，Claude 0.35 倍率起</p>
               </div>
             </a>
             <a
               class="relay-card"
-              href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"
+              href="https://chaselux.com/register?promo_code=ECHO-3ML85Y"
               target="_blank"
               rel="noopener noreferrer sponsored"
             >
-              <img src="assets/relays/sidrune.svg" width="44" height="44" alt="" loading="lazy" />
+              <img src="assets/relays/chaselux.png" width="44" height="44" alt="" loading="lazy" />
               <div>
-                <h3>Sidrune AI</h3>
-                <p data-i18n="relay.sidrune">Claude / GPT 多模型接入，注册即送$3试用金。CC Max约1.5折，GPT低至0.15折</p>
-              </div>
-            </a>
-            <a
-              class="relay-card"
-              href="https://echobird.ai/ccvibe/"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <img src="assets/relays/ccvibe.png" width="44" height="44" alt="" loading="lazy" />
-              <div>
-                <h3>CC Vibe</h3>
-                <p data-i18n="relay.ccvibe">Claude、GPT 等编程模型 API</p>
+                <h3>ChaseLux</h3>
+                <p data-i18n="relay.chaselux">Claude、GPT 等模型 API</p>
               </div>
             </a>
           </div>
@@ -605,12 +570,6 @@
                 rel="noopener noreferrer"
                 data-i18n="download.quark"
                 >夸克网盘</a
-              ><a
-                href="https://1842244417.share.123865.com/123pan/rqi0Td-5JhxH"
-                target="_blank"
-                rel="noopener noreferrer"
-                data-i18n="download.123"
-                >123云盘</a
               >
             </div>
           </div>

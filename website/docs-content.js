@@ -1,4 +1,6 @@
 // Product documentation. Keep user-facing explanations separate from internal research notes.
+import { modelImportIntegrationGuides } from './model-import-integrations.js';
+
 const section = (id, title, body) =>
   `<section aria-labelledby="${id}"><h2 id="${id}">${title}</h2>${body}</section>`;
 const steps = (items) =>
@@ -9,7 +11,117 @@ const note = (title, text) =>
 const table = (heads, rows) =>
   `<div class="doc-table" data-columns="${heads.length}"><table><thead><tr>${heads.map((h) => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${row.map((v) => `<td>${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 
-export const docsGroups = ['开始使用', '核心工作流', '桌面与扩展', '帮助与参考'];
+const modelImportTooltip = '在 EchoBird 一键导入：设置 → 通用 → 合作链接导入';
+const modelImportTooltipEnglish = 'Import in EchoBird: Settings → General → Import Partner Link';
+const modelImportExample = (label, tooltip, copied, failed) => `<pre><code>&lt;button type="button" id="copy-echobird"
+  title="${tooltip}"
+  aria-label="${label}"&gt;
+  &lt;svg width="16" height="16" viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" stroke-width="2" aria-hidden="true"&gt;
+    &lt;rect x="8" y="8" width="13" height="13" rx="2" /&gt;
+    &lt;path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1" /&gt;
+  &lt;/svg&gt;
+&lt;/button&gt;
+&lt;output id="echobird-copy-status"&gt;&lt;/output&gt;
+&lt;script type="module"&gt;
+  const params = new URLSearchParams({
+    name: 'Example Gateway',
+    modelId: 'example/model',
+    baseUrl: 'https://api.example.invalid/v1',
+    anthropicUrl: 'https://api.example.invalid/anthropic',
+    apiKey: 'demo-key',
+  });
+  const link = 'echobird://models/add?' + params.toString();
+
+  const copy = document.querySelector('#copy-echobird');
+  const status = document.querySelector('#echobird-copy-status');
+  copy.addEventListener('click', async () =&gt; {
+    try {
+      await navigator.clipboard.writeText(link);
+      status.textContent = '${copied}';
+    } catch {
+      status.textContent = '${failed}';
+    }
+  });
+&lt;/script&gt;</code></pre>`;
+
+export const modelImportEnglish = {
+  id: 'model-import',
+  title: 'Model Import for Providers',
+  summary: 'Add an Import to EchoBird copy icon to your dashboard so customers can quickly import their model settings.',
+  body: [
+    section(
+      'import-flow',
+      'How import works',
+      `<p>Model providers and gateways such as New API and Sub2API can place a copy icon next to each model with the tooltip “${modelImportTooltipEnglish}”. Users click it to copy the model link.</p>`
+    ),
+    section(
+      'link-fields',
+      'Link format and fields',
+      '<p>Start with <code>echobird://models/add?</code> and encode query parameters with <code>URLSearchParams</code>. Field names are case-sensitive. Supply both API addresses when your service offers both protocols. If your service offers one protocol, supply that address.</p>' +
+        table(
+          ['Field', 'Required', 'Value'],
+          [
+            ['<code>name</code>', 'Yes', 'Display name in the model list.'],
+            ['<code>modelId</code>', 'Yes', 'The exact model ID accepted by your API.'],
+            ['<code>baseUrl</code>', 'One or both', 'OpenAI-compatible base URL, e.g. https://api.example.invalid/v1.'],
+            ['<code>anthropicUrl</code>', 'One or both', 'Anthropic-compatible base URL, e.g. https://api.example.invalid/anthropic.'],
+            ['<code>apiKey</code>', 'Optional', 'The current user’s API key. Omit it for keyless endpoints or to let the user enter it.'],
+          ]
+        ) +
+        '<p>Addresses must use HTTP or HTTPS. Supply base URLs without embedded credentials, query parameters, or fragments.</p>'
+    ),
+    section(
+      'button-code',
+      'Button example',
+      '<p>Replace the sample model and API address with values from your service. On an HTTPS dashboard, generate the link with the signed-in user’s selected model and key.</p>' +
+        modelImportExample('Import to EchoBird', modelImportTooltipEnglish, 'Link copied', 'Copy failed') +
+        '<p>The sample fills both API address fields for <code>Example Gateway</code>, with model ID <code>example/model</code>. Use the sample addresses and key to verify the import and save flow.</p>' +
+        '<p>A link that includes a key should be treated as a credential. Keep it in the signed-in dashboard and out of public pages, analytics, and logs.</p>'
+    ),
+    section(
+      'gateway-integrations',
+      'New API and Sub2API setup',
+      modelImportIntegrationGuides('en', modelImportTooltipEnglish)
+    ),
+  ].join(''),
+};
+
+const applicationConnectorExample = `<pre><code>{
+  "version": 1,
+  "protocol": "openai",
+  "fields": {
+    "baseUrl": ["provider", "baseURL"],
+    "modelId": ["provider", "model"],
+    "apiKey": ["provider", "apiKey"]
+  }
+}</code></pre>`;
+
+export const applicationConnectorEnglish = {
+  id: 'application-connector',
+  title: 'Connect an App to Model Switching',
+  summary: 'Use a JSON connector to switch models in an installed application from EchoBird.',
+  body: [
+    section(
+      'connector-workflow',
+      'Connect an installed app',
+      steps([
+        'Open the app’s details, select <strong>Connect to model switching</strong> and send the prefilled phrase in the AI Assistant. Provide an official website, configuration docs or source repository if asked and you have a link.',
+        'If the assistant verifies support, reply to its confirmation question. When EchoBird finds the app’s configuration and completes the connection, the app appears under <strong>My apps</strong>.',
+        'Select a compatible model under My apps and use the existing switch or launch controls. To undo a switch, select <strong>Restore settings from before the switch</strong> and apply it.',
+      ])
+    ),
+    section(
+      'connector-format',
+      'Connector v1 format',
+      '<p>Select an existing JSON file up to 1 MiB that stores three separate string fields for the API base URL, model ID and key. Use <code>openai</code> for Chat Completions, <code>openai-responses</code> for the Responses API, or <code>anthropic</code> for the Messages API. Each path lists the exact object keys from the root to the field.</p>' +
+        applicationConnectorExample +
+        '<p>The example maps three fields inside <code>provider</code>. Supply field paths only. EchoBird gets the values from the model you select. Restore reverts mapped fields that still contain the values written by EchoBird and preserves later manual edits.</p>'
+    ),
+  ].join(''),
+};
+
+export const docsGroups = ['开始使用', '核心工作流', '桌面与扩展', '帮助与参考', '开放接口'];
 export const docsArticles = [
   {
     id: 'welcome',
@@ -652,44 +764,6 @@ export const docsArticles = [
     ].join(''),
   },
   {
-    id: 'plugins',
-    group: '桌面与扩展',
-    title: '插件',
-    summary: '发现和管理扩展，理解安装来源、权限与更新。',
-    body: [
-      section(
-        'plugin-entry',
-        '插件解决什么问题',
-        `<p>应用桌面顶部的插件页用于发现和管理扩展。插件可以提供应用入口、账号接入、外观或其他功能。它与安装一个第三方 AI 客户端不同：客户端是你使用的工具，插件是在 EchoBird 内补充受支持能力。</p>`
-      ),
-      section(
-        'plugin-find',
-        '从目录里找扩展',
-        steps([
-          '打开插件页，在目录与已安装内容之间查看你需要的扩展。',
-          '用搜索或分类缩小范围，例如应用、账号、外观、功能等。',
-          '需要时切换国际、国内或 CNB 来源。刷新失败时先检查所选来源，已安装列表与在线目录并非同一份数据。',
-          '选中扩展，阅读右侧名称、描述、来源、版本与权限，再按当前安装入口操作。',
-        ])
-      ),
-      section(
-        'plugin-import',
-        '从仓库或本地目录添加',
-        `<p>添加菜单提供仓库和本地目录入口。使用你确认来源的地址或扩展目录，等待候选扩展信息解析，再阅读权限并完成安装。不是任意文件夹都能成为有效插件。</p><p>账号插件涉及授权接入，模型请求权限可能让插件使用模型；剪贴板、配置、存储、命令或后台能力也各有用途。根据你要使用的功能核对权限，不要只看插件名字相似就安装。</p>`
-      ),
-      section(
-        'plugin-manage',
-        '启用、更新与卸载',
-        `<p>安装后根据插件提供的控制项启用和使用。右侧可以检查更新；若新版新增权限，需要重新确认。取消确认时，不等于已经完成更新。</p><p>卸载有确认流程。扩展移除之后，对应账号能力或界面入口可能不可用；保留下来的缓存展示不表示该服务仍能继续执行操作。遇到更新失败，先检查来源、网络和具体错误，再重试。</p>`
-      ),
-      section(
-        'plugin-account-use',
-        '想添加的账号服务不在列表里',
-        `<p>先检查该服务是否通过账号插件提供，以及插件是否已安装和启用。完成后回账号中心或对应工具页面查看。插件能增加接入方式，但不能绕过厂商登录、权限与套餐限制。</p>`
-      ),
-    ].join(''),
-  },
-  {
     id: 'news',
     group: '桌面与扩展',
     title: 'AI 资讯',
@@ -833,7 +907,7 @@ export const docsArticles = [
       section(
         'settings-language',
         '语言',
-        `<p>客户端提供 11 种界面语言，包括 English、简体中文、繁體中文、日本語、한국어、Español、Français、Deutsch、Português、Русский 和 Tiếng Việt。</p><p>首次启动且没有保存过语言时，EchoBird 从系统提供的首选语言中选择第一个受支持的语言，没有匹配时使用英语。你在「设置 → 语言」手动选择的语言会优先用于后续启动。模型 ID、服务商错误和第三方内容可能保留原始语言。</p>`
+        `<p>客户端提供 12 种界面语言，包括 English、简体中文、繁體中文、日本語、한국어、Español、Français、Deutsch、Português、Русский、Tiếng Việt 和 Türkçe。</p><p>首次启动且没有保存过语言时，EchoBird 从系统提供的首选语言中选择第一个受支持的语言，没有匹配时使用英语。你在「设置 → 语言」手动选择的语言会优先用于后续启动。模型 ID、服务商错误和第三方内容可能保留原始语言。</p>`
       ),
       section(
         'settings-optional',
@@ -998,6 +1072,181 @@ export const docsArticles = [
         'issue-help',
         '怎样更高效地反馈',
         `<p>记录系统与架构、EchoBird 版本、页面和工具名、已经执行的步骤、错误原文，以及你期望的结果。分享截图前隐藏账号与密钥。你可以通过 <a href="https://github.com/edison7009/EchoBird/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a> 或 <a href="mailto:hi@echobird.ai">hi@echobird.ai</a> 联系我们。</p>`
+      ),
+    ].join(''),
+  },
+  {
+    id: 'open-bridge',
+    group: '开放接口',
+    title: '读取和调用 EchoBird',
+    summary: 'OpenBridge：让本机的其他应用读取 EchoBird 的账号和模型列表，并调用 EchoBird 切换模型或账号。',
+    body: [
+      `<p class="doc-lead">OpenBridge 是 EchoBird 在本机提供的开放接口。终端、编辑器插件或你自己的脚本可以通过它读取某个工具在 EchoBird 里的账号和模型，并让 EchoBird 切换到其中一项，例如额度用完时自动换一个账号继续工作。切换仍由 EchoBird 完成，接入方不需要读写任何工具的配置文件。</p>`,
+      section(
+        'bridge-scope',
+        '它能做什么，不做什么',
+        list([
+          '<strong>能做：</strong>查询 EchoBird 是否在运行、列出某个工具的账号和模型（含套餐与额度）、切换到其中一项、让 EchoBird 打开该工具的面板。',
+          '<strong>不做：</strong>任何接口都不会返回密码、API Key、Token 等凭据；也不能新增、删除或修改账号和模型，这些仍在 EchoBird 里管理。',
+          '<strong>目前支持的工具：</strong><code>claudecode</code>（Claude Code）和 <code>codex</code>（Codex）。以 <code>/bridge/status</code> 返回的 <code>tools</code> 为准。',
+        ])
+      ),
+      section(
+        'bridge-connect',
+        '找到接口并通过鉴权',
+        `<p>EchoBird 运行时会写入一个连接文件，退出时删除：</p>` +
+          `<pre><code>~/.echobird/config/open-bridge.json
+（Windows：%USERPROFILE%\\.echobird\\config\\open-bridge.json）
+
+{
+  "bridgeVersion": 1,
+  "port": 53690,
+  "token": "随机生成的 64 位十六进制字符串",
+  "pid": 12345,
+  "echobirdVersion": "6.4.9"
+}</code></pre>` +
+          steps([
+            '读取连接文件。文件不存在，说明 EchoBird 没有运行；<code>pid</code> 对应的进程已退出，说明文件是残留的。',
+            '检查 <code>bridgeVersion</code>，只接入你支持的版本。',
+            '向 <code>http://127.0.0.1:{port}</code> 发请求，每个请求都带上请求头 <code>Authorization: Bearer {token}</code>。',
+            '不要缓存 token 或端口：EchoBird 每次启动都会生成新的 token，端口被占用时也会换一个。请求失败时重新读取连接文件。',
+          ])
+      ),
+      section(
+        'bridge-endpoints',
+        '接口列表',
+        table(
+          ['方法与路径', '作用', '成功时返回'],
+          [
+            ['<code>GET /bridge/status</code>', '确认可用，查看支持的工具', '<code>{"bridgeVersion":1,"echobirdVersion":"…","tools":["claudecode","codex"]}</code>'],
+            ['<code>GET /bridge/tools/{tool}/entries</code>', '列出该工具的账号和模型，按 EchoBird 中的顺序', '<code>{"entries":[条目…]}</code>'],
+            ['<code>POST /bridge/tools/{tool}/entries/{id}/activate</code>', '切换到某个账号或模型', '<code>{"ok":true,"entry":条目}</code>'],
+            ['<code>POST /bridge/tools/{tool}/open</code>', '显示 EchoBird 窗口并打开该工具的面板，例如引导用户登录', '<code>{"ok":true}</code>'],
+          ]
+        ) +
+          `<p>EchoBird 刚启动后的第一次列表请求会刷新各账号额度，可能需要二三十秒，建议把读取超时设为 45 秒左右；之后的请求通常很快。</p>`
+      ),
+      section(
+        'bridge-entry',
+        '条目字段',
+        table(
+          ['字段', '含义'],
+          [
+            ['<code>id</code>', '条目标识，形如 <code>account:…</code> 或 <code>model:…</code>，切换时原样放进路径（需 URL 编码）'],
+            ['<code>kind</code>', '<code>account</code>（官方账号）或 <code>model</code>（模型配置）'],
+            ['<code>label</code>', '显示名称，例如账号邮箱或模型名'],
+            ['<code>plan</code>', '套餐名称，没有时为 <code>null</code>'],
+            ['<code>active</code>', '是否是该工具当前正在使用的条目'],
+            ['<code>available</code>', '是否可以切换过去'],
+            ['<code>quota</code>', '额度信息，未知时为 <code>null</code>；<code>windows</code> 中每项有 <code>label</code>（如 5h、7d）、<code>usedPercent</code>（已用百分比 0–100）和 <code>resetAt</code>（重置时间，毫秒时间戳，可能为 <code>null</code>）'],
+          ]
+        )
+      ),
+      section(
+        'bridge-example',
+        '示例',
+        `<pre><code>PORT=$(jq -r .port ~/.echobird/config/open-bridge.json)
+TOKEN=$(jq -r .token ~/.echobird/config/open-bridge.json)
+
+# 列出 Claude Code 的账号和模型
+curl -s -H "Authorization: Bearer $TOKEN" \\
+  http://127.0.0.1:$PORT/bridge/tools/claudecode/entries
+
+# 切换到某一项（id 来自上一步，需 URL 编码）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \\
+  http://127.0.0.1:$PORT/bridge/tools/claudecode/entries/account%3A{账号ID}/activate</code></pre>`
+      ),
+      section(
+        'bridge-errors',
+        '错误处理',
+        `<p>出错时返回 <code>{"ok":false,"error":"错误码"}</code>：</p>` +
+          table(
+            ['错误码', 'HTTP 状态', '含义与建议'],
+            [
+              ['<code>unauthorized</code>', '401', 'token 缺失或已失效。重新读取连接文件。'],
+              ['<code>unsupportedTool</code>', '404', '该工具暂不支持。以 <code>/bridge/status</code> 的 <code>tools</code> 为准。'],
+              ['<code>toolNotInstalled</code>', '列表 409 / 切换 200', '这台电脑上没有安装该工具。'],
+              ['<code>entryNotFound</code>', '200', '条目已在 EchoBird 中被删除或改名。重新获取列表。'],
+              ['其他文字', '200 或 409', '来自 EchoBird 切换逻辑的说明，例如账号授权已过期，可直接展示给用户。'],
+            ]
+          ) +
+          `<p>切换接口即使失败也可能返回 200，请以响应里的 <code>ok</code> 判断结果。</p>`
+      ),
+      section(
+        'bridge-safety',
+        '安全与使用约定',
+        list([
+          '接口只监听 <code>127.0.0.1</code>，局域网和外网都无法访问；连接文件只有当前用户可读。',
+          '网页无法读取连接文件，拿不到 token，因此不能借浏览器操控 EchoBird。',
+          '切换会改变该工具全局的登录或模型，正在使用它的其他窗口也会受影响。请只在用户开启了相应功能、或明确操作时才切换，不要频繁轮询切换。',
+          '接口按 <code>bridgeVersion</code> 演进：同一版本内只会新增字段，不会改变已有字段的含义。',
+        ])
+      ),
+    ].join(''),
+  },
+  {
+    id: 'application-connector',
+    group: '开放接口',
+    title: '自定义应用接入模型切换',
+    summary: '用 JSON 连接器，让 EchoBird 为本机已安装的应用切换模型。',
+    body: [
+      section(
+        'connector-workflow',
+        '接入已安装的应用',
+        steps([
+          '在应用详情选择<strong>接入到模型切换</strong>，发送填入 AI 助手输入框的短语。助手询问时，可以提供官网、配置文档或源码仓库链接。',
+          '助手核实支持后会询问是否接入。回复确认后，由 EchoBird 查找应用配置并完成接入。成功后，应用会出现在<strong>「我的」</strong>。',
+          '在「我的」里选一个兼容模型，用底部按钮切换或启动。要撤销切换，选择<strong>恢复切换前的配置</strong>并应用。',
+        ])
+      ),
+      section(
+        'connector-format',
+        '连接器 v1 格式',
+        '<p>应用需要有一个不超过 1 MiB 的现有 JSON 配置文件，API 基础地址、模型 ID 和密钥分别保存为文本字段。Chat Completions 使用 <code>openai</code>，Responses API 使用 <code>openai-responses</code>，Messages API 使用 <code>anthropic</code>。路径数组逐项填写从根对象到字段的原始键名。</p>' +
+          applicationConnectorExample +
+          '<p>这个示例对应 <code>provider</code> 对象下的三个字段。草稿只填写字段路径，实际值由 EchoBird 从所选模型取得。恢复时只还原仍保留 EchoBird 写入值的字段，用户后来手动修改的字段会保留。</p>'
+      ),
+    ].join(''),
+  },
+  {
+    id: 'model-import',
+    group: '开放接口',
+    title: '模型商/中转站 快速导入',
+    summary: '在控制台添加「导入到 EchoBird」复制图标，让你的客户快速导入模型配置。',
+    body: [
+      section(
+        'import-flow',
+        '用户如何导入',
+        `<p>模型服务商和 New API、Sub2API 等中转站可以在模型旁放一个复制图标，悬停提示为「${modelImportTooltip}」。用户点击图标复制链接。</p>`
+      ),
+      section(
+        'link-fields',
+        '链接格式和字段',
+        '<p>链接以 <code>echobird://models/add?</code> 开头，用 <code>URLSearchParams</code> 编码查询参数。字段名区分大小写。服务同时支持 OpenAI 和 Anthropic 时，可在一条链接里带上两个地址。只支持一种协议时，填写对应的地址即可。</p>' +
+          table(
+            ['字段', '是否必填', '取值'],
+            [
+              ['<code>name</code>', '必填', '模型在列表中的显示名称。'],
+              ['<code>modelId</code>', '必填', '服务商 API 接受的准确模型 ID。'],
+              ['<code>baseUrl</code>', '至少一个地址', 'OpenAI 兼容基础地址，例如 https://api.example.invalid/v1。'],
+              ['<code>anthropicUrl</code>', '至少一个地址', 'Anthropic 兼容基础地址，例如 https://api.example.invalid/anthropic。'],
+              ['<code>apiKey</code>', '选填', '当前用户的 API Key。免密钥服务或需要用户手动填写时可省略。'],
+            ]
+          ) +
+          '<p>地址必须使用 HTTP 或 HTTPS。请传入基础地址，去掉内嵌凭据、查询参数和片段。</p>'
+      ),
+      section(
+        'button-code',
+        '按钮代码',
+        '<p>将示例中的模型和 API 地址替换为实际值。在 HTTPS 控制台使用当前登录用户选择的模型和密钥生成链接。</p>' +
+          modelImportExample('导入到 EchoBird', modelImportTooltip, '链接已复制', '复制失败') +
+          '<p>示例会为 <code>Example Gateway</code> 预填两个 API 地址和模型 ID <code>example/model</code>。可用示例地址和密钥验证导入和保存流程。</p>' +
+          '<p>含 API Key 的链接本身就是凭据。请只在用户登录后的控制台生成，避免将它放入公开页面、统计事件或日志。</p>'
+      ),
+      section(
+        'gateway-integrations',
+        'New API 和 Sub2API 接入',
+        modelImportIntegrationGuides('zh', modelImportTooltip)
       ),
     ].join(''),
   },

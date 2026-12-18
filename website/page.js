@@ -13,6 +13,32 @@ new ResizeObserver(([entry]) => {
   requestAnimationFrame(() => stage.style.setProperty('--demo-scale', width / 1309));
 }).observe(stage);
 
+// Headline sentences never wrap; long translations shrink to the column instead of overflowing.
+const heroTitle = document.querySelector('.hero-promise');
+const heroCopy = heroTitle?.parentElement;
+if (heroTitle && heroCopy) {
+  const fitHeroTitle = () => {
+    heroTitle.style.fontSize = '';
+    const lines = [...heroTitle.children];
+    if (!lines.length || getComputedStyle(lines[0]).whiteSpace !== 'nowrap') return;
+    const widest = Math.max(...lines.map((line) => line.scrollWidth));
+    const available = heroTitle.clientWidth;
+    if (widest <= available) return;
+    const size = parseFloat(getComputedStyle(heroTitle).fontSize);
+    heroTitle.style.fontSize = `${Math.floor(((size * available) / widest) * 2) / 2}px`;
+  };
+  let lastCopyWidth = 0;
+  const heroObserver = new ResizeObserver(([entry]) => {
+    if (entry.contentRect.width === lastCopyWidth) return;
+    lastCopyWidth = entry.contentRect.width;
+    fitHeroTitle();
+  });
+  heroObserver.observe(heroCopy);
+  // Fit once now as well; a background tab may not deliver the first resize callback yet.
+  fitHeroTitle();
+  import.meta.hot?.dispose(() => heroObserver.disconnect());
+}
+
 configureDownload(document.getElementById('heroDownload'), navigator);
 let savedDownloadLocale;
 try {
@@ -230,6 +256,20 @@ const sectionJumpLinks = [
 const sectionTargets = sectionLinks.map((link) =>
   link.hash === '#home' ? document.querySelector('.hero') : document.querySelector(link.hash)
 );
+// Label widths differ by language, so compare the rendered text with the content edge.
+const navigationContent = document.querySelector('.download-panel');
+const navigationGap = 8;
+const isSectionNavigationCrowded = () => {
+  if (!navigationContent) return false;
+  const range = document.createRange();
+  const textRight = Math.max(
+    ...sectionLinks.map((link) => {
+      range.selectNodeContents(link);
+      return range.getBoundingClientRect().right;
+    })
+  );
+  return textRight + navigationGap > navigationContent.getBoundingClientRect().left;
+};
 let navigationFrame = 0;
 const updateSectionNavigation = () => {
   navigationFrame = 0;
@@ -246,8 +286,12 @@ const updateSectionNavigation = () => {
   });
   // Visibility follows the hero boundary, independently of which link is active.
   const hero = document.querySelector('.hero');
-  if (sectionNavigation)
+  if (sectionNavigation) {
     sectionNavigation.hidden = !hero || hero.getBoundingClientRect().bottom > 0;
+    // Crowded navigation keeps its layout so it can be measured again after a resize.
+    if (!sectionNavigation.hidden)
+      sectionNavigation.toggleAttribute('data-crowded', isSectionNavigationCrowded());
+  }
   sectionLinks.forEach((link, index) => {
     if (index === nearest) link.setAttribute('aria-current', 'location');
     else link.removeAttribute('aria-current');

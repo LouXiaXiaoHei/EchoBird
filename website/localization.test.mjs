@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
-import { docsArticles } from './docs-content.js';
+import { docsArticles, docsGroups } from './docs-content.js';
 import { getDocsArticles } from './docs-locales.js';
 import { resolveDocRoute, searchDocs } from './docs-model.js';
 import { renderHome, renderDocs } from './localized-pages.js';
 import { equivalentLanguageURL, preferredSiteLocale, docPath, homePath } from './site-locale.js';
 import { siteLanguages, siteLocales, docsLocales } from './site-language-config.js';
-import { homeEnglish, homeTranslations } from './site-translations.js';
+import { homeEnglish, homeTranslations, uiStrings } from './site-translations.js';
 import { shouldShowChineseMirrors } from './download.js';
 
 test('every English chapter has a complete translation with the same structure and anchors', () => {
   const english = getDocsArticles('en');
-  assert.equal(english.length, 20);
+  assert.equal(english.length, docsArticles.length);
   for (const source of docsArticles) {
     const translated = english.find((a) => a.id === source.id);
     assert.ok(translated);
@@ -57,6 +57,20 @@ test('localized document URLs resolve and search the requested language', () => 
   assert.equal(route.article.title, 'Models');
   assert.equal(searchDocs('TokenPet', 'en')[0].article.id, 'pets');
   assert.ok(searchDocs('account', 'en').length > 0);
+});
+test('model import summary links point to their own platform guides in both languages', async () => {
+  const template = await readFile(new URL('./docs.html', import.meta.url), 'utf8');
+  for (const locale of docsLocales) {
+    const html = renderDocs(template, locale, 'model-import');
+    const links = html.match(/<!--doc-summary-links-start-->(.*?)<!--doc-summary-links-end-->/)[1];
+    for (const [anchor, name] of [
+      ['new-api-integration', 'New API'],
+      ['sub2api-integration', 'Sub2API'],
+    ]) {
+      assert.ok(links.includes(`<a href="${docPath(locale, 'model-import')}#${anchor}">${name}</a>`));
+      assert.ok(html.includes(`<details id="${anchor}"><summary>${name}</summary>`));
+    }
+  }
 });
 test('Chinese mirror visibility follows an explicit URL language before other preferences', () => {
   assert.equal(shouldShowChineseMirrors({ language: 'zh-CN' }, 'zh-CN', 'en'), false);
@@ -135,8 +149,17 @@ test('all website languages have complete translated homes and only two document
     assert.match(html, /class="site-language-label" lang="en">Language<\/span>/, locale);
     assert.match(html, /class="site-language-icon"[^>]+aria-hidden="true"/, locale);
     assert.ok(html.includes(`href="${docPath(locale)}"`), locale);
+    const openApi = html.match(/<!--open-api-menu-start-->(.*?)<!--open-api-menu-end-->/)?.[1];
+    assert.ok(html.indexOf('<!--open-api-menu-start-->') < html.indexOf('class="docs-link"'), locale);
+    assert.deepEqual(
+      [...(openApi ?? '').matchAll(/href="([^"]+)"/g)].map((match) => match[1]),
+      ['open-bridge', 'application-connector', 'model-import'].map((id) => docPath(locale, id)),
+      locale
+    );
     assert.ok(
-      html.includes(`/demo.html?lang=${locale === 'zh' || locale === 'zh-Hant' ? 'zh' : 'en'}`),
+      html.includes(
+        `/demo.html?lang=${locale === 'tr' ? 'tr' : ['zh', 'zh-Hant'].includes(locale) ? 'zh' : 'en'}`
+      ),
       locale
     );
     if (locale === 'zh') continue;
@@ -150,6 +173,19 @@ test('all website languages have complete translated homes and only two document
   }
   assert.equal(docPath('ja', 'models'), '/docs/models/');
   assert.equal(docPath('zh-Hant', 'models'), '/zh/docs/models/');
+});
+
+test('Turkish homepage links to Turkish interactive previews', async () => {
+  const source = await readFile(new URL('./index.html', import.meta.url), 'utf8');
+  const html = renderHome(source, 'tr');
+  assert.match(html, /id="hero-eyebrow">EchoBird · Hepsi bir arada yapay zekâ ajanı<\/div>/);
+  assert.match(html, /data-site-language="tr" href="\/tr\/"[^>]*aria-current="true">Türkçe<\/a>/);
+  assert.match(html, /\/demo\.html\?lang=tr/);
+  assert.match(html, /\/usage\.html\?lang=tr/);
+  for (const mode of ['models', 'assistant', 'pets']) {
+    assert.ok(html.includes(`/features.html?mode=${mode}&amp;lang=tr`), mode);
+  }
+  assert.equal(preferredSiteLocale({ language: 'tr-TR' }, null), 'tr');
 });
 
 test('regional and saved language preferences resolve without dropping browser priority', () => {
@@ -174,5 +210,10 @@ test('translated homepage copy preserves authored markup, link targets and HTML 
       assert.deepEqual(markup(copy[key]), markup(original), `${locale}: ${key}`);
       assert.doesNotMatch(copy[key], /&(?:nbsp|amp|lt|gt|quot)(?!;)/, `${locale}: ${key}`);
     }
+  }
+});
+test('every docs group has a sidebar label in each document language', () => {
+  for (const locale of docsLocales) {
+    for (const group of docsGroups) assert.ok(uiStrings[locale].groups[group], `${locale}: ${group}`);
   }
 });

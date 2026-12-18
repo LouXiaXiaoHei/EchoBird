@@ -17,10 +17,12 @@ export const homeEnglish = {
   'nav.explore': 'Explore more',
   'nav.download': 'Downloads',
   'section.home': 'Home',
-  'section.usage': 'Usage Island',
-  'section.smart': 'Smart Routes',
-  'section.assistant': 'AI Assistant',
-  'section.pets': 'Desktop pets',
+  'section.usage': 'Usage',
+  'section.smart': 'Routes',
+  'section.assistant': 'Ask AI',
+  'section.pets': 'Pets',
+  'section.download': 'Install',
+  'hero.simple': 'A clean interface even my great-grandma can use.',
   'hero.line1': 'Every AI tool.',
   'hero.line2': 'One desktop.',
   'hero.intro':
@@ -28,13 +30,10 @@ export const homeEnglish = {
   'hero.download': 'Download EchoBird',
   'hero.star': 'Star',
   'hero.history':
-    'Since 2026.01 &nbsp; · &nbsp; Rust rebuild 2026.03 &nbsp; · &nbsp; Smart Routes 2026.08',
-  'hero.source': 'Steal our ideas and code and become a legend (legally)',
-  'relay.sidrune':
-    'Claude / GPT model access with $3 trial credit on signup. CC Max at about 15% of official pricing, GPT from 1.5%.',
-  'relay.ccvibe': 'APIs for Claude, GPT and other coding models',
+    '<span>Since 2026.01</span><span>Rust rebuild 2026.03</span><span>Smart Routes 2026.08</span>',
   'relay.88api': 'Claude Opus 5.5, GPT-6.1 Sol and more',
-  'relay.groo': 'GPT-6.1 Sol, Claude Opus 5.5 and more',
+  'relay.hubcore': 'GPT from 0.08×, Claude from 0.35× rate',
+  'relay.chaselux': 'APIs for Claude, GPT and more',
   'relay.contact':
     'Become a sponsor: <a href="mailto:hi@echobird.ai">hi@echobird.ai</a> (Ordered by sponsorship date)',
   'usage.title': 'Usage Island<br />Keep usage on your desktop',
@@ -58,7 +57,6 @@ export const homeEnglish = {
   'download.mirrors': 'Mirror downloads',
   'download.baidu': 'Baidu Drive',
   'download.quark': 'Quark Drive',
-  'download.123': '123pan',
   'footer.privacy': 'Privacy policy',
   'aria.language': 'Choose language',
   'aria.sections': 'Page navigation',
@@ -99,6 +97,7 @@ export const uiStrings = {
       核心工作流: '核心工作流',
       桌面与扩展: '桌面与扩展',
       帮助与参考: '帮助与参考',
+      开放接口: '开放接口',
     },
   },
   en: {
@@ -128,6 +127,7 @@ export const uiStrings = {
       核心工作流: 'Core workflows',
       桌面与扩展: 'Desktop and extensions',
       帮助与参考: 'Help and reference',
+      开放接口: 'Open API',
     },
   },
 };

@@ -225,19 +225,37 @@ it('groups editions by the directory field and labels tabs by edition', async ()
   ]);
 });
 
-it('opens one Sidrune relay before CC Vibe with both address tabs', async () => {
+it('opens one HubCore relay before ChaseLux with all address tabs', async () => {
   vi.mocked(api.getModelDirectory).mockResolvedValue(null);
   await act(async () => {
     renderer = create(<ModelNexusPanel />);
   });
   const rows = renderer!.root.findAllByType(BrandDeckCard).map((row) => row.props.name);
-  expect(rows.slice(0, 4)).toEqual(['88API', 'GrooRoute Pro', 'Sidrune AI', 'CC Vibe']);
-  expect(rows.filter((name) => name.includes('Sidrune'))).toHaveLength(1);
+  expect(rows.slice(0, 4)).toEqual(['88API', 'HubCore', 'ChaseLux', 'Anthropic']);
+  expect(rows.filter((name) => name.includes('HubCore'))).toHaveLength(1);
   expect(setNewModelForm).not.toHaveBeenCalled();
-  act(() => button('Add model: Sidrune AI').props.onClick());
+  act(() => button('Add model: HubCore').props.onClick());
   expect(setNewModelForm.mock.calls[0][0].directoryVariants).toMatchObject([
-    { label: 'cn', baseUrl: 'https://cn.sidrune.ai/v1', anthropicUrl: 'https://cn.sidrune.ai' },
-    { label: 'cn2', baseUrl: 'https://cn2.sidrune.ai/v1', anthropicUrl: 'https://cn2.sidrune.ai' },
+    {
+      label: 'Default',
+      baseUrl: 'https://api.hubcore.cn/v1',
+      anthropicUrl: 'https://api.hubcore.cn',
+    },
+    {
+      label: 'CDN',
+      baseUrl: 'https://api-cdn.hubcore.cn/v1',
+      anthropicUrl: 'https://api-cdn.hubcore.cn',
+    },
+    {
+      label: 'US',
+      baseUrl: 'https://api-us.hubcore.cn/v1',
+      anthropicUrl: 'https://api-us.hubcore.cn',
+    },
+    {
+      label: 'CN Optimized',
+      baseUrl: 'https://api-cn.hubcore.cn/v1',
+      anthropicUrl: 'https://api-cn.hubcore.cn',
+    },
   ]);
   expect(setShowAddModelModal).toHaveBeenCalledExactlyOnceWith(true);
 });

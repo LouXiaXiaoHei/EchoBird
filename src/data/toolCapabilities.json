@@ -207,7 +207,7 @@
     {
       "id": "claudescience",
       "apiProtocols": ["anthropic"],
-      "installReference": true,
+      "installReference": false,
       "platforms": {
         "windows": {
           "pathHints": ["%LOCALAPPDATA%/Programs/ClaudeScience/claude-science.exe"],

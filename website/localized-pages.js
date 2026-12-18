@@ -1,5 +1,6 @@
 import { homeTranslations, uiStrings } from './site-translations.js';
 import { getOrderedArticles, localizedDocBody } from './docs-locales.js';
+import { modelImportSummaryLinks } from './model-import-integrations.js';
 import { docPath, homePath } from './site-locale.js';
 import { siteLanguages, siteLocales, docsLocales, docsLocale } from './site-language-config.js';
 const origin = 'https://echobird.ai';
@@ -36,7 +37,7 @@ function setSeo(html, locale, page, id, title, description) {
   html = html
     .replace(
       /<html[^>]*>/,
-      `<html lang="${language.tag}" dir="${language.dir || 'ltr'}" data-site-locale="${locale}"${page === 'home' ? ' data-button-design="a"' : ''}>`
+      `<html lang="${language.tag}" dir="${language.dir || 'ltr'}" data-site-locale="${locale}">`
     )
     .replace(/<title>[\s\S]*?<\/title>/, `<title>${escapeHtml(title)}</title>`);
   html = html
@@ -47,6 +48,7 @@ function setSeo(html, locale, page, id, title, description) {
     : html.replace('</head>', `${tags}</head>`);
 }
 function rootAssets(html, locale) {
+  const demoLanguage = locale === 'tr' ? 'tr' : docsLocale(locale);
   return html.replace(/\b(href|src)="([^"]+)"/g, (all, attr, url) => {
     // Vite resolves these placeholders to absolute asset URLs after this hook.
     if (url.startsWith('__VITE_')) return all;
@@ -55,7 +57,7 @@ function rootAssets(html, locale) {
     if (/^\/(zh|en)\/?$/.test(url)) return `${attr}="${homePath(locale)}"`;
     if (/^\/(demo|usage|features)\.html(?:\?|$)/.test(url)) {
       const next = new URL(url.replaceAll('&amp;', '&'), 'https://example.invalid');
-      next.searchParams.set('lang', docsLocale(locale));
+      next.searchParams.set('lang', demoLanguage);
       return `${attr}="${next.pathname + next.search.replaceAll('&', '&amp;')}"`;
     }
     if (/^(?:https?:|mailto:|data:|#|\/)/.test(url)) return all;
@@ -64,11 +66,14 @@ function rootAssets(html, locale) {
     if (raw === 'docs.html') return `${attr}="${docPath(locale)}"`;
     if (/^(demo|usage|features)\.html(?:\?|$)/.test(raw)) {
       const next = new URL(raw, 'https://example.invalid/');
-      next.searchParams.set('lang', docsLocale(locale));
+      next.searchParams.set('lang', demoLanguage);
       return `${attr}="${next.pathname + next.search.replaceAll('&', '&amp;')}"`;
     }
     return `${attr}="/${raw}"`;
   });
+}
+function renderHeaderMenu(attributes, summary, links) {
+  return `<details class="site-language-menu" ${attributes}>${summary}<div class="site-language-options">${links}</div></details>`;
 }
 function renderLanguageLink(html, locale, article) {
   let control;
@@ -76,7 +81,14 @@ function renderLanguageLink(html, locale, article) {
     const target = locale === 'zh' ? 'en' : 'zh';
     control = `<a class="site-language" data-site-language href="${docPath(target, article)}" lang="${target}" hreflang="${target}">${target === 'en' ? 'English' : '中文'}</a>`;
   } else {
-    control = `<details class="site-language-menu" data-site-language-menu><summary class="site-language" dir="ltr" aria-label="Language / ${escapeHtml(homeTranslations[locale]?.['aria.language'] || (locale === 'zh' ? '选择语言' : 'Choose language'))}"><svg class="site-language-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z" /></svg><span class="site-language-label" lang="en">Language</span></summary><div class="site-language-options">${siteLocales.map((code) => `<a class="site-language" data-site-language="${code}" href="${homePath(code)}" dir="auto" lang="${siteLanguages[code].tag}" hreflang="${siteLanguages[code].tag}"${code === locale ? ' aria-current="true"' : ''}>${siteLanguages[code].label}</a>`).join('')}</div></details>`;
+    const summary = `<summary class="site-language" dir="ltr" aria-label="Language / ${escapeHtml(homeTranslations[locale]?.['aria.language'] || (locale === 'zh' ? '选择语言' : 'Choose language'))}"><svg class="site-language-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a17 17 0 0 1 0 18 17 17 0 0 1 0-18Z" /></svg><span class="site-language-label" lang="en">Language</span></summary>`;
+    const links = siteLocales
+      .map(
+        (code) =>
+          `<a class="site-language" data-site-language="${code}" href="${homePath(code)}" dir="auto" lang="${siteLanguages[code].tag}" hreflang="${siteLanguages[code].tag}"${code === locale ? ' aria-current="true"' : ''}>${siteLanguages[code].label}</a>`
+      )
+      .join('');
+    control = renderHeaderMenu('data-site-language-menu', summary, links);
   }
   if (html.includes('<!--site-language-start-->'))
     return html.replace(
@@ -108,6 +120,28 @@ export function renderHome(html, locale = 'zh') {
   }
   html = rootAssets(html, locale);
   html = renderLanguageLink(html, locale);
+  if (html.includes('<!--open-api-menu-start-->')) {
+    const language = docsLocale(locale);
+    const links = [
+      ['open-bridge', '外部读取和调用', 'Read and control'],
+      ['application-connector', '自定义应用接入', 'App integration'],
+      ['model-import', '模型商 / 站长接入', 'Providers / relays'],
+    ];
+    const items = links
+      .map(
+        ([id, zh, en]) => `<a href="${docPath(language, id)}">${language === 'zh' ? zh : en}</a>`
+      )
+      .join('');
+    html = replaceRegion(
+      html,
+      'open-api-menu',
+      renderHeaderMenu(
+        `data-open-api-menu lang="${siteLanguages[language].tag}"`,
+        `<summary>${uiStrings[language].groups.开放接口}</summary>`,
+        items
+      )
+    );
+  }
   if (locale === 'zh')
     html = html.replace(/(<div class="cloud-downloads"[^>]*)\bhidden\b([^>]*>)/, '$1$2');
   if (locale !== 'zh')
@@ -115,18 +149,20 @@ export function renderHome(html, locale = 'zh') {
       open.includes('hidden') ? open + end : open + ' hidden' + end
     );
   const title =
-    locale === 'zh' ? 'EchoBird · 一站式 AI 桌面' : 'EchoBird · All-in-one AI Assistant';
+    locale === 'zh' ? 'EchoBird · 一站式 AI 桌面' : 'EchoBird · All-in-one AI Agent';
   const description =
     locale === 'zh'
       ? '集中管理 AI 工具、账号与模型，使用智能接入、AI 助手、语音输入和桌面用量岛。'
       : 'Manage AI tools, accounts and models with Smart Routes, an AI assistant, voice input and desktop usage islands.';
   const translated = homeTranslations[locale];
+  const localizedTitle = translated?.['seo.title'] || title;
+  if (locale === 'tr') html = textAt(html, 'hero-eyebrow', localizedTitle, 'div');
   return setSeo(
     html,
     locale,
     'home',
     null,
-    translated?.['seo.title'] || title,
+    localizedTitle,
     translated?.['seo.description'] || description
   );
 }
@@ -174,7 +210,8 @@ export function renderDocs(html, locale = 'zh', id = 'welcome') {
       .join('')
   );
   html = textAt(html, 'doc-title', article.title, 'h1');
-  html = textAt(html, 'doc-summary', article.summary, 'p');
+  html = textAt(html, 'doc-summary', article.summary);
+  html = replaceRegion(html, 'doc-summary-links', modelImportSummaryLinks(id, locale));
   html = textAt(html, 'doc-group', ui.groups[article.group]);
   html = html
     .replace(/href="\.\/#download"/g, `href="${homePath(locale)}#download"`)

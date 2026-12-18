@@ -644,41 +644,52 @@
   "relays": [
     {
       "name": "88API",
-      "url": "https://88api.ai/sign-up?aff=knFS",
-      "baseUrl": "https://api.88api.ai/v1",
-      "anthropicUrl": "https://api.88api.ai",
+      "url": "https://88api.net/sign-up?aff=knFS",
+      "baseUrl": "https://api.88api.net/v1",
+      "anthropicUrl": "https://api.88api.net",
       "region": "cn"
     },
     {
-      "name": "GrooRoute Pro",
-      "url": "https://grooroute.pro/sign-up?aff=FWGVPMYENJQ8",
-      "baseUrl": "https://grooroute.pro/v1",
-      "anthropicUrl": "https://grooroute.pro",
-      "region": "cn"
-    },
-    {
-      "name": "Sidrune AI cn",
-      "url": "https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112",
-      "baseUrl": "https://cn.sidrune.ai/v1",
-      "anthropicUrl": "https://cn.sidrune.ai",
+      "name": "HubCore",
+      "url": "https://hubcore.cn",
+      "baseUrl": "https://api.hubcore.cn/v1",
+      "anthropicUrl": "https://api.hubcore.cn",
       "region": "cn",
-      "group": "Sidrune AI",
-      "edition": "cn"
+      "group": "HubCore",
+      "edition": "Default"
     },
     {
-      "name": "Sidrune AI cn2",
-      "url": "https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112",
-      "baseUrl": "https://cn2.sidrune.ai/v1",
-      "anthropicUrl": "https://cn2.sidrune.ai",
+      "name": "HubCore CDN",
+      "url": "https://hubcore.cn",
+      "baseUrl": "https://api-cdn.hubcore.cn/v1",
+      "anthropicUrl": "https://api-cdn.hubcore.cn",
       "region": "cn",
-      "group": "Sidrune AI",
-      "edition": "cn2"
+      "group": "HubCore",
+      "edition": "CDN"
     },
     {
-      "name": "CC Vibe",
-      "url": "https://echobird.ai/ccvibe/",
-      "baseUrl": "https://cc-vibe.com/v1",
-      "anthropicUrl": "https://cc-vibe.com",
+      "name": "HubCore US",
+      "url": "https://hubcore.cn",
+      "baseUrl": "https://api-us.hubcore.cn/v1",
+      "anthropicUrl": "https://api-us.hubcore.cn",
+      "region": "global",
+      "group": "HubCore",
+      "edition": "US"
+    },
+    {
+      "name": "HubCore CN",
+      "url": "https://hubcore.cn",
+      "baseUrl": "https://api-cn.hubcore.cn/v1",
+      "anthropicUrl": "https://api-cn.hubcore.cn",
+      "region": "cn",
+      "group": "HubCore",
+      "edition": "CN Optimized"
+    },
+    {
+      "name": "ChaseLux",
+      "url": "https://chaselux.com/register?promo_code=ECHO-3ML85Y",
+      "baseUrl": "https://chaselux.com/v1",
+      "anthropicUrl": "https://chaselux.com",
       "region": "cn"
     }
   ]

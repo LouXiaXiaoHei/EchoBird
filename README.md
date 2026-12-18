@@ -12,7 +12,7 @@
   </a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-blue?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/built%20with-Tauri%20%2B%20Rust-orange?style=flat-square" alt="Tauri + Rust" />
-  <img src="https://img.shields.io/github/license/edison7009/EchoBird?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/v5.0.0%E2%80%93v6.4.9-MIT-blue?style=flat-square" alt="v5.0.0 to v6.4.9: MIT License" />
 </p>
 
 <p align="center">
@@ -36,6 +36,8 @@
 >   [echobird.ai](https://echobird.ai) ·
 >   [edison7009/EchoBird](https://github.com/edison7009/EchoBird)
 
+This repository hosts the EchoBird website, documentation, changelogs, downloads, and issue tracker.
+
 ---
 
 ## 💜 Sponsors
@@ -43,29 +45,29 @@
 <table>
   <tr>
     <td width="150" align="center">
-      <a href="https://88api.ai/sign-up?aff=knFS"><img src="docs/sponsors/88api.png" width="92" alt="88API" /></a>
+      <a href="https://88api.net/sign-up?aff=knFS"><img src="docs/sponsors/88api.png" width="92" alt="88API" /></a>
     </td>
     <td>
-      <a href="https://88api.ai/sign-up?aff=knFS"><strong>88API</strong></a> — AI token aggregation platform<br/>
-      Thanks to <strong>88API</strong> for sponsoring this project! 88API is a one-stop token aggregation platform: a single API key provides stable access to language &amp; coding models — Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.1, GPT-6.1 Sol, GPT-6 Astra, DeepSeek V4.1 Flash, Gemini 3.8 Flash, Grok 4.7, GLM 5.3, Kimi K3 and more — along with image models (GPT-Image, Gemini, Grok), video models (Seedance, Veo, MiniMax Hailuo H3, Kling) and speech (Whisper, TTS), covering everything from copywriting and image creation/editing to video generation and voice-overs. New users get free trial credits to test model capabilities, with human support on site. Operated with overseas corporate credentials — stable and dependable, official invoices, and a 1:1 top-up ratio.
+      <a href="https://88api.net/sign-up?aff=knFS"><strong>88API</strong></a> — AI token aggregation platform<br/>
+      Thanks to <strong>88API</strong> for sponsoring this project! One API key for Claude, GPT, Gemini, DeepSeek and more, plus image, video and speech models. Free trial credits and a 1:1 top-up ratio.
     </td>
   </tr>
   <tr>
     <td width="150" align="center">
-      <a href="https://grooroute.pro/sign-up?aff=FWGVPMYENJQ8"><img src="docs/sponsors/grooroute.png" width="92" alt="GrooRoute Pro" /></a>
+      <a href="https://hubcore.cn"><img src="docs/sponsors/hubcore.svg" width="92" alt="HubCore" /></a>
     </td>
     <td>
-      <a href="https://grooroute.pro/sign-up?aff=FWGVPMYENJQ8"><strong>GrooRoute Pro</strong></a> — Official Claude and GPT models<br/>
-      Thanks to <strong>GrooRoute Pro</strong> for sponsoring this project! Official Claude and GPT models are now available. We invite everyone with a curious mind to explore advanced AI, including GPT-6.1 Sol, Claude Opus 5.5, Claude Sonnet 5.5, Claude Fable 5.1, GPT-6 Sol, GPT-6 Astra, GPT-6 Luna, DeepSeek V4.1 Flash and Grok 4.7. Connect directly from mainland China and get started with a single line of configuration — <a href="https://grooroute.pro/sign-up?aff=FWGVPMYENJQ8">sign up here</a>.
+      <a href="https://hubcore.cn"><strong>HubCore</strong></a> — 1:1 USD top-up, GPT from 0.08× pricing, Claude from 0.35× pricing<br/>
+      Thanks to <strong>HubCore</strong> for sponsoring this project! Endpoints: default <code>https://api.hubcore.cn</code>, CDN <code>https://api-cdn.hubcore.cn</code>, US <code>https://api-us.hubcore.cn</code>, mainland China optimized <code>https://api-cn.hubcore.cn</code>.
     </td>
   </tr>
   <tr>
     <td width="150" align="center">
-      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/sponsors/sidrune-white.png"><img src="docs/sponsors/sidrune-black.png" width="92" alt="Sidrune AI" /></picture></a>
+      <a href="https://chaselux.com/register?promo_code=ECHO-3ML85Y"><img src="docs/sponsors/chaselux.png" width="92" alt="ChaseLux" /></a>
     </td>
     <td>
-      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><strong>Sidrune AI</strong></a><br/>
-      Access Claude, GPT and other AI models through one API. Register through the link for $3 in trial credits, limited to 200 new users while available. CC Max (Claude-Max-cc group, Claude Code only) costs about 15% of official pricing. GPT promotional pricing starts at 1.5%, subject to available models and groups. Invoices and corporate transfers supported.
+      <a href="https://chaselux.com/register?promo_code=ECHO-3ML85Y"><strong>ChaseLux</strong></a> — Claude and GPT model APIs<br/>
+      Thanks to <strong>ChaseLux</strong> for sponsoring this project! Endpoints: OpenAI <code>https://chaselux.com/v1</code>, Anthropic <code>https://chaselux.com</code>.
     </td>
   </tr>
 </table>
@@ -132,13 +134,13 @@ Manage multiple saved accounts in EchoBird's **App Manager**, view their usage q
 
 EchoBird's **Smart Router** puts multiple model providers behind one local API. Add free, paid, or private models from Model Nexus, then drag the cards into your preferred order. The router tries models in that order and automatically falls back when a model is rate-limited, out of quota, or temporarily unavailable. After cooldown, it retries models in priority order.
 
-- **Up to 20 models** — reuse your configured models without entering their API keys again.
-- **One endpoint for compatible tools** — supports OpenAI Chat Completions and Anthropic Messages, including clients such as Claude Code.
+- **Reuse configured models** — add models without entering their API keys again.
+- **One local API for compatible tools** — supports OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages. Codex CLI and ChatGPT desktop can use the Responses endpoint for third-party models.
 - **Explicit priority** — you control the order; routing follows that order rather than selecting models by task or price.
 
 **Get started:** open Smart Router → add models from My Models or the free-model directory → drag to set priority → choose **Auto Router** for a compatible tool in App Manager. Keep EchoBird running while tools use its local API.
 
-Smart Router switches between configured model APIs; it does not automatically rotate saved login accounts. ChatGPT / Codex CLI third-party models require the **Responses API**, which Smart Router does not currently expose. For those tools, use account switching or a Responses-compatible provider directly.
+Smart Router can use configured APIs and models from supported saved accounts. Applying a saved account in the tool panel switches the app's own login. Adding an account as a router source lets EchoBird use that account for routed requests.
 
 [Explore account switching and smart routing on the website](https://echobird.ai/#smart-access).
 
@@ -160,7 +162,8 @@ Kimi CLI (Moonshot) · Qwen Code · Aider · OpenCode · MiMo Code (Xiaomi) · K
 ZCode (Z.AI) · OpenClaw · Pi · Vibe-Trading
 
 **Desktop apps** — Claude Desktop (3P profile) · ChatGPT desktop ·
-Kimi Desktop · OpenCode Desktop · OpenScience · WorkBuddy (Tencent CodeBuddy)
+Kimi Desktop · OpenCode Desktop · OpenScience · WorkBuddy (Tencent CodeBuddy) ·
+Hermes Desktop · VS Code (Custom Endpoint)
 
 > Searching GitHub for "switch model for Grok Build" or "switch model for
 > Kimi CLI or Kimi Desktop"? Those are first-class here — pick the model in Model Nexus,
@@ -169,11 +172,10 @@ Kimi Desktop · OpenCode Desktop · OpenScience · WorkBuddy (Tencent CodeBuddy)
 
 ### One-click install & launch
 
-These are detected, installed, and managed by EchoBird, but model switching
-is handled by the app itself (vendor-locked or no model config):
+The Grok Build desktop app and Gemini Desktop manage models in the original app.
+For Coffee CLI, EchoBird provides installation, detection, and launch.
 
-Hermes Desktop · Claude Science · Cursor · VS Code ·
-Gemini Desktop · Coffee CLI
+EchoBird can launch existing Claude Science standalone installations and switch their Anthropic API models. Anthropic has moved new access into Claude. See the [official migration guide](https://claude.com/docs/claude-science/migration-faq).
 
 ## Screenshots
 
@@ -242,31 +244,13 @@ Latest release → <https://github.com/edison7009/EchoBird/releases/latest>
 | Linux x64 · Fedora/RHEL     | `EchoBird_<ver>_Linux_x64.rpm`         |
 | Linux arm64 · Fedora/RHEL   | `EchoBird_<ver>_Linux_arm64.rpm`       |
 
-## License & Trademarks
+## Product Direction
 
-**Code** — EchoBird **v5.0.0 and later** are licensed under the
-[MIT License](LICENSE). The full source is open — fork it, study it,
-ship it. EchoBird
-**v4.x and earlier** remain under AGPL-3.0-or-later in perpetuity
-(already-released v4.x binaries are not retroactively relicensed).
-See [NOTICE](NOTICE) for attribution.
+As part of our evolving product strategy and development roadmap, certain non-core features of our existing product will be gradually separated and developed into independent products.
 
-**Trade dress + brand** — EchoBird's primary protection is its **UI / UX trade
-dress**: the specific combination of four user-facing surfaces sharing one
-central model hub, plus the bundling of two complete reference applications
-(Reversi + AI Translator) as user tutorial templates. The wordmark **EchoBird**
-is a common-law trademark of edison7009; feature labels like _Model Nexus_ /
-_模型中心_ are descriptive and protected only as part of the trade dress.
-**Forks are welcome — no need to scrub our name and logo.** If your fork
-honestly credits EchoBird as upstream, you may keep our identity visible
-(e.g. "EchoBird Community Edition by X"). If you prefer to rebrand entirely,
-that's also fine — just keep the NOTICE attribution. The hard lines are:
-**commercial SaaS / app-store products literally branded "EchoBird"**
-without permission; **presenting the code as your own from-scratch original
-work**; and **adopting three or more of our four UI surfaces side-by-side in
-a competing product without independent prior-work documentation** (see
-[NOTICE](NOTICE) for the formal threshold). See [TRADEMARKS.md](TRADEMARKS.md)
-for the full policy.
+To protect innovation and maintain the market competitiveness of our new products, we will temporarily restrict public access to the existing product's source code while keeping user feedback channels open.
+
+Thank you for your continued support and understanding.
 
 ---
 
