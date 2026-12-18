@@ -224,7 +224,7 @@ jobs:
           version = os.environ['TAG'].removeprefix('v')
           arch = 'arm64' if target.startswith('aarch64') else 'x64'
           if 'windows' in target:
-              formats = {'exe': f'Windows_{arch}-setup.exe', 'msi': f'Windows_{arch}.msi'}
+              formats = {'exe': f'Windows_{arch}-setup.exe'}
           elif 'darwin' in target:
               formats = {'dmg': f'macOS_{arch}.dmg'}
           else:
