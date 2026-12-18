@@ -29,6 +29,8 @@ use super::protocol::{self, ChatDecoder, SseParser, WireProtocol};
 use super::{stream_response, ProxyError};
 
 const CODEX_BASE: &str = "https://chatgpt.com/backend-api/codex";
+// The Codex subscription backend gates models on the client version.
+const CODEX_CLIENT_VERSION: &str = "0.169.0";
 const CODE_ASSIST_BASE: &str = "https://daily-cloudcode-pa.googleapis.com";
 const METADATA_CACHE_LIMIT: usize = 64;
 const PROJECT_LIFETIME: Duration = Duration::from_secs(30);
@@ -323,6 +325,7 @@ pub(super) fn base(provider: AccountProvider, credentials: &Value) -> &str {
     credentials["baseUrl"]
         .as_str()
         .unwrap_or(match provider {
+            AccountProvider::CommandCode => super::super::commandcode_accounts::BASE,
             AccountProvider::Dumate => "https://dumate-svc.baidu.com/gateway/apis/v1",
             AccountProvider::Codex => CODEX_BASE,
             AccountProvider::Kimi => "https://api.kimi.com/coding/v1",
@@ -331,6 +334,9 @@ pub(super) fn base(provider: AccountProvider, credentials: &Value) -> &str {
             AccountProvider::Antigravity => CODE_ASSIST_BASE,
             AccountProvider::Copilot => "https://api.githubcopilot.com",
             AccountProvider::Kilo => "https://api.kilo.ai/api/openrouter",
+            AccountProvider::Cursor | AccountProvider::GrokBot => "https://api2.cursor.sh",
+            AccountProvider::QwenWork => "https://gateway.qwenwork.ai",
+            AccountProvider::QwenWorkCn => "https://gateway.qwenwork.cn",
             AccountProvider::OpenDesign => super::super::opendesign_accounts::LINK,
             AccountProvider::ClaudeCode => unreachable!("Claude uses its CLI"),
             AccountProvider::Trae | AccountProvider::Traecn => {
@@ -360,6 +366,15 @@ fn signed(
 ) -> Result<reqwest::RequestBuilder, ProxyError> {
     let mut request = request.bearer_auth(access_token(credentials)?);
     match provider {
+        AccountProvider::CommandCode => {
+            request = request.header("x-api-key", access_token(credentials)?);
+        }
+        AccountProvider::QwenWork
+        | AccountProvider::QwenWorkCn
+        | AccountProvider::Cursor
+        | AccountProvider::GrokBot => {
+            super::require_text_provider(provider)?;
+        }
         AccountProvider::Dumate => {
             request = request
                 .header("X-Dumate-Client-Type", "web")
@@ -368,8 +383,11 @@ fn signed(
         AccountProvider::Codex => {
             request = request
                 .header("originator", "codex_cli_rs")
-                .header("version", "0.159.0")
-                .header("user-agent", "codex_cli_rs/0.159.0 (EchoBird)")
+                .header("version", CODEX_CLIENT_VERSION)
+                .header(
+                    header::USER_AGENT,
+                    format!("codex_cli_rs/{CODEX_CLIENT_VERSION} (EchoBird)"),
+                )
                 .header("OpenAI-Beta", "responses=experimental");
             if let Some(account) = credentials["accountId"].as_str() {
                 request = request.header("chatgpt-account-id", account);
@@ -494,164 +512,10 @@ async fn json_upstream(request: reqwest::RequestBuilder) -> Result<Value, ProxyE
     value.map_err(ProxyError::upstream)
 }
 
-pub(super) fn upstream_error(status: StatusCode, headers: &HeaderMap, value: &Value) -> ProxyError {
-    let mut error = ProxyError::new(status, safe_error(value));
-    let detail = value
-        .get("error")
-        .filter(|error| error.is_object())
-        .unwrap_or(value);
-    error.error_code = detail["code"]
-        .as_str()
-        .or_else(|| detail["status"].as_str())
-        .or_else(|| detail["error_code"].as_str())
-        .map(str::to_string)
-        .or_else(|| detail["code"].as_i64().map(|code| code.to_string()));
-    error.error_type = detail["type"].as_str().map(str::to_string);
-    error.model_scope = detail["scope"] == "model"
-        || matches!(
-            error.error_code.as_deref(),
-            Some("model_not_found" | "model_not_supported" | "tools_not_supported")
-        );
-    error.retry_after = headers.get(header::RETRY_AFTER).cloned();
-    if error.retry_after.is_none() && status == StatusCode::TOO_MANY_REQUESTS {
-        if detail["type"] == "usage_limit_reached" {
-            let seconds = detail["resets_in_seconds"].as_u64().or_else(|| {
-                let reset = detail["resets_at"].as_u64()?;
-                let now = chrono::Utc::now().timestamp().max(0) as u64;
-                Some(reset.saturating_sub(now))
-            });
-            error.retry_after =
-                seconds.and_then(|seconds| HeaderValue::from_str(&seconds.to_string()).ok());
-        }
-        if error.retry_after.is_none() {
-            let seconds = detail["details"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find_map(|hint| {
-                    if hint["@type"] != "type.googleapis.com/google.rpc.RetryInfo" {
-                        return None;
-                    }
-                    let delay = hint["retryDelay"]
-                        .as_str()?
-                        .strip_suffix('s')?
-                        .parse::<f64>()
-                        .ok()?;
-                    (delay.is_finite() && delay >= 0.0).then_some(delay.ceil() as u64)
-                });
-            error.retry_after =
-                seconds.and_then(|seconds| HeaderValue::from_str(&seconds.to_string()).ok());
-        }
-    }
-    error
-}
-
-pub(crate) fn context_limit_error(code: Option<&str>, message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    matches!(
-        code,
-        Some(
-            "context_length_exceeded"
-                | "context_window_exceeded"
-                | "model_context_window_exceeded"
-                | "prompt_too_long"
-                | "input_too_long"
-        )
-    ) || [
-        "maximum context length",
-        "context length exceeded",
-        "context window exceeded",
-        "prompt is too long",
-        "input is too long",
-        "exceeds the context window",
-    ]
-    .iter()
-    .any(|pattern| message.contains(pattern))
-}
-
-pub(crate) fn stream_error(event: &str, data: &str, headers: &HeaderMap) -> Option<ProxyError> {
-    let value: Value = serde_json::from_str(data).ok()?;
-    let detail = if event == "response.failed" || value["type"] == "response.failed" {
-        value
-            .pointer("/response/error")
-            .filter(|error| !error.is_null())
-            .or_else(|| value.get("error").filter(|error| !error.is_null()))
-            .unwrap_or(&value)
-    } else if (matches!(event, "response.completed" | "response.incomplete")
-        || matches!(
-            value["type"].as_str(),
-            Some("response.completed" | "response.incomplete")
-        ))
-        && value
-            .pointer("/response/error")
-            .is_some_and(|error| !error.is_null())
-    {
-        &value["response"]["error"]
-    } else if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-        error
-    } else if event == "error"
-        || value["type"] == "error"
-        || (value["error_code"].is_string() && value["error_msg"].is_string())
-    {
-        &value
-    } else {
-        return None;
-    };
-    let code = detail["code"]
-        .as_str()
-        .or_else(|| detail["status"].as_str())
-        .or_else(|| detail["error_code"].as_str())
-        .or_else(|| detail["type"].as_str());
-    let status = if context_limit_error(code, &safe_error(&json!({"error":detail}))) {
-        StatusCode::BAD_REQUEST
-    } else {
-        detail["status"]
-            .as_u64()
-            .and_then(|status| u16::try_from(status).ok())
-            .and_then(|status| StatusCode::from_u16(status).ok())
-            .filter(|status| status.is_client_error() || status.is_server_error())
-            .unwrap_or(match code {
-                Some(
-                    "rate_limit_exceeded"
-                    | "rate_limit_error"
-                    | "usage_limit_reached"
-                    | "RESOURCE_EXHAUSTED",
-                ) => StatusCode::TOO_MANY_REQUESTS,
-                Some(
-                    "ModelArts.81101" | "ModelArts.81111" | "ModelArts.81114" | "BusyException",
-                ) => StatusCode::TOO_MANY_REQUESTS,
-                Some("TM.00020005") => StatusCode::BAD_REQUEST,
-                Some("insufficient_quota" | "billing_error" | "billing_hard_limit_reached") => {
-                    StatusCode::PAYMENT_REQUIRED
-                }
-                Some(
-                    "invalid_api_key" | "authentication_error" | "unauthorized" | "invalid_grant",
-                ) => StatusCode::UNAUTHORIZED,
-                Some(
-                    "model_not_found"
-                    | "model_not_supported"
-                    | "tools_not_supported"
-                    | "response_not_found",
-                ) => StatusCode::NOT_FOUND,
-                Some(
-                    "invalid_previous_response_id"
-                    | "unsupported_parameter"
-                    | "request_incompatible",
-                ) => StatusCode::BAD_REQUEST,
-                Some("server_error" | "overloaded_error" | "service_unavailable_error") => {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-                _ => StatusCode::BAD_GATEWAY,
-            })
-    };
-    let mut error = upstream_error(status, headers, &json!({"error":detail}));
-    if error.retry_after.is_none() {
-        error.retry_after = detail["retry_after"]
-            .as_str()
-            .and_then(|value| HeaderValue::from_str(value).ok());
-    }
-    Some(error)
-}
+// Upstream error classification lives in the shared `echo-gateway` crate.
+use echo_gateway::failure::safe_error;
+pub(super) use echo_gateway::failure::upstream_error;
+pub(crate) use echo_gateway::failure::{context_limit_error, stream_error};
 
 #[cfg(test)]
 mod context_limit_regressions {
@@ -726,20 +590,6 @@ mod context_limit_regressions {
     }
 }
 
-fn safe_error(value: &Value) -> String {
-    value["error"]["message"]
-        .as_str()
-        .or_else(|| value["error"]["msg"].as_str())
-        .or_else(|| value["error"]["error_msg"].as_str())
-        .or_else(|| value["message"].as_str())
-        .or_else(|| value["error_msg"].as_str())
-        .or_else(|| value["msg"].as_str())
-        .unwrap_or("Account upstream refused the request")
-        .chars()
-        .take(800)
-        .collect()
-}
-
 async fn project(
     credentials: &Value,
     client: &reqwest::Client,
@@ -757,7 +607,7 @@ async fn prepared_project(
         credentials,
         refresh,
         || async {
-            fetch_project(credentials, client)
+            fetch_project(credentials, client, true)
                 .await
                 .map(PreparedMetadata::Project)
         },
@@ -769,9 +619,10 @@ async fn prepared_project(
     Ok(value)
 }
 
-async fn fetch_project(
+pub(super) async fn fetch_project(
     credentials: &Value,
     client: &reqwest::Client,
+    require_project: bool,
 ) -> Result<(String, Option<String>), ProxyError> {
     let load_base = project_load_base(credentials);
     let request = client
@@ -792,7 +643,8 @@ async fn fetch_project(
         .filter(|id| !id.is_empty())
         .or_else(|| value["cloudaicompanionProject"].as_str())
         .or_else(|| value["cloudaicompanionProject"]["id"].as_str());
-    let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
+    let id = id.filter(|id| !id.trim().is_empty()).unwrap_or_default();
+    if id.is_empty() && require_project {
         let reason = value["ineligibleTiers"]
             .as_array()
             .into_iter()
@@ -804,7 +656,7 @@ async fn fetch_project(
             })
             .unwrap_or("Antigravity has not set up this account; sign in to its app first");
         return Err(ProxyError::new(StatusCode::FORBIDDEN, reason));
-    };
+    }
     let tier = value["paidTier"]["id"]
         .as_str()
         .filter(|tier| !matches!(*tier, "" | "free-tier" | "legacy-tier"))
@@ -910,6 +762,15 @@ async fn fetch_models(
 ) -> Result<Vec<String>, ProxyError> {
     let api = base(provider, credentials);
     let value = match provider {
+        AccountProvider::QwenWork
+        | AccountProvider::QwenWorkCn
+        | AccountProvider::Cursor
+        | AccountProvider::GrokBot => {
+            return Err(ProxyError::new(
+                StatusCode::BAD_REQUEST,
+                "This account source only supports speech transcription",
+            ));
+        }
         // The gateway has no public /models endpoint. This is its verified
         // native text route, not an alias for a claimed underlying model.
         AccountProvider::Dumate => return Ok(vec!["model-text".into()]),
@@ -975,13 +836,15 @@ async fn fetch_models(
         AccountProvider::Kimi => kimi_catalog(credentials, client, true).await?,
         AccountProvider::Codex => {
             json_upstream(signed(
-                client.get(format!("{api}/models?client_version=0.159.0")),
+                client
+                    .get(format!("{api}/models"))
+                    .query(&[("client_version", CODEX_CLIENT_VERSION)]),
                 provider,
                 credentials,
             )?)
             .await?
         }
-        AccountProvider::Kilo | AccountProvider::OpenDesign => {
+        AccountProvider::CommandCode | AccountProvider::Kilo | AccountProvider::OpenDesign => {
             json_upstream(signed(
                 client.get(format!("{api}/models")),
                 provider,
@@ -1158,6 +1021,9 @@ async fn wire(
             "/v1internal:streamGenerateContent?alt=sse",
         ));
     }
+    if provider == AccountProvider::WorkBuddy && model.to_ascii_lowercase().starts_with("claude-") {
+        return Ok((WireProtocol::Anthropic, "/v1/messages"));
+    }
     if provider != AccountProvider::Copilot {
         return Ok((
             WireProtocol::Chat,
@@ -1315,6 +1181,22 @@ pub(super) async fn route(
     client: &reqwest::Client,
 ) -> Result<Response, ProxyError> {
     let streaming = body["stream"].as_bool().unwrap_or(false);
+    if matches!(
+        provider,
+        AccountProvider::WorkBuddy | AccountProvider::WorkBuddyAi
+    ) {
+        workbuddy_tool_choice(&mut body)?;
+        if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+            for tool in tools {
+                if let Some(parameters) = tool
+                    .get_mut("function")
+                    .and_then(|function| function.get_mut("parameters"))
+                {
+                    super::tools::type_object_unions(parameters);
+                }
+            }
+        }
+    }
     let (protocol, path) = wire(provider, &credentials, model, client).await?;
     if matches!(protocol, WireProtocol::CodeAssist | WireProtocol::Anthropic) {
         protocol::reject_structured_output(&body)?;
@@ -1329,7 +1211,7 @@ pub(super) async fn route(
         }
         WireProtocol::Anthropic => {
             let mut request = anthropic_request(&body, model);
-            if provider == AccountProvider::Kimi {
+            if matches!(provider, AccountProvider::Kimi | AccountProvider::WorkBuddy) {
                 if let Some(effort) = body["reasoning_effort"].as_str() {
                     if effort == "none" {
                         request["thinking"] = json!({"type":"disabled"});
@@ -1337,6 +1219,26 @@ pub(super) async fn route(
                         request["thinking"] = json!({"type":"adaptive"});
                         request["output_config"] = json!({"effort":effort});
                     }
+                }
+            }
+            if provider == AccountProvider::WorkBuddy {
+                if let Some(cap) = body
+                    .get("max_completion_tokens")
+                    .filter(|cap| !cap.is_null())
+                {
+                    request["max_tokens"] = cap.clone();
+                }
+                for key in ["temperature", "top_p"] {
+                    if let Some(value) = body.get(key) {
+                        request[key] = value.clone();
+                    }
+                }
+                if let Some(stop) = body.get("stop").filter(|value| !value.is_null()) {
+                    request["stop_sequences"] = if stop.is_string() {
+                        json!([stop])
+                    } else {
+                        stop.clone()
+                    };
                 }
             }
             request
@@ -1349,7 +1251,6 @@ pub(super) async fn route(
                 provider,
                 AccountProvider::WorkBuddy | AccountProvider::WorkBuddyAi
             ) {
-                workbuddy_tool_choice(&mut body)?;
                 if let Some(messages) = body["messages"].as_array_mut() {
                     if messages
                         .first()
@@ -2528,6 +2429,14 @@ mod tests {
                 &json!({"models":{"gemini-test":{},"image-gen":{},"disabled":{"disabled":true}}}),
             );
         }
+        if path.starts_with("/models?") {
+            return json_response(&json!({"models":[
+                {"slug":"gpt-6.2-sol"},
+                {"slug":"gpt-6.2-astra"},
+                {"slug":"gpt-6.1-sol"},
+                {"slug":"hidden-model","visibility":"hide"}
+            ]}));
+        }
         if path == "/v3/config" {
             return json_response(
                 &json!({"code":0,"data":{"agents":[{"name":"cli","models":["workbuddy-test"]}]}}),
@@ -2571,6 +2480,9 @@ mod tests {
         }
         if path == "/v2/chat/completions" {
             return stream_response(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
+        }
+        if path == "/v1/messages" {
+            return stream_response(Body::from("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"));
         }
         let mut response = json_response(
             &json!({"error":{"message":"account quota","code":"rate_limit_exceeded","type":"rate_limit_error","scope":"model"}}),
@@ -2799,6 +2711,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_catalog_and_inference_use_the_same_supported_client_version() {
+        let (base, requests, server) = fixture().await;
+        let client = reqwest::Client::new();
+        let credentials = json!({"accessToken":"fixture","baseUrl":base});
+        let models = list_models(AccountProvider::Codex, credentials.clone(), &client)
+            .await
+            .unwrap();
+        assert_eq!(models, ["gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"]);
+
+        for model in &models {
+            let response = route(
+                AccountProvider::Codex,
+                credentials.clone(),
+                model,
+                json!({"stream":true,"messages":[{"role":"user","content":"hello"}]}),
+                &client,
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("\"content\":\"ok\""));
+        }
+
+        let recorded = requests.lock().await;
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded[0].0, "/models?client_version=0.169.0");
+        for (_, headers, _) in recorded.iter() {
+            assert_eq!(headers["version"], "0.169.0");
+            assert_eq!(headers["user-agent"], "codex_cli_rs/0.169.0 (EchoBird)");
+        }
+        for ((path, _, body), model) in recorded[1..].iter().zip(&models) {
+            assert_eq!(path, "/responses");
+            assert_eq!(body["model"].as_str(), Some(model.as_str()));
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn codex_and_workbuddy_send_identity_and_their_actual_endpoints() {
         let (base, requests, server) = fixture().await;
         let client = reqwest::Client::new();
@@ -2828,6 +2780,108 @@ mod tests {
         assert_eq!(recorded[1].1["x-domain"], "fixture-domain");
         assert_eq!(recorded[1].2["messages"][0]["role"], "system");
         assert_eq!(recorded[1].2["messages"][1]["content"], "hello");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn protocol_regression_workbuddy_claude_uses_messages_and_effort() {
+        let (base, requests, server) = fixture().await;
+        let client = reqwest::Client::new();
+        let credentials = json!({"accessToken":"fixture","uid":"own-uid","baseUrl":base});
+        for (provider, model, effort) in [
+            (AccountProvider::WorkBuddy, "claude-sonnet-test", "max"),
+            (AccountProvider::WorkBuddy, "claude-sonnet-test", "none"),
+            (AccountProvider::WorkBuddyAi, "claude-sonnet-test", "max"),
+            (AccountProvider::WorkBuddy, "kimi-test", "max"),
+        ] {
+            let response = route(
+                provider,
+                credentials.clone(),
+                model,
+                json!({"messages":[{"role":"user","content":"hello"}],"reasoning_effort":effort}),
+                &client,
+            )
+            .await
+            .unwrap();
+            let output: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(output["choices"][0]["message"]["content"], "ok");
+        }
+        let calls = requests.lock().await;
+        assert_eq!(calls[0].0, "/v1/messages");
+        assert_eq!(calls[0].2["thinking"]["type"], "adaptive");
+        assert_eq!(calls[0].2["output_config"]["effort"], "max");
+        assert_eq!(calls[0].1["x-user-id"], "own-uid");
+        assert_eq!(calls[0].1["anthropic-version"], "2023-06-01");
+        assert_eq!(calls[1].2["thinking"]["type"], "disabled");
+        for call in &calls[2..] {
+            assert_eq!(call.0, "/v2/chat/completions");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn protocol_regression_workbuddy_object_unions() {
+        let (base, requests, server) = fixture().await;
+        let client = reqwest::Client::new();
+        let schema = json!({"type":"object","properties":{"choice":{"oneOf":[{"type":"object"},{"type":"object"}]}},"default":{"oneOf":[{"type":"object"}]}});
+        for provider in [AccountProvider::WorkBuddy, AccountProvider::WorkBuddyAi] {
+            route(provider, json!({"accessToken":"fixture","uid":"fixture","baseUrl":base}), "kimi-test", json!({"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"read","parameters":schema}}]}), &client).await.unwrap();
+        }
+        for call in requests.lock().await.iter() {
+            let actual = &call.2["tools"][0]["function"]["parameters"];
+            assert_eq!(actual["properties"]["choice"]["type"], "object");
+            assert_eq!(actual["default"], schema["default"]);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn protocol_regression_workbuddy_messages_preserve_tools_history_and_controls() {
+        let (base, requests, server) = fixture().await;
+        let client = reqwest::Client::new();
+        let schema = json!({"type":"object","properties":{"choice":{"oneOf":[{"type":"object"},{"type":"object"}]}}});
+        let body = json!({"messages":[{"role":"system","content":"Original instructions"},{"role":"assistant","content":null,"tool_calls":[{"id":"previous","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"previous","content":"previous result"}],"tools":[{"type":"function","function":{"name":"read","parameters":schema}}],"tool_choice":{"type":"function","function":{"name":"read"}},"max_completion_tokens":4096,"temperature":0.2,"top_p":0.8,"stop":["STOP"],"parallel_tool_calls":false});
+        route(
+            AccountProvider::WorkBuddy,
+            json!({"accessToken":"fixture","uid":"fixture","baseUrl":base}),
+            "claude-sonnet-test",
+            body.clone(),
+            &client,
+        )
+        .await
+        .unwrap();
+        let calls = requests.lock().await;
+        assert_eq!(calls.len(), 1);
+        let actual = &calls[0].2;
+        assert_eq!(actual["system"], "Original instructions");
+        assert_eq!(actual["messages"][0]["content"][0]["id"], "previous");
+        assert_eq!(
+            actual["messages"][1]["content"][0]["tool_use_id"],
+            "previous"
+        );
+        assert_eq!(
+            actual["messages"][1]["content"][0]["content"],
+            "previous result"
+        );
+        assert_eq!(
+            actual["tool_choice"],
+            json!({"type":"any","disable_parallel_tool_use":true})
+        );
+        assert_eq!(
+            actual["tools"][0]["input_schema"]["properties"]["choice"]["type"],
+            "object"
+        );
+        for key in ["temperature", "top_p"] {
+            assert_eq!(actual[key], body[key]);
+        }
+        assert_eq!(actual["max_tokens"], 4096);
+        assert_eq!(actual["stop_sequences"], body["stop"]);
+        assert_eq!(body["tools"][0]["function"]["parameters"], schema);
         server.abort();
     }
 
@@ -4595,5 +4649,38 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod commandcode_tests {
+    use super::*;
+    #[tokio::test]
+    async fn commandcode_uses_its_api_key_and_openai_chat_endpoint() {
+        let provider = AccountProvider::CommandCode;
+        let credentials = json!({"accessToken":"fixture-commandcode-key"});
+        let client = reqwest::Client::new();
+        assert_eq!(
+            base(provider, &credentials),
+            "https://api.commandcode.ai/provider/v1"
+        );
+        let request = signed(
+            client.post(format!("{}/chat/completions", base(provider, &credentials))),
+            provider,
+            &credentials,
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            request.headers()["authorization"],
+            "Bearer fixture-commandcode-key"
+        );
+        assert_eq!(request.headers()["x-api-key"], "fixture-commandcode-key");
+        let (protocol, endpoint) = wire(provider, &credentials, "fixture-model", &client)
+            .await
+            .unwrap();
+        assert_eq!(protocol, WireProtocol::Chat);
+        assert_eq!(endpoint, "/chat/completions");
     }
 }

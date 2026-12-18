@@ -90,24 +90,42 @@ pub async fn refresh_grok_bot_account(
 use crate::services::cursor_accounts::{self, Account as CursorAccount, LoginStart as CursorLogin};
 
 #[tauri::command]
-pub async fn list_cursor_accounts() -> Result<Vec<CursorAccount>, String> {
-    cursor_accounts::list().await
+pub async fn list_cursor_accounts(tool: Option<String>) -> Result<Vec<CursorAccount>, String> {
+    match cursor_client(tool.as_deref())? {
+        "cursorcli" => cursor_accounts::cli::list().await,
+        _ => cursor_accounts::list().await,
+    }
 }
 #[tauri::command]
-pub fn start_cursor_login() -> Result<CursorLogin, String> {
-    cursor_accounts::start_login()
+pub fn start_cursor_login(tool: Option<String>) -> Result<CursorLogin, String> {
+    match cursor_client(tool.as_deref())? {
+        "cursorcli" => cursor_accounts::cli::start_login(),
+        _ => cursor_accounts::start_login(),
+    }
 }
 #[tauri::command]
-pub async fn poll_cursor_login(login_id: String) -> Result<Option<CursorAccount>, String> {
-    cursor_accounts::poll_login(&login_id).await
+pub async fn poll_cursor_login(
+    login_id: String,
+    tool: Option<String>,
+) -> Result<Option<CursorAccount>, String> {
+    match cursor_client(tool.as_deref())? {
+        "cursorcli" => cursor_accounts::cli::poll_login(&login_id).await,
+        _ => cursor_accounts::poll_login(&login_id).await,
+    }
 }
 #[tauri::command]
 pub fn cancel_cursor_login(login_id: String) -> Result<(), String> {
     cursor_accounts::cancel_login(&login_id)
 }
 #[tauri::command]
-pub async fn switch_cursor_account(account_id: String) -> Result<CursorAccount, String> {
-    cursor_accounts::switch(&account_id).await
+pub async fn switch_cursor_account(
+    account_id: String,
+    tool: Option<String>,
+) -> Result<CursorAccount, String> {
+    match cursor_client(tool.as_deref())? {
+        "cursorcli" => cursor_accounts::cli::switch(&account_id).await,
+        _ => cursor_accounts::switch(&account_id).await,
+    }
 }
 #[tauri::command]
 pub async fn delete_cursor_account(account_id: String) -> Result<(), String> {
@@ -116,118 +134,57 @@ pub async fn delete_cursor_account(account_id: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn refresh_cursor_account(
     account_id: String,
+    tool: Option<String>,
 ) -> Result<crate::services::cursor_usage::Usage, String> {
-    cursor_accounts::refresh(&account_id).await
+    match cursor_client(tool.as_deref())? {
+        "cursorcli" => cursor_accounts::cli::refresh(&account_id).await,
+        _ => cursor_accounts::refresh(&account_id).await,
+    }
 }
 
-/// Copy a built-in tool's bundle to the user's ~/.echobird/<id>/ directory so
-/// the "我的AI项目" page can present real, navigable, editable reference
-/// files (Reversi / Translator). This is a one-way dead copy — editing or
-/// deleting any file here has **no effect** on EchoBird's actual launch of
-/// that tool, which always uses the original bundle inside the app. Idempotent:
-/// files the user already has (kept previous copy, hand-edited) are NOT
-/// overwritten on subsequent seeds.
-///
-/// Returns the destination directory's absolute path so the frontend can
-/// build the per-file paths it stores in the project record.
-#[tauri::command]
-pub async fn seed_builtin_to_user_dir(tool_id: String) -> Result<String, String> {
-    use std::fs;
-
-    // Source: <resource>/tools/<id>/  — game.html + <id>.svg are shipped in
-    // tools/<id>/ alongside paths.json + models.json (duplicated from
-    // public/ at build time so the user reference copy and the in-app
-    // WebView launcher share the same byte-for-byte content).
-    let tools_dir = tool_manager::find_tools_dir()
-        .ok_or_else(|| "Could not resolve bundled tools directory".to_string())?;
-    let src_dir = tools_dir.join(&tool_id);
-    if !src_dir.exists() {
-        return Err(format!(
-            "Bundled tool '{}' not found at {:?}",
-            tool_id, src_dir
-        ));
+fn cursor_client(tool: Option<&str>) -> Result<&str, String> {
+    match tool.unwrap_or("cursor") {
+        "cursor" => Ok("cursor"),
+        "cursorcli" => Ok("cursorcli"),
+        _ => Err("accountError.invalidAccount".into()),
     }
-
-    // Destination: ~/.echobird/<id>/
-    let home = dirs::home_dir().ok_or_else(|| "Could not resolve home dir".to_string())?;
-    let dst_dir = home.join(".echobird").join(&tool_id);
-    fs::create_dir_all(&dst_dir).map_err(|e| format!("Failed to create {:?}: {}", dst_dir, e))?;
-
-    // Copy the runtime files that users can study. The seeded directory
-    // mirrors exactly what an end-user authoring their own AI project needs
-    // to prepare — launcher + icon + models.json (generated below). We do
-    // NOT copy:
-    //   • bundle's models.json (internal write-map schema; we write a
-    //     clean 4-field template instead — see below)
-    //   • bundle's paths.json (EchoBird-internal metadata: launchType,
-    //     configDir, apiProtocol, etc. — none of which user-authored
-    //     projects need; user projects register via the "我的AI项目"
-    //     dialog and metadata lives in localStorage, not a file)
-    let icon_name = format!("{}.svg", tool_id);
-    let files: [&str; 2] = ["game.html", &icon_name];
-
-    for name in files {
-        let src = src_dir.join(name);
-        let dst = dst_dir.join(name);
-        if dst.exists() {
-            continue; // user may have edited / kept the previous copy
-        }
-        if !src.exists() {
-            log::warn!("[Seed] Source missing: {:?}", src);
-            continue;
-        }
-        fs::copy(&src, &dst).map_err(|e| format!("Copy {:?} -> {:?} failed: {}", src, dst, e))?;
-    }
-
-    // models.json — flat 4-field template the user can copy into their own
-    // AI project. After registering that project under "我的AI项目",
-    // clicking 仅修改 / 启动 writes the chosen model's 4 fields into
-    // their models.json at these exact keys. Idempotent: don't clobber an
-    // existing copy.
-    let models_template = dst_dir.join("models.json");
-    if !models_template.exists() {
-        let content = "{\n  \"modelId\": \"\",\n  \"baseUrl\": \"\",\n  \"anthropicUrl\": \"\",\n  \"apiKey\": \"\"\n}\n";
-        fs::write(&models_template, content)
-            .map_err(|e| format!("Failed to write models.json template: {}", e))?;
-    }
-
-    // README.txt — generated, English only (intentionally — keeping i18n debt
-    // off a static file dropped into the user's home).
-    let readme = dst_dir.join("README.txt");
-    if !readme.exists() {
-        let content = format!(
-            "EchoBird built-in tool: {tool_id}\n\n\
-This folder is a personal reference copy. Edit, delete, or copy it freely —\n\
-none of these changes affect EchoBird's actual launch of {tool_id}, which\n\
-always uses the original bundle inside the EchoBird application itself.\n\n\
-The 3 files map 1:1 to the 3 file fields you fill in when registering\n\
-your own AI project under 'My AI Projects' in EchoBird:\n\
-  - game.html        Launcher — your app/game entry point. This file shows\n\
-                     how to call an LLM, read the model config EchoBird\n\
-                     injects via window.__MODEL_CONFIG__, and render the\n\
-                     experience. Replace with your own .html / .exe / .bat\n\
-                     / whatever you launch.\n\
-  - {tool_id}.svg    Icon — any .ico / .svg / .png works.\n\
-  - models.json      4-field template (modelId / baseUrl / anthropicUrl /\n\
-                     apiKey). Copy this into your own AI project: when you\n\
-                     register the project under 'My AI Projects', clicking\n\
-                     Apply writes the chosen model's 4 fields into your\n\
-                     models.json at these exact keys.\n\n\
-Use this folder as a starting point: copy the 3 files into your own\n\
-project, edit game.html + models.json to taste, then register the new\n\
-paths under 'My AI Projects' in EchoBird.\n",
-            tool_id = tool_id
-        );
-        fs::write(&readme, content).map_err(|e| format!("Failed to write README: {}", e))?;
-    }
-
-    Ok(dst_dir.to_string_lossy().to_string())
 }
 
-/// Scan all installed tools and return detection results
 #[tauri::command]
 pub async fn scan_tools() -> Result<Vec<DetectedTool>, String> {
     Ok(tool_manager::scan_tools().await)
+}
+
+#[tauri::command]
+pub async fn list_system_applications(
+    force_refresh: bool,
+) -> Result<Vec<tool_manager::system_applications::SystemApplication>, String> {
+    Ok(tool_manager::system_applications::list(force_refresh)
+        .await?
+        .as_ref()
+        .clone())
+}
+
+#[tauri::command]
+pub async fn get_system_application_icon(id: String) -> Result<Option<String>, String> {
+    tool_manager::system_applications::icon(&id).await
+}
+
+#[tauri::command]
+pub async fn get_system_application_details(
+    id: String,
+) -> Result<tool_manager::system_applications::ApplicationDetails, String> {
+    tool_manager::system_applications::details(&id).await
+}
+
+#[tauri::command]
+pub async fn get_tool_configuration_paths(tool_id: String) -> Result<Vec<String>, String> {
+    tool_manager::system_applications::managed_configuration_paths(tool_id).await
+}
+
+#[tauri::command]
+pub async fn launch_system_application(id: String) -> Result<(), String> {
+    crate::services::process_manager::launch_system_application(&id).await
 }
 
 /// Apply a model configuration to a tool
@@ -303,200 +260,6 @@ pub fn delete_codex_account(account_id: String) -> Result<(), String> {
         &account_id,
         codex_accounts::delete_account(&account_id),
     )
-}
-
-/// Apply a model config to a user-authored project's models.json.
-/// Writes the 4 canonical ModelInfo fields — `modelId`, `baseUrl`,
-/// `anthropicUrl`, `apiKey` — at the top level of the file. Existing
-/// top-level keys are preserved (merge, not overwrite). Silent on every
-/// failure: these are user-authored projects, broken paths / write
-/// permission errors are the user's problem to debug. Caller ignores Err.
-#[tauri::command]
-pub async fn apply_user_project_model(
-    models_json_path: String,
-    model_info: ModelInfo,
-) -> Result<(), String> {
-    use serde_json::Value;
-    use std::fs;
-    use std::path::Path;
-
-    let models_path = Path::new(&models_json_path);
-
-    let mut info = model_info;
-    if let Some(ref encrypted_key) = info.api_key {
-        let decrypted = crate::services::model_manager::decrypt_key_for_use(encrypted_key);
-        if !decrypted.is_empty() {
-            info.api_key = Some(decrypted);
-        }
-    }
-
-    let mut config_root: Value = match fs::read_to_string(models_path) {
-        Ok(s) => serde_json::from_str(&s).unwrap_or(Value::Object(Default::default())),
-        Err(_) => Value::Object(Default::default()),
-    };
-    if !config_root.is_object() {
-        config_root = Value::Object(Default::default());
-    }
-    let obj = config_root.as_object_mut().unwrap();
-
-    // Always write all 4 keys — mirror the chosen model exactly, including
-    // empty values. None / undefined becomes "". No filtering, no
-    // synthesizing. Other top-level keys in the user's file are left
-    // untouched (we own these 4 keys; everything else is the user's).
-    obj.insert(
-        "modelId".to_string(),
-        Value::String(info.model.clone().unwrap_or_default()),
-    );
-    obj.insert(
-        "baseUrl".to_string(),
-        Value::String(info.base_url.clone().unwrap_or_default()),
-    );
-    obj.insert(
-        "anthropicUrl".to_string(),
-        Value::String(info.anthropic_url.clone().unwrap_or_default()),
-    );
-    obj.insert(
-        "apiKey".to_string(),
-        Value::String(info.api_key.clone().unwrap_or_default()),
-    );
-
-    if let Some(parent) = models_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let serialized = serde_json::to_string_pretty(&config_root)
-        .map_err(|e| format!("Failed to serialise config: {e}"))?;
-    fs::write(models_path, serialized)
-        .map_err(|e| format!("Failed to write {models_json_path}: {e}"))?;
-
-    Ok(())
-}
-
-/// Launch a user-authored project's launcher via the OS default handler.
-/// HTML → system browser, .exe / .bat → executed, CLI scripts → whatever
-/// the user's OS associates. We don't second-guess: hand the path to the
-/// shell and let the OS dispatch. Silent on failure.
-#[tauri::command]
-pub async fn launch_user_project(launcher_path: String) -> Result<(), String> {
-    log::info!("[LaunchUserProject] Opening: {}", launcher_path);
-
-    // Match open_folder's pattern: spawn the OS-native dispatcher per
-    // platform. `explorer <path>` on Windows triggers the file's
-    // default association the same way double-clicking would (folders
-    // open in a new window; .exe / .bat / .html / .py / etc. go to
-    // whatever the user has associated). `open` and `xdg-open` are the
-    // macOS / Linux equivalents. Avoids tauri-plugin-shell's deprecated
-    // .open(), and stays consistent with how we open folders.
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(&launcher_path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to open {launcher_path}: {e}"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&launcher_path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to open {launcher_path}: {e}"))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&launcher_path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to open {launcher_path}: {e}"))
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = launcher_path;
-        Err("Not supported on Android".to_string())
-    }
-}
-
-/// Launch a built-in tool (game/utility) in a new WebView window
-#[tauri::command]
-pub async fn launch_game(
-    app_handle: tauri::AppHandle,
-    tool_id: String,
-    _launch_file: String,
-    model_config: Option<serde_json::Value>,
-) -> Result<serde_json::Value, String> {
-    #[cfg(not(target_os = "android"))]
-    {
-        use tauri::Manager;
-
-        let window_label = format!("tool-{}", tool_id);
-
-        // If window already exists, just focus it
-        if let Some(existing) = app_handle.get_webview_window(&window_label) {
-            let _ = existing.show();
-            let _ = existing.set_focus();
-            return Ok(serde_json::json!({ "success": true }));
-        }
-
-        // Determine window size based on tool
-        let (width, height, title) = match tool_id.as_str() {
-            "reversi" => (860.0, 680.0, "Reversi"),
-            "translator" => (800.0, 560.0, "AI Translate"),
-            _ => (800.0, 600.0, "Tool"),
-        };
-
-        let app_path = format!("tools/{}.html", tool_id);
-
-        let init_script = {
-            // Read current app locale from settings (falls back to empty = browser default)
-            let locale = crate::commands::settings_commands::get_settings()
-                .locale
-                .unwrap_or_default();
-
-            let mut script = format!("window.__APP_LOCALE__ = {:?};", locale);
-
-            if let Some(mut config) = model_config {
-                // Decrypt API key if it's encrypted (frontend stores encrypted keys as enc:v1:...)
-                // Without this, the tool window receives an encrypted key and gets 401 from all APIs.
-                if let Some(api_key_val) = config.get("apiKey").and_then(|v| v.as_str()) {
-                    let decrypted =
-                        crate::services::model_manager::decrypt_key_for_use(api_key_val);
-                    if !decrypted.is_empty() {
-                        config["apiKey"] = serde_json::Value::String(decrypted);
-                    }
-                }
-                script.push_str(&format!("\nwindow.__MODEL_CONFIG__ = {};", config));
-            }
-            script
-        };
-
-        let mut builder = tauri::WebviewWindowBuilder::new(
-            &app_handle,
-            &window_label,
-            tauri::WebviewUrl::App(app_path.into()),
-        )
-        .title(title)
-        .inner_size(width, height)
-        .resizable(true)
-        .decorations(false)
-        .center();
-
-        if !init_script.is_empty() {
-            builder = builder.initialization_script(&init_script);
-        }
-
-        let _window = builder
-            .build()
-            .map_err(|e| format!("Failed to create window: {}", e))?;
-
-        log::info!("[ToolCommands] Launched {} in new window", tool_id);
-        Ok(serde_json::json!({ "success": true }))
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = (app_handle, tool_id, _launch_file, model_config);
-        Err("Not available on mobile".to_string())
-    }
 }
 
 /// Open a folder in the system file manager
@@ -619,7 +382,7 @@ pub async fn open_tool_paths_config() -> Result<String, String> {
     log::info!("[ToolPaths] Opening override file: {}", resolved);
 
     // Open the FILE with the OS default handler (editor / Notepad). Same
-    // pattern as launch_user_project: `explorer <file>` dispatches the file's
+    // dispatcher: `explorer <file>` opens the file's
     // default association exactly like a double-click.
     #[cfg(target_os = "windows")]
     {
@@ -658,7 +421,8 @@ pub async fn list_claude_code_accounts(
 }
 
 #[tauri::command]
-pub fn start_claude_code_login() -> Result<crate::services::claude_code_oauth::LoginStart, String> {
+pub async fn start_claude_code_login(
+) -> Result<crate::services::claude_code_oauth::LoginStart, String> {
     crate::services::claude_code_oauth::start()
 }
 
@@ -671,7 +435,7 @@ pub async fn complete_claude_code_login(
 }
 
 #[tauri::command]
-pub fn cancel_claude_code_login(login_id: String) -> Result<(), String> {
+pub async fn cancel_claude_code_login(login_id: String) -> Result<(), String> {
     crate::services::claude_code_oauth::cancel(&login_id)
 }
 
@@ -687,6 +451,15 @@ pub async fn refresh_claude_code_account_quota(
     account_id: String,
 ) -> Result<crate::services::claude_code_accounts::ClaudeCodeAccount, String> {
     crate::services::claude_code_accounts::refresh(&account_id).await
+}
+
+#[tauri::command]
+pub async fn warm_up_claude_code_account(
+    account_id: String,
+) -> Result<crate::services::claude_code_accounts::ClaudeCodeAccount, String> {
+    let executable = crate::services::tool_manager::get_tool_exe_path("claudecode")
+        .ok_or("accountError.claudeCodeRequired")?;
+    crate::services::claude_code_accounts::warm_up(&account_id, &executable).await
 }
 
 #[tauri::command]
@@ -975,23 +748,27 @@ pub async fn list_claude_desktop_accounts(
 }
 #[tauri::command]
 pub async fn start_claude_desktop_login(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
 ) -> Result<crate::services::claude_desktop_accounts::LoginStart, String> {
-    crate::services::claude_desktop_accounts::start_login(app).await
+    crate::services::claude_desktop_accounts::start_login().await
+}
+#[tauri::command]
+pub async fn reset_claude_desktop_login() -> Result<(), String> {
+    crate::services::claude_desktop_accounts::reset_login().await
 }
 #[tauri::command]
 pub async fn poll_claude_desktop_login(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     login_id: String,
 ) -> Result<crate::services::claude_desktop_accounts::LoginPoll, String> {
-    crate::services::claude_desktop_accounts::poll_login(&app, &login_id).await
+    crate::services::claude_desktop_accounts::poll_login(&login_id).await
 }
 #[tauri::command]
 pub async fn cancel_claude_desktop_login(
-    app: tauri::AppHandle,
+    _app: tauri::AppHandle,
     login_id: String,
 ) -> Result<(), String> {
-    crate::services::claude_desktop_accounts::cancel_login(&app, &login_id).await
+    crate::services::claude_desktop_accounts::cancel_login(&login_id).await
 }
 #[tauri::command]
 pub async fn switch_claude_desktop_account(
@@ -1004,6 +781,14 @@ pub async fn refresh_claude_desktop_account(
     account_id: String,
 ) -> Result<crate::services::claude_desktop_accounts::Account, String> {
     crate::services::claude_desktop_accounts::refresh(&account_id).await
+}
+#[tauri::command]
+pub async fn warm_up_claude_desktop_account(
+    account_id: String,
+) -> Result<crate::services::claude_desktop_accounts::Account, String> {
+    let executable = crate::services::tool_manager::get_tool_exe_path("claudecode")
+        .ok_or("accountError.claudeCodeRequired")?;
+    crate::services::claude_desktop_accounts::warm_up(&account_id, &executable).await
 }
 #[tauri::command]
 pub async fn delete_claude_desktop_account(account_id: String) -> Result<(), String> {
@@ -1167,4 +952,68 @@ pub async fn delete_devin_account(account_id: String) -> Result<(), String> {
         &account_id,
         crate::services::devin_accounts::delete(&account_id).await,
     )
+}
+
+#[tauri::command]
+pub(crate) async fn list_app_library(
+    tool_id: String,
+    kind: crate::services::app_library::Kind,
+) -> Result<Vec<crate::services::app_library::Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::services::app_library::list(&tool_id, kind))
+        .await
+        .map_err(|_| "readFailed".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn copy_app_library_entry(
+    tool_id: String,
+    kind: crate::services::app_library::Kind,
+    id: String,
+    targets: Vec<String>,
+) -> Result<Vec<crate::services::app_library::CopyResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::app_library::copy(&tool_id, kind, &id, &targets)
+    })
+    .await
+    .map_err(|_| "writeFailed".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn remove_app_library_entry(
+    tool_id: String,
+    kind: crate::services::app_library::Kind,
+    id: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::app_library::remove(&tool_id, kind, &id)
+    })
+    .await
+    .map_err(|_| "writeFailed".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn toggle_app_library_entry(
+    tool_id: String,
+    kind: crate::services::app_library::Kind,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::app_library::toggle(&tool_id, kind, &id, enabled)
+    })
+    .await
+    .map_err(|_| "writeFailed".to_owned())?
+}
+
+#[tauri::command]
+pub(crate) async fn add_app_library_mcp(
+    tool_id: String,
+    name: String,
+    definition: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::app_library::add_mcp(&tool_id, &name, &definition)
+    })
+    .await
+    .map_err(|_| "writeFailed".to_owned())?
 }

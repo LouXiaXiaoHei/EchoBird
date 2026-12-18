@@ -4,7 +4,7 @@ import { ModelListCard } from './ModelListCard';
 import { ModelCard } from './cards/ModelCard';
 import type { ModelUsageData } from '../api/models';
 
-vi.mock('../hooks/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
+vi.mock('../hooks/useI18n', () => ({ useI18n: () => ({ locale: 'en', t: (key: string) => key }) }));
 vi.mock('./ConfirmDialog', () => ({ useConfirm: () => async () => true }));
 
 describe('multi-window model quotas', () => {
@@ -62,7 +62,54 @@ describe('multi-window model quotas', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('renders three labeled bars and blocks repeated usage refreshes', () => {
+  it('shows monetary balance alongside a plan and keeps the plan amount in its own unit', () => {
+    const plan: ModelUsageData = {
+      quotas: [
+        {
+          period: 'monthly',
+          percentage: 27.5,
+          resetAt: now + 86400_000,
+          amounts: { used: 27.5, remaining: 72.5, unit: 'USD' },
+        },
+        { percentage: 0, resetAt: 0, balance: 25, balanceUnit: 'USD' },
+      ],
+    };
+    act(() => {
+      renderer = create(
+        <>
+          <ModelCard id="test" name="Cloud" type="CLOUD" usageData={plan} />
+          <ModelListCard
+            model={{ internalId: 'test', name: 'Cloud', baseUrl: '', apiKey: '' }}
+            selection={null}
+            onSelect={vi.fn()}
+            usage={plan}
+            t={(key) => key}
+          />
+        </>
+      );
+    });
+    const text = JSON.stringify(renderer.toJSON());
+    expect(text).toContain('model.quota.used 27.5 · model.quota.remaining 72.5 USD');
+    expect(text).toContain('1mo 72.5% 1d0h · model.balance 25.00 USD');
+  });
+
+  it('preserves the balance unit in a compact model row with a single quota', () => {
+    act(() => {
+      renderer = create(
+        <ModelListCard
+          model={{ internalId: 'test', name: 'Cloud', baseUrl: '', apiKey: '' }}
+          selection={null}
+          onSelect={vi.fn()}
+          usage={{ quotas: [{ percentage: 0, resetAt: 0, balance: 12, balanceUnit: 'Credits' }] }}
+          t={(key) => key}
+        />
+      );
+    });
+    const summary = renderer.root.findByProps({ 'aria-label': 'model.balance 12.00 Credits' });
+    expect(summary.children).toContain('model.balance 12.00 Credits');
+  });
+
+  it('heads the card with the quota that runs out first and labels every bar', () => {
     const onRefresh = vi.fn();
     act(() => {
       renderer = create(
@@ -70,7 +117,6 @@ describe('multi-window model quotas', () => {
           id="test"
           name="OpenCode Go"
           type="CLOUD"
-          viewMode="usage"
           usageData={usage}
           onRefresh={onRefresh}
           isRefreshingUsage
@@ -88,6 +134,11 @@ describe('multi-window model quotas', () => {
     expect(refresh.props.disabled).toBe(true);
     act(() => refresh.props.onClick({ stopPropagation: vi.fn() }));
     expect(onRefresh).not.toHaveBeenCalled();
-    expect(JSON.stringify(renderer.toJSON())).toContain('—');
+    const text = JSON.stringify(renderer.toJSON());
+    // The five-hour quota is the headline, with its countdown; the others sit beside it.
+    expect(text).toContain('1%');
+    expect(text).toContain('4h8m');
+    expect(text).toContain('80%');
+    expect(text).toContain('20%');
   });
 });

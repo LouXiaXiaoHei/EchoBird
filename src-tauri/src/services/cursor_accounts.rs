@@ -1,5 +1,7 @@
 //! Cursor 3.22 account state in the default user-data directory.
 //! Only authentication keys and team selection are changed, in one SQLite transaction.
+pub(crate) mod cli;
+pub(crate) mod speech;
 use super::cursor_auth::{
     cipher, claims, decrypt, encrypt, identity, read, write, Cipher, LoginFlow,
 };
@@ -34,6 +36,10 @@ struct Saved {
     // EchoBird never persists Cursor's plaintext SQLite tokens in its own account store.
     session: String,
     applied: bool,
+    #[serde(default)]
+    cli_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
     #[serde(default)]
     usage: Option<Usage>,
 }
@@ -148,12 +154,18 @@ fn saved(credentials: &Credentials, key: &Cipher, applied: bool) -> Result<Saved
             &serde_json::to_string(credentials).map_err(|_| "accountError.format")?,
         )?,
         applied,
+        cli_applied: false,
+        email: Some(summary(credentials, None)?.email),
         usage: None,
     })
 }
 fn credentials(id: &str, saved: &Saved, key: &Cipher) -> Result<Credentials, String> {
-    let value: Credentials =
-        serde_json::from_str(&decrypt(key, &saved.session)?).map_err(|_| "accountError.format")?;
+    let raw = if saved.session.starts_with("enc:v1:") {
+        super::model_manager::decrypt_key_for_use(&saved.session)
+    } else {
+        decrypt(key, &saved.session)?
+    };
+    let value: Credentials = serde_json::from_str(&raw).map_err(|_| "accountError.format")?;
     if summary(&value, None)?.id != id {
         return Err("accountError.invalidAccount".into());
     }
@@ -184,7 +196,10 @@ fn sync_native(
             {
                 entry.usage = None;
             }
-            entry.session = saved(current, key, true)?.session;
+            let replacement = saved(current, key, true)?;
+            entry.session = replacement.session;
+            entry.email = replacement.email;
+            entry.cli_applied = false;
         }
     }
     Ok(())
@@ -267,9 +282,10 @@ pub async fn list() -> Result<Vec<Account>, String> {
         .map(|c| identity(&c.access_token))
         .transpose()?;
     let result = store
-        .iter()
+        .iter_mut()
         .map(|(id, saved)| {
             let mut account = summary(&credentials(id, saved, &key)?, active.as_deref())?;
+            saved.email = Some(account.email.clone());
             account.usage = saved.usage.clone();
             Ok(account)
         })
@@ -298,6 +314,10 @@ pub async fn refresh(id: &str) -> Result<Usage, String> {
             store.get(id).ok_or("accountError.invalidAccount")?,
             &key,
         )?;
+        store
+            .get_mut(id)
+            .ok_or("accountError.invalidAccount")?
+            .email = Some(summary(&login, None)?.email);
         write(&path, &store)?;
         (login.access_token, login.team_id)
     };
@@ -361,15 +381,72 @@ pub async fn switch(id: &str) -> Result<Account, String> {
         store.get(id).ok_or("accountError.invalidAccount")?,
         &key,
     )?;
-    write(&path, &store)?;
-    apply(&mut db, &selected)?;
     store
         .get_mut(id)
         .ok_or("accountError.invalidAccount")?
-        .applied = true;
+        .email = Some(summary(&selected, None)?.email);
+    write(&path, &store)?;
+    apply(&mut db, &selected)?;
+    let entry = store.get_mut(id).ok_or("accountError.invalidAccount")?;
+    entry.applied = true;
+    entry.cli_applied = false;
     write(&path, &store)?;
     summary(&selected, Some(id))
 }
+pub(crate) async fn import_native(cli_only: bool) -> Result<Option<bool>, String> {
+    let _guard = ACCOUNT_LOCK.lock().await;
+    let current = if cli_only {
+        cli::read_native()?
+    } else {
+        let dir = data_dir()?;
+        if !dir.join("User/globalStorage/state.vscdb").is_file() {
+            return Ok(None);
+        }
+        native(&database(&dir, false)?)?
+    };
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let account = summary(&current, None)?;
+    let path = store_path()?;
+    let mut rows: Store = if path.exists() {
+        read(&path)?
+    } else {
+        Store::new()
+    };
+    if rows.iter().any(|(id, s)| {
+        super::auto_import::native::same_account(
+            &account.id,
+            &account.email,
+            id,
+            s.email.as_deref().unwrap_or_default(),
+        )
+    }) {
+        return Ok(Some(false));
+    }
+    let encrypted = super::secret_store::encrypt(
+        &serde_json::to_string(&current).map_err(|_| "accountError.format")?,
+    )?;
+    rows.insert(
+        account.id,
+        Saved {
+            session: encrypted,
+            applied: false,
+            cli_applied: false,
+            email: Some(account.email),
+            usage: None,
+        },
+    );
+    write(&path, &rows)?;
+    Ok(Some(true))
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

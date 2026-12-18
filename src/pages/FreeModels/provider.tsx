@@ -1,7 +1,10 @@
+import { modelRepository } from '../../stores/modelRepository';
 import {
   createContext,
   useCallback,
   useContext,
+  useMemo,
+  useSyncExternalStore,
   useEffect,
   useRef,
   useState,
@@ -31,8 +34,8 @@ interface FreeModelsContextValue {
   saveRouter: (settings: api.SmartRouterSettings) => Promise<void>;
   deleteRouter: (id: string) => Promise<void>;
   setGroupEnabled: (id: string, enabled: boolean) => Promise<void>;
-  layout: 'cards' | 'list';
-  setLayout: (layout: 'cards' | 'list') => void;
+  layout: 'cards' | 'list' | 'terminal';
+  setLayout: (layout: 'cards' | 'list' | 'terminal') => void;
   activeDragId: string | null;
   setActiveDragId: (id: string | null) => void;
   catalog: FreeModelDirectory;
@@ -51,7 +54,9 @@ interface FreeModelsContextValue {
   setCandidateEnabled: (id: string, enabled: boolean) => Promise<void>;
   setRouterEnabled: (enabled: boolean) => Promise<void>;
   refresh: () => Promise<void>;
-  addSelectedModel: (model: RouteModelInput) => Promise<void>;
+  addSelectedModel: (model: RouteModelInput, options?: { copy: boolean }) => Promise<void>;
+  /** Puts another saved model (same key, other model ID) in a route slot, in its place. */
+  replaceSelectedModel: (id: string, model: RouteModelInput) => Promise<void>;
   updateSelectedModel: (model: RouteModelInput) => void;
   changeSelectedModel: (id: string, modelId: string) => Promise<ModelConfig | undefined>;
   savingModelIds: Set<string>;
@@ -121,16 +126,19 @@ export function useFreeModels() {
 export function FreeModelsProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
   const { showToast } = useToast();
-  const activePage = useNavigationStore((state) => state.activePage);
+  const configurationActive = useNavigationStore(
+    (state) => state.activePage === 'freeModels' && state.smartAccessTab === 'configuration'
+  );
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
-  const [layout, setLayoutState] = useState<'cards' | 'list'>(() => {
+  const [layout, setLayoutState] = useState<'cards' | 'list' | 'terminal'>(() => {
     try {
-      return localStorage.getItem(ROUTER_LAYOUT_KEY) === 'list' ? 'list' : 'cards';
+      const saved = localStorage.getItem(ROUTER_LAYOUT_KEY);
+      return saved === 'list' || saved === 'terminal' ? saved : 'cards';
     } catch {
       return 'cards';
     }
   });
-  const setLayout = useCallback((next: 'cards' | 'list') => {
+  const setLayout = useCallback((next: 'cards' | 'list' | 'terminal') => {
     setLayoutState(next);
     try {
       localStorage.setItem(ROUTER_LAYOUT_KEY, next);
@@ -139,7 +147,32 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
     }
   }, []);
   const [catalog, setCatalog] = useState<FreeModelDirectory>(emptyCatalog);
-  const [customModels, setCustomModels] = useState<RouteModelNode[]>([]);
+  const [routeNodes, setCustomModels] = useState<RouteModelNode[]>([]);
+  const { entities, removedIds } = useSyncExternalStore(
+    modelRepository.subscribe,
+    modelRepository.getSnapshot
+  );
+  const customModels = useMemo(
+    () =>
+      routeNodes
+        .filter((node) => !removedIds.has(node.internalId))
+        .map((node) => {
+          const model = entities[node.internalId];
+          return model
+            ? {
+                ...node,
+                provider: model.name,
+                modelId: model.modelId ?? '',
+                baseUrl: model.baseUrl,
+                anthropicUrl: model.anthropicUrl,
+                apiKey: model.apiKey,
+                accountSource: model.accountSource,
+                scope: model.scope,
+              }
+            : node;
+        }),
+    [routeNodes, entities, removedIds]
+  );
   const [proxyAccounts, setProxyAccounts] = useState<
     Partial<Record<AccountProvider, ProxyAccount[]>>
   >({});
@@ -181,7 +214,7 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (activePage !== 'freeModels') return;
+    if (!configurationActive) return;
     const providers: AccountProvider[] = JSON.parse(accountProvidersKey);
     if (providers.length === 0) return;
     let ignore = false;
@@ -200,7 +233,7 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
     return () => {
       ignore = true;
     };
-  }, [activePage, accountProvidersKey]);
+  }, [configurationActive, accountProvidersKey]);
 
   useEffect(() => {
     let cancelled = false;
@@ -217,12 +250,14 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
 
   const loadRouter = useCallback(async (preferredId = activeRouterRef.current) => {
     routerLoadedRef.current = false;
+    const modelRevision = modelRepository.getSnapshot().revision;
     const groups = await api.listSmartRouters();
     const router = groups.find((group) => group.id === preferredId) ?? groups[0];
     if (!router) throw new Error('No smart router configured');
     const configuredModels = await api.getSmartRouterCandidates(
       ...(router.id === 'smart-router' ? [] : [router.id])
     );
+    modelRepository.ingest(configuredModels, modelRevision);
     activeRouterRef.current = router.id;
     setRouters(groups);
     setActiveRouterId(router.id);
@@ -342,13 +377,13 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    if (routerLoadedRef.current && activePage !== 'freeModels') return;
+    if (routerLoadedRef.current && !configurationActive) return;
     // Keep reads and their state updates in the mutation queue, so a late
     // page-entry response cannot overwrite a newer addition or priority order.
     const load = routerMutationRef.current.catch(() => undefined).then(() => loadRouter());
     routerMutationRef.current = load;
     void load.catch((error) => console.error('Load smart router config failed:', error));
-  }, [activePage, loadRouter]);
+  }, [configurationActive, loadRouter]);
 
   const setRouterEnabled = useCallback(
     async (enabled: boolean) => {
@@ -444,10 +479,9 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
   }, [showToast, t]);
 
   const addSelectedModel = useCallback(
-    async (model: RouteModelInput) => {
+    async (model: RouteModelInput, options?: { copy: boolean }) => {
       if (groupTransition.current) throw new Error('Smart router selection is changing');
       const routerId = activeRouterRef.current;
-      const id = model.internalId;
       const addition = routerMutationRef.current
         .catch(() => undefined)
         .then(async () => {
@@ -456,10 +490,34 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
           if (!routerLoadedRef.current) await loadRouter();
           if (activeRouterRef.current !== routerId)
             throw new Error('Smart router selection changed');
+          // Creating and attaching the copy share the same queue as group changes.
+          const copy = options?.copy
+            ? await api.addModel({
+                name: model.name,
+                baseUrl: model.baseUrl,
+                anthropicUrl: model.anthropicUrl || undefined,
+                apiKey: model.apiKey ?? '',
+                accountSource: model.accountSource,
+                modelId: model.modelId,
+                scope: 'smartRouter',
+              })
+            : undefined;
+          const selected = copy ?? model;
+          const id = selected.internalId;
           const candidateIds = [...new Set([...selectedIdsRef.current, id])];
-          const router = await api.setSmartRouterCandidates(candidateIds, ...routerArgs());
-          if (!router.candidateIds.includes(id)) {
-            throw new Error(`Smart Router rejected candidate: ${id}`);
+          let router: api.SmartRouterConfig;
+          try {
+            router = await api.setSmartRouterCandidates(candidateIds, ...routerArgs());
+            if (!router.candidateIds.includes(id)) {
+              throw new Error(`Smart Router rejected candidate: ${id}`);
+            }
+          } catch (error) {
+            if (copy) {
+              await api.deleteModel(id).catch((rollbackError) => {
+                console.error('Rollback smart router model failed:', rollbackError);
+              });
+            }
+            throw error;
           }
 
           const nextIds = new Set(router.candidateIds);
@@ -470,7 +528,48 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
             ...current.filter((entry) => entry.id !== id),
             {
               id,
-              internalId: model.internalId,
+              internalId: id,
+              provider: selected.name,
+              modelId: selected.modelId ?? model.modelId,
+              baseUrl: selected.baseUrl,
+              anthropicUrl: selected.anthropicUrl,
+              apiKey: selected.apiKey,
+              accountSource: selected.accountSource,
+              scope: selected.scope,
+            },
+          ]);
+          setRouterBaseUrl(router.baseUrl.replace(/^https?:\/\//, ''));
+        });
+      routerMutationRef.current = addition;
+      await addition;
+    },
+    [loadRouter]
+  );
+
+  const replaceSelectedModel = useCallback(
+    async (id: string, model: RouteModelInput) => {
+      if (groupTransition.current) throw new Error('Smart router selection is changing');
+      if (savingModelIdsRef.current.has(id)) return;
+      const routerId = activeRouterRef.current;
+      const next = model.internalId;
+      savingModelIdsRef.current.add(id);
+      setSavingModelIds(new Set(savingModelIdsRef.current));
+      const replacement = routerMutationRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (!routerLoadedRef.current) await loadRouter();
+          if (activeRouterRef.current !== routerId)
+            throw new Error('Smart router selection changed');
+          const router = await api.replaceSmartRouterCandidate(id, next, ...routerArgs());
+          const nextIds = new Set(router.candidateIds);
+          selectedIdsRef.current = nextIds;
+          setSelectedIds(nextIds);
+          setPausedIds(new Set(router.disabledCandidateIds ?? []));
+          setCustomModels((models) => [
+            ...models.filter((entry) => entry.id !== id && entry.id !== next),
+            {
+              id: next,
+              internalId: next,
               provider: model.name,
               modelId: model.modelId,
               baseUrl: model.baseUrl,
@@ -482,8 +581,16 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
           ]);
           setRouterBaseUrl(router.baseUrl.replace(/^https?:\/\//, ''));
         });
-      routerMutationRef.current = addition;
-      await addition;
+      routerMutationRef.current = replacement.then(
+        () => undefined,
+        () => undefined
+      );
+      try {
+        await replacement;
+      } finally {
+        savingModelIdsRef.current.delete(id);
+        setSavingModelIds(new Set(savingModelIdsRef.current));
+      }
     },
     [loadRouter]
   );
@@ -491,6 +598,7 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
   const updateSelectedModel = useCallback(
     (model: RouteModelInput) => {
       if (groupTransition.current) return;
+      modelRepository.ingest([{ ...model, apiKey: model.apiKey ?? '' }]);
       routerMutationRef.current = routerMutationRef.current
         .catch(() => undefined)
         .then(async () => {
@@ -534,6 +642,7 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
             throw new Error(`Smart router model not found: ${id}`);
           const updated = await api.updateModel(id, { modelId });
           if (!updated) throw new Error(`Smart router model not found: ${id}`);
+          modelRepository.ingest([updated]);
           setCustomModels((current) =>
             current.map((entry) =>
               entry.id === id ? { ...entry, modelId: updated.modelId ?? modelId } : entry
@@ -655,6 +764,7 @@ export function FreeModelsProvider({ children }: { children: ReactNode }) {
         setRouterEnabled,
         refresh,
         addSelectedModel,
+        replaceSelectedModel,
         updateSelectedModel,
         changeSelectedModel,
         savingModelIds,

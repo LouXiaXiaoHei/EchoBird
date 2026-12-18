@@ -8,6 +8,10 @@ import { ModelIdCombobox } from '../../components/ModelIdCombobox';
 import type { ModelConfig } from '../../api/types';
 import { AddModelModal, ModelNexusProvider } from './ModelNexus';
 import { useModelNexus, type NewModelForm } from './context';
+import { useVoiceInputStore } from '../../stores/voiceInputStore';
+import { useNavigationStore } from '../../stores/navigationStore';
+import { voiceSnapshot } from '../VoiceInput/testFixtures';
+import { addVoiceApiSource, saveVoiceConfig } from '../../api/voiceInput';
 
 const { showToast, addSelectedModel, updateSelectedModel, selectedIds, t } = vi.hoisted(() => ({
   showToast: vi.fn(),
@@ -40,11 +44,17 @@ vi.mock('../../api/tauri', () => ({
   decryptSecret: vi.fn(),
   encryptSecret: vi.fn(),
   queryModelUsage: vi.fn(),
-  testModel: vi.fn(),
 }));
 vi.mock('../../api/models', () => ({
+  addModel: vi.fn(),
+  deleteModel: vi.fn(),
   getCachedUpstreamModelCatalog: vi.fn(),
   fetchUpstreamModelCatalog: vi.fn(),
+}));
+vi.mock('../../api/voiceInput', async (original) => ({
+  ...(await original<typeof import('../../api/voiceInput')>()),
+  addVoiceApiSource: vi.fn(),
+  saveVoiceConfig: vi.fn(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(() => {
@@ -118,7 +128,6 @@ function expectNoModelActions() {
   expect(api.updateModel).not.toHaveBeenCalled();
   expect(api.deleteModel).not.toHaveBeenCalled();
   expect(api.queryModelUsage).not.toHaveBeenCalled();
-  expect(api.testModel).not.toHaveBeenCalled();
   expect(api.decryptSecret).not.toHaveBeenCalled();
   expect(api.encryptSecret).not.toHaveBeenCalled();
   expect(invoke).not.toHaveBeenCalled();
@@ -141,6 +150,79 @@ afterEach(() => {
   act(() => renderer?.unmount());
   vi.clearAllMocks();
   vi.useRealTimers();
+  useVoiceInputStore.setState(useVoiceInputStore.getInitialState());
+});
+
+it.each(['mimo', 'doubao'] as const)(
+  'uses the same single-address fields for %s and attaches a voice model',
+  async (protocol) => {
+    useNavigationStore.setState({ activePage: 'voice' });
+    useVoiceInputStore.setState({ snapshot: voiceSnapshot() });
+    const speech = { ...saved, internalId: 'speech-fixture', scope: 'voiceInput' as const };
+    vi.mocked(addVoiceApiSource).mockResolvedValue([
+      voiceSnapshot({
+        config: {
+          ...voiceSnapshot().config,
+          channels: [{ kind: 'model', id: speech.internalId }],
+          apiOptions: { [speech.internalId]: { protocol } },
+          shortcutEnabled: true,
+        },
+        revision: 2,
+      }),
+      speech,
+    ]);
+    await mount();
+    await act(async () => context.setModelModalDestination('voiceInput'));
+    await openAdd({ voiceOptions: { protocol } });
+    expect(renderer!.root.findByProps({ id: 'model-config-dialog-title' }).children).toEqual([
+      'voice.addModel',
+    ]);
+    expect(renderer!.root.findAllByType('input')).toHaveLength(3);
+    expect(
+      renderer!.root.findAllByType('input').filter((node) => node.props.value === saved.baseUrl)
+    ).toHaveLength(1);
+    expect(
+      renderer!.root
+        .findAllByType('label')
+        .some((node) => node.children.includes('model.anthropicUrl'))
+    ).toBe(false);
+    expect(catalogApi.fetchUpstreamModelCatalog).not.toHaveBeenCalled();
+    await act(async () => button('model.enterSave').props.onClick());
+    expect(addVoiceApiSource).toHaveBeenCalledWith(
+      expect.objectContaining({ baseUrl: saved.baseUrl, options: { protocol } })
+    );
+    expect(api.addModel).not.toHaveBeenCalled();
+    expect(addSelectedModel).not.toHaveBeenCalled();
+    expect(useVoiceInputStore.getState().snapshot?.config.channels).toEqual([
+      { kind: 'model', id: 'speech-fixture' },
+    ]);
+    expect(useVoiceInputStore.getState().snapshot?.config.apiOptions).toEqual({
+      'speech-fixture': { protocol },
+    });
+    expect(context.showAddModelModal).toBe(false);
+  }
+);
+
+it('allows a full voice source form and reports the limit only on Save without writing anything', async () => {
+  const config = {
+    ...voiceSnapshot().config,
+    channels: [1, 2, 3].map((id) => ({ kind: 'model' as const, id: String(id) })),
+  };
+  useNavigationStore.setState({ activePage: 'voice' });
+  useVoiceInputStore.setState({ snapshot: voiceSnapshot({ config }) });
+  await mount();
+  await act(async () => context.setModelModalDestination('voiceInput'));
+  await openAdd({ voiceOptions: { protocol: 'openai' } });
+  expect(button('model.enterSave').props.disabled).toBe(false);
+  expect(showToast).not.toHaveBeenCalled();
+  await act(async () => button('model.enterSave').props.onClick());
+  expect(showToast).toHaveBeenCalledExactlyOnceWith('error', 'voice.error.channels');
+  expect(context.showAddModelModal).toBe(true);
+  expect(addVoiceApiSource).not.toHaveBeenCalled();
+  expect(catalogApi.addModel).not.toHaveBeenCalled();
+  expect(api.addModel).not.toHaveBeenCalled();
+  expect(saveVoiceConfig).not.toHaveBeenCalled();
+  expect(useVoiceInputStore.getState().snapshot?.config).toEqual(config);
 });
 
 it('adds an API model when Smart Router already has more than twenty candidates', async () => {
@@ -170,7 +252,6 @@ it.each(['', '   '])('saves a custom Smart Router API with a blank key (%j)', as
   );
   expect(addSelectedModel).toHaveBeenCalledWith(expect.objectContaining({ apiKey }));
   expect(api.deleteModel).not.toHaveBeenCalled();
-  expect(api.testModel).not.toHaveBeenCalled();
   expect(showToast).not.toHaveBeenCalled();
   expect(context.showAddModelModal).toBe(false);
 });
@@ -187,7 +268,6 @@ it('saves an existing Smart Router API after clearing its key', async () => {
     expect.objectContaining({ apiKey: '' })
   );
   expect(updateSelectedModel).toHaveBeenCalledWith(expect.objectContaining({ apiKey: '' }));
-  expect(api.testModel).not.toHaveBeenCalled();
   expect(api.decryptSecret).not.toHaveBeenCalled();
   expect(showToast).not.toHaveBeenCalled();
   expect(context.showAddModelModal).toBe(false);
@@ -242,9 +322,21 @@ it('opens saved API Edit through the shared handler, refreshes manually and writ
   );
   expect(context.showAddModelModal).toBe(false);
   expect(api.queryModelUsage).not.toHaveBeenCalled();
-  expect(api.testModel).not.toHaveBeenCalled();
   expect(api.decryptSecret).not.toHaveBeenCalled();
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it('loads the upstream catalog on opening a saved API Edit without a cache', async () => {
+  await mount();
+  expect(catalogApi.fetchUpstreamModelCatalog).not.toHaveBeenCalled();
+  await act(async () => context.handleCardEdit(saved));
+  const input = { baseUrl: saved.baseUrl, anthropicUrl: '', apiKey: saved.apiKey };
+  expect(catalogApi.getCachedUpstreamModelCatalog).toHaveBeenCalledExactlyOnceWith(input);
+  expect(catalogApi.fetchUpstreamModelCatalog).toHaveBeenCalledExactlyOnceWith(input);
+  expect(field().props.options).toEqual(directory.models.map((model) => model.id));
+  expect(context.newModelForm.modelId).toBe(saved.modelId);
+  expectNoModelActions();
+  expect(showToast).not.toHaveBeenCalled();
 });
 
 it('automatically refreshes an explicitly opened provider Add and debounces changes from its API key input', async () => {
@@ -339,4 +431,122 @@ it('deactivates model fetching immediately on Cancel and ignores success during 
   await advance(2000);
   expect(context.showAddModelModal).toBe(false);
   expect(catalogApi.fetchUpstreamModelCatalog).toHaveBeenCalledOnce();
+});
+
+it('switches regional editions in place, keeping a typed name and key', async () => {
+  const variants = [
+    {
+      name: 'MiniMax CN',
+      label: 'MiniMax CN',
+      url: 'https://www.minimax.cn',
+      baseUrl: 'https://api.minimax.cn/v1',
+      anthropicUrl: 'https://api.minimax.cn/anthropic',
+      modelIdOptions: [],
+    },
+    {
+      name: 'MiniMax EN',
+      label: 'MiniMax EN',
+      url: 'https://www.minimax.io',
+      baseUrl: 'https://api.minimax.io/v1',
+      anthropicUrl: 'https://api.minimax.io/anthropic',
+      modelIdOptions: ['preset-model'],
+    },
+  ];
+  await mount();
+  await openAdd({
+    name: 'MiniMax CN',
+    baseUrl: variants[0].baseUrl,
+    anthropicUrl: variants[0].anthropicUrl,
+    modelId: '',
+    modelIdOptions: [],
+    directoryVariants: variants,
+  });
+  const tab = (name: string) =>
+    renderer!.root
+      .findAll((node) => node.type === 'button' && node.props['aria-pressed'] !== undefined)
+      .find((node) => node.children.includes(name))!;
+  expect(tab('MiniMax CN').props['aria-pressed']).toBe(true);
+  const site = () =>
+    renderer!.root.findAll(
+      (node) => node.type === 'button' && /website$/.test(node.props['aria-label'] ?? '')
+    )[0]?.props['aria-label'];
+  expect(site()).toBe('Open MiniMax CN website');
+  await act(async () => tab('MiniMax EN').props.onClick());
+  expect(context.newModelForm).toMatchObject({
+    name: 'MiniMax EN',
+    baseUrl: variants[1].baseUrl,
+    anthropicUrl: variants[1].anthropicUrl,
+    apiKey: 'fixture-key',
+    modelId: '',
+    modelIdOptions: ['preset-model'],
+  });
+  expect(tab('MiniMax EN').props['aria-pressed']).toBe(true);
+  expect(site()).toBe('Open MiniMax EN website');
+  await act(async () => context.setNewModelForm((prev) => ({ ...prev, name: 'My MiniMax' })));
+  await act(async () => tab('MiniMax CN').props.onClick());
+  expect(context.newModelForm).toMatchObject({ name: 'My MiniMax', baseUrl: variants[0].baseUrl });
+  expectNoModelActions();
+});
+
+it('preserves the encrypted key and form when local decryption is unavailable', async () => {
+  await mount();
+  await act(async () => context.handleCardEdit(saved));
+  vi.mocked(api.decryptSecret).mockRejectedValueOnce(new Error('fixture identity unavailable'));
+  const lock = renderer!.root
+    .findAllByType('button')
+    .find((button) =>
+      button.findAllByType('svg').some((svg) => String(svg.props.className).includes('lucide-lock'))
+    )!;
+  expect(lock).toBeTruthy();
+  await act(async () => lock.props.onClick());
+  expect(context.newModelForm.apiKey).toBe(saved.apiKey);
+  expect(context.showAddModelModal).toBe(true);
+  expect(api.updateModel).not.toHaveBeenCalled();
+  expect(showToast).toHaveBeenCalledWith('error', 'key.decryptFailed');
+  const replace = renderer!.root
+    .findAllByType('button')
+    .find((button) => button.children.includes('key.replace'))!;
+  expect(replace).toBeTruthy();
+  act(() => replace.props.onClick());
+  expect(context.newModelForm.apiKey).toBe('');
+  expect(api.updateModel).not.toHaveBeenCalled();
+  expect(saved.apiKey).toBe('enc:v1:opaque-fixture');
+});
+
+it('ignores a late decryption result after the key has been edited', async () => {
+  await mount();
+  await act(async () => context.handleCardEdit(saved));
+  let finish!: (plain: string) => void;
+  vi.mocked(api.decryptSecret).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    })
+  );
+  const lock = renderer!.root
+    .findAllByType('button')
+    .find((button) =>
+      button.findAllByType('svg').some((svg) => String(svg.props.className).includes('lucide-lock'))
+    )!;
+  act(() => {
+    void lock.props.onClick();
+  });
+  act(() => context.setNewModelForm((current) => ({ ...current, apiKey: 'new-user-value' })));
+  await act(async () => finish('stale-plain-value'));
+  expect(context.newModelForm.apiKey).toBe('new-user-value');
+  expect(api.updateModel).not.toHaveBeenCalled();
+  expect(showToast).not.toHaveBeenCalled();
+});
+
+it('clears the old unavailable-key hint only after explicit replacement in the draft', async () => {
+  await mount();
+  vi.mocked(api.isKeyDestroyed).mockResolvedValueOnce(true);
+  await act(async () => context.handleCardEdit(saved));
+  expect(context.keyDestroyed).toBe(true);
+  const replace = renderer!.root
+    .findAllByType('button')
+    .find((button) => button.children.includes('key.replace'))!;
+  act(() => replace.props.onClick());
+  expect(context.keyDestroyed).toBe(false);
+  expect(context.newModelForm.apiKey).toBe('');
+  expect(api.updateModel).not.toHaveBeenCalled();
 });

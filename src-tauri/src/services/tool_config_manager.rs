@@ -2,9 +2,10 @@
 // Tool-specific implementations live in tool_config_manager/<tool>.rs.
 
 mod aider;
-mod claudecode;
-mod claudedesktop;
+pub(crate) mod claudecode;
+pub(crate) mod claudedesktop;
 mod claudescience;
+pub(crate) mod commandcode;
 
 pub(crate) fn claude_science_restart_file() -> std::path::PathBuf {
     echobird_dir().join(claudescience::RESTART_FILE)
@@ -17,6 +18,7 @@ pub(crate) mod dsh;
 mod generic;
 mod grok;
 pub(crate) mod hermes;
+pub(super) mod jsonc;
 mod kilo;
 pub(crate) mod kimicode;
 mod mimo_capabilities;
@@ -26,7 +28,7 @@ pub(crate) mod minimaxcode;
 pub(crate) mod musecode;
 mod omp;
 mod openclaw;
-mod opencode;
+pub(super) mod opencode;
 mod opendesign;
 mod openscience;
 mod pi;
@@ -35,6 +37,7 @@ mod proxy_ports;
 mod qoder;
 mod qwencode;
 mod relay;
+mod switching;
 mod toml;
 mod vibe_trading;
 pub(crate) mod vscode;
@@ -47,8 +50,8 @@ use claudecode::{
     apply_claudecode, normalize_model_info_for_tool, read_claudecode,
     restore_claudecode_to_official,
 };
-use claudedesktop::{apply_claudedesktop, read_claudedesktop, restore_claudedesktop_to_official};
-pub(crate) use codex::{apply_codex, apply_codex_at};
+use claudedesktop::{apply_claudedesktop, read_claudedesktop};
+pub(crate) use codex::{apply_codex, apply_codex_at, official_codex_replacement};
 use codex::{read_codex, restore_codex_to_official};
 use copilot::{
     apply_copilot, apply_copilot_desktop, read_copilot, read_copilot_desktop,
@@ -310,6 +313,12 @@ fn model_input_modalities_for(model_id: &str) -> &'static [&'static str] {
 pub async fn apply_model_to_tool(tool_id: &str, model_info: ModelInfo) -> ApplyResult {
     log::info!("[ToolConfigManager] Applying model to {}", tool_id);
     let model_info = normalize_model_info_for_tool(tool_id, model_info);
+    if let Err(message) = switching::models(&model_info) {
+        return ApplyResult {
+            success: false,
+            message,
+        };
+    }
 
     // Dispatch custom tools to their own handlers
     match tool_id {
@@ -356,13 +365,39 @@ pub async fn apply_model_to_tool(tool_id: &str, model_info: ModelInfo) -> ApplyR
         // Codex CLI and ChatGPT desktop share ~/.codex/config.toml.
         "codex" | "chatgptdesktop" => return apply_codex(tool_id, &model_info),
 
-        // Claude Desktop 3P profile (Anthropic-native providers only)
+        // Claude Desktop Code with a local first-party identity.
+        "commandcode" => return commandcode::apply(&model_info),
         "claudedesktop" => {
-            let mut result = apply_claudedesktop(&model_info);
+            let _selection = claudedesktop::SELECTION_LOCK.lock().await;
+            if let Err(message) = claudedesktop::model_parameters(&model_info) {
+                return ApplyResult {
+                    success: false,
+                    message,
+                };
+            }
+            match super::process_manager::desktop_tool_is_running(tool_id).await {
+                Ok(true) => {
+                    if let Err(message) =
+                        super::process_manager::stop_desktop_for_account(tool_id).await
+                    {
+                        return ApplyResult {
+                            success: false,
+                            message,
+                        };
+                    }
+                }
+                Err(message) => {
+                    return ApplyResult {
+                        success: false,
+                        message,
+                    }
+                }
+                _ => {}
+            }
+            let result = apply_claudedesktop(&model_info);
             if result.success {
                 if let Err(message) = super::claude_desktop_history::prepare_if_stopped().await {
-                    result.success = false;
-                    result.message = message;
+                    log::warn!("Could not prepare Claude Desktop history after applying a model: {message}");
                 }
             }
             return result;
@@ -417,6 +452,9 @@ pub async fn apply_model_to_tool(tool_id: &str, model_info: ModelInfo) -> ApplyR
 /// the tool itself regenerates a fresh, vendor-default config on next launch.
 /// Used by the App Desktop "restore to official" flow.
 pub async fn restore_tool_to_official(tool_id: &str) -> ApplyResult {
+    if tool_id == "openclaw" {
+        return openclaw::restore();
+    }
     if tool_id == "hermes" {
         return ApplyResult {
             success: false,
@@ -457,15 +495,36 @@ pub async fn restore_tool_to_official(tool_id: &str) -> ApplyResult {
         let codex_config_path = codex_accounts::codex_home().unwrap_or_default();
         return restore_codex_to_official(tool_id, &codex_config_path.join("config.toml"));
     }
+    if tool_id == "commandcode" {
+        return match commandcode::restore() {
+            Ok(()) => ApplyResult {
+                success: true,
+                message: "CommandCode restored to its account configuration.".into(),
+            },
+            Err(message) => ApplyResult {
+                success: false,
+                message,
+            },
+        };
+    }
     if tool_id == "claudedesktop" {
-        let mut result = restore_claudedesktop_to_official();
-        if result.success {
-            if let Err(message) = super::claude_desktop_history::prepare_if_stopped().await {
-                result.success = false;
-                result.message = message;
+        return match super::claude_desktop_accounts::restore_official_mode().await {
+            Ok(()) => {
+                if let Err(message) = super::claude_desktop_history::prepare_if_stopped().await {
+                    log::warn!("Could not prepare Claude Desktop history after restoring its configuration: {message}");
+                }
+                ApplyResult {
+                    success: true,
+                    message:
+                        "Claude Desktop configured. Restart Claude Desktop to apply the selection."
+                            .into(),
+                }
             }
-        }
-        return result;
+            Err(message) => ApplyResult {
+                success: false,
+                message,
+            },
+        };
     }
     if tool_id == "claudecode" {
         return restore_claudecode_to_official();
@@ -522,7 +581,7 @@ pub async fn restore_tool_to_official(tool_id: &str) -> ApplyResult {
         return restore_dsh_to_official();
     }
 
-    // Side-channel relay file (openclaw and other "custom" tools) —
+    // Side-channel relay file for "custom" tools —
     // best-effort cleanup, ignored if absent.
     let relay_path = echobird_dir().join(format!("{}.json", tool_id));
     if relay_path.exists() {
@@ -565,6 +624,18 @@ pub async fn restore_tool_to_official(tool_id: &str) -> ApplyResult {
 //  GET MODEL INFO �?main entry point
 // ════════════════════════════════════════════════════════════════
 
+pub(super) async fn read_tool_models_for_import(tool_id: &str) -> Vec<ModelInfo> {
+    match tool_id {
+        "claudecode" => claudecode::read_for_import().into_iter().collect(),
+        "claudedesktop" => claudedesktop::read_for_import(),
+        "openclaw" => openclaw::read_for_import().into_iter().collect(),
+        "openscience" => openscience::read_for_import().into_iter().collect(),
+        "hermes" => hermes::read_for_import().into_iter().collect(),
+        "dsh" => dsh::read_for_import().into_iter().collect(),
+        _ => get_tool_model_info(tool_id).await.into_iter().collect(),
+    }
+}
+
 pub async fn get_tool_model_info(tool_id: &str) -> Option<ModelInfo> {
     match tool_id {
         "hermes" => return hermes::read(),
@@ -587,6 +658,7 @@ pub async fn get_tool_model_info(tool_id: &str) -> Option<ModelInfo> {
         "zcode" => return read_zcode(),
         "opendesign" => return opendesign::read(),
         "codex" | "chatgptdesktop" => return read_codex(),
+        "commandcode" => return commandcode::read(),
         "claudedesktop" => return read_claudedesktop(),
         "claudescience" => return claudescience::read(),
         "claudecode" => return read_claudecode(),

@@ -3,17 +3,20 @@
 use super::{
     echobird_dir, ensure_parent, toml_delete_table_value, toml_delete_top, toml_read_table_value,
     toml_read_top, toml_write_table_value, toml_write_table_value_raw, toml_write_top,
-    toml_write_top_raw, write_json_file, ApplyResult, ModelInfo,
+    toml_write_top_raw, ApplyResult, ModelInfo,
 };
 use crate::services::codex_accounts;
 use crate::services::codex_catalog;
 use crate::services::model_context;
+use crate::services::native_account_files::Transaction;
 use std::fs;
 use std::path::Path;
 
 /// Canonical Codex config identity. Every apply_codex run reuses this
 /// provider section so model switches do not accumulate stale sections.
 const CODEX_PROVIDER: &str = "OpenAI";
+const CODEX_PROVIDER_TABLE: &str = "model_providers.OpenAI";
+const CODEX_CAPABILITIES_TABLE: &str = "model_providers.OpenAI.capabilities";
 const DEEPSEEK_DESKTOP_EFFORTS: &str = r#"["low", "medium", "high", "xhigh", "ultra", "max"]"#;
 const CODEX_ROUTE_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
@@ -27,16 +30,6 @@ const CODEX_ROUTE_TOP_LEVEL_KEYS: &[&str] = &[
     "model_reasoning_summary",
 ];
 
-// ─── Per-model capability registry ───
-//
-// Some tool configs must reflect a model's real context window and input
-// modalities rather than a one-size-fits-all default. Codex's
-// `model_context_window` / `model_auto_compact_token_limit` and ZCode's
-// `modalities.input` are the two places a wrong default silently caps or
-// mis-advertises a third-party model. The values below are sourced from the
-// provider's official model specs so apply_codex / apply_zcode stay
-// data-driven — no model-id branching inside the apply logic.
-
 /// Derive the auto-compact token limit (90% of the context window) that
 /// Codex writes as `model_auto_compact_token_limit`. Keeping it proportional
 /// to the real window stops Codex from trying to compact at 900k on a model
@@ -46,19 +39,53 @@ fn codex_compact_limit_for(context_window: u64) -> u64 {
 }
 
 fn codex_web_search_mode(base_url: &str, enabled: Option<bool>) -> &'static str {
-    if crate::services::smart_router::is_router_url(base_url)
-        || codex_catalog::is_step_plan_url(base_url)
-    {
+    if codex_catalog::is_step_plan_url(base_url) {
         return "disabled";
     }
     if enabled.unwrap_or_else(|| {
-        !codex_catalog::url_matches_domain(base_url, "deepseek.com")
+        !crate::services::smart_router::is_router_url(base_url)
+            && !codex_catalog::url_matches_domain(base_url, "deepseek.com")
             && !codex_catalog::url_matches_domain(base_url, "xiaomimimo.com")
     }) {
         "live"
     } else {
         "disabled"
     }
+}
+
+/// Only the official API endpoint is known to support native V2 by default.
+fn is_official_codex_endpoint(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("api.openai.com") && url.port().is_none()
+    })
+}
+
+fn configure_codex_compaction(content: &str, base_url: Option<&str>) -> String {
+    let previous_url = toml_read_table_value(content, CODEX_PROVIDER_TABLE, "base_url");
+    let previous_mode =
+        toml_read_table_value(content, CODEX_CAPABILITIES_TABLE, "remote_compaction");
+
+    if let Some(base_url) = base_url.filter(|url| !is_official_codex_endpoint(url)) {
+        if previous_url == base_url && previous_mode == "v2" {
+            // Keep an explicit native opt-in scoped to the same upstream.
+            return content.to_string();
+        }
+        return toml_write_table_value(
+            content,
+            CODEX_CAPABILITIES_TABLE,
+            "remote_compaction",
+            "unsupported",
+        );
+    }
+
+    // When leaving a third-party endpoint, let Codex use the official default.
+    if !previous_mode.is_empty()
+        && !previous_url.trim().is_empty()
+        && !is_official_codex_endpoint(&previous_url)
+    {
+        return toml_delete_table_value(content, CODEX_CAPABILITIES_TABLE, "remote_compaction");
+    }
+    content.to_string()
 }
 
 fn codex_responses_base_url(base_url: &str) -> String {
@@ -101,7 +128,7 @@ fn write_codex_canonical_fields(
     content: &str,
     codex_base_url: &str,
     model: &str,
-    context_window: u64,
+    context_window: Option<u64>,
     web_search: Option<bool>,
 ) -> String {
     // Preserve the input's trailing-newline convention after helper edits.
@@ -134,13 +161,17 @@ fn write_codex_canonical_fields(
     // Remove the deprecated flag from configs written by older EchoBird
     // versions. Codex no longer supports opting into response storage.
     c = toml_delete_top(&c, "disable_response_storage");
-    // Top-level raw (int).
-    c = toml_write_top_raw(&c, "model_context_window", &context_window.to_string());
-    c = toml_write_top_raw(
-        &c,
-        "model_auto_compact_token_limit",
-        &codex_compact_limit_for(context_window).to_string(),
-    );
+    if let Some(context_window) = context_window {
+        c = toml_write_top_raw(&c, "model_context_window", &context_window.to_string());
+        c = toml_write_top_raw(
+            &c,
+            "model_auto_compact_token_limit",
+            &codex_compact_limit_for(context_window).to_string(),
+        );
+    } else {
+        c = toml_delete_top(&c, "model_context_window");
+        c = toml_delete_top(&c, "model_auto_compact_token_limit");
+    }
     c = toml_write_top(
         &c,
         "web_search",
@@ -184,12 +215,21 @@ fn write_codex_canonical_fields(
     }
 
     // [model_providers.OpenAI] string keys.
-    let table = format!("model_providers.{}", CODEX_PROVIDER);
-    c = toml_write_table_value(&c, &table, "name", CODEX_PROVIDER);
-    c = toml_write_table_value(&c, &table, "base_url", codex_base_url);
-    c = toml_write_table_value(&c, &table, "wire_api", "responses");
+    let table = CODEX_PROVIDER_TABLE;
+    c = toml_write_table_value(&c, table, "name", CODEX_PROVIDER);
+    c = configure_codex_compaction(&c, Some(codex_base_url));
+    c = toml_write_table_value(&c, table, "base_url", codex_base_url);
+    c = toml_write_table_value(&c, table, "wire_api", "responses");
     // [model_providers.OpenAI] raw (bool).
-    c = toml_write_table_value_raw(&c, &table, "requires_openai_auth", "true");
+    c = toml_write_table_value_raw(&c, table, "requires_openai_auth", "true");
+    if crate::services::smart_router::is_router_url(codex_base_url) {
+        c = toml_write_table_value_raw(&c, table, "supports_websockets", "false");
+    } else if crate::services::smart_router::is_router_url(&toml_read_table_value(
+        content, table, "base_url",
+    )) && toml_read_table_value(content, table, "supports_websockets") == "false"
+    {
+        c = toml_delete_table_value(&c, table, "supports_websockets");
+    }
 
     if trailing_nl && !c.ends_with('\n') {
         c.push('\n');
@@ -264,11 +304,64 @@ pub(crate) fn apply_codex_at(
         raw_api_key
     };
 
+    ensure_parent(&config_path);
+    let _selection_lock =
+        match crate::services::native_account_files::DirectoryLock::acquire_existing(&config_path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                return ApplyResult {
+                    success: false,
+                    message: format!("Codex configuration is busy: {error}"),
+                }
+            }
+        };
+
+    let auth_backup_path = match codex_accounts::auth_backup_path(codex_dir, state_dir) {
+        Ok(path) => path,
+        Err(message) => {
+            return ApplyResult {
+                success: false,
+                message,
+            };
+        }
+    };
+    if let Err(message) = codex_accounts::recover_selection_at(codex_dir, &auth_backup_path) {
+        return ApplyResult {
+            success: false,
+            message,
+        };
+    }
+    let existing = match fs::read_to_string(&config_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return ApplyResult {
+                success: false,
+                message: format!("Codex config read error: {error}"),
+            }
+        }
+    };
+    if existing.parse::<toml_edit::DocumentMut>().is_err() {
+        return ApplyResult {
+            success: false,
+            message: "Codex configuration is not valid TOML".into(),
+        };
+    }
+
     // Establish every rollback point before touching Codex's live config. A
     // failed account snapshot must stop the apply before auth.json changes.
-    let auth_backup_path = state_dir.join("codex-auth.bak.json");
-    if auth_path.exists() && !auth_backup_path.exists() {
-        let existing_auth = match fs::read(&auth_path) {
+    let mut transaction = match codex_accounts::selection_transaction(codex_dir, &auth_backup_path)
+    {
+        Ok(transaction) => transaction,
+        Err(message) => {
+            return ApplyResult {
+                success: false,
+                message,
+            }
+        }
+    };
+    if !auth_backup_path.exists() {
+        let existing_auth = match crate::services::native_account_files::read_optional(&auth_path) {
             Ok(value) => value,
             Err(error) => {
                 return ApplyResult {
@@ -277,12 +370,19 @@ pub(crate) fn apply_codex_at(
                 };
             }
         };
-        ensure_parent(&auth_backup_path);
-        if let Err(error) = fs::write(&auth_backup_path, existing_auth) {
-            return ApplyResult {
-                success: false,
-                message: format!("Codex auth backup write error: {error}"),
-            };
+        // A key already attached to another route has no official provenance.
+        let unowned_route_key = !codex_route_is_official(&existing)
+            && existing_auth.as_deref().is_some_and(auth_has_api_key);
+        if !unowned_route_key {
+            if let Err(error) = transaction.replace(
+                &auth_backup_path,
+                existing_auth.as_deref().unwrap_or(b"null"),
+            ) {
+                return ApplyResult {
+                    success: false,
+                    message: format!("Codex auth backup write error: {error}"),
+                };
+            }
         }
     }
     if codex_accounts::has_effective_oauth_snapshot(&auth_path, &auth_backup_path) {
@@ -302,9 +402,12 @@ pub(crate) fn apply_codex_at(
     // `model_context_window` / `model_auto_compact_token_limit` matching the
     // model's actual token budget rather than the historic 1M default.
     let catalog_template = codex_catalog::template_for_model(&base_url, model_id);
-    let context_window = model_context::context_window_for(&base_url, model_id);
-
-    ensure_parent(&config_path);
+    let context_window = catalog_template
+        .as_ref()
+        .and_then(|template| {
+            codex_catalog::documented_context_window(template, &base_url, model_id)
+        })
+        .or_else(|| model_context::official_context_window_for(&base_url, model_id));
 
     // Canonicalize every field we own. Overwrite-in-place
     // if present, insert if missing. Manual edits or other tools may have
@@ -312,13 +415,6 @@ pub(crate) fn apply_codex_at(
     // canonical shape end-to-end, not just `base_url`. Codex's own
     // runtime state (`[projects.*]` trust, `[tui.*]` NUX, `[plugins.*]`)
     // and any unrelated user-edited top-level keys stay untouched.
-    let existing = fs::read_to_string(&config_path).unwrap_or_default();
-    if existing.parse::<toml_edit::DocumentMut>().is_err() {
-        return ApplyResult {
-            success: false,
-            message: "Codex configuration is not valid TOML".into(),
-        };
-    }
     let mut new_content = write_codex_canonical_fields(
         &existing,
         &base_url,
@@ -334,31 +430,50 @@ pub(crate) fn apply_codex_at(
     // The stale line is evicted by `write_codex_canonical_fields` on every
     // canonicalize, so switching to a non-catalog vendor cannot leave a
     // dangling pointer.
-    if let Some(template) = catalog_template {
-        let catalog_path = codex_catalog::models_json_path(codex_dir);
-        // Stamp the SELECTED model onto the vendor capability template and
-        // write a single-entry catalog. Unknown model versions remain usable
-        // with conservative capabilities; vendor-documented image models are
-        // opted in by `build_catalog`.
-        let catalog = codex_catalog::build_catalog(
-            &template,
-            model_id,
-            model_info.name.as_deref().unwrap_or(model_id),
-            context_window,
-        );
-        // Abort before changing config/auth if the required capability
-        // catalog cannot be written.
-        if let Err(error) = write_json_file(&catalog_path, &catalog) {
+    let switch_models = match super::switching::models(model_info) {
+        Ok(models) => models,
+        Err(message) => {
             return ApplyResult {
                 success: false,
-                message: format!("Codex model catalog error: {error}"),
-            };
+                message,
+            }
         }
+    };
+    let mut catalog_change = None;
+    if !switch_models.is_empty() || catalog_template.is_some() {
+        let catalog_path = codex_catalog::models_json_path(codex_dir);
+        // Direct providers keep their single-model catalog. Smart Access adds
+        // the enabled candidates beside the automatic selection.
+        let catalog = if switch_models.is_empty() {
+            serde_json::json!({"models":[codex_catalog::catalog_entry(
+                &catalog_template.unwrap(),
+                model_id,
+                model_info.name.as_deref().unwrap_or(model_id),
+                context_window,
+            )]})
+        } else {
+            codex_catalog::build_router_catalog(
+                &switch_models,
+                codex_web_search_mode(&base_url, model_info.web_search) == "live",
+            )
+        };
+        catalog_change = Some(Some(catalog));
         new_content = toml_write_top(
             &new_content,
             "model_catalog_json",
             &catalog_path.to_string_lossy(),
         );
+        if !switch_models.is_empty() {
+            // Let the selected catalog row own context and reasoning. A global
+            // 1M override otherwise defeats smaller per-candidate windows.
+            for key in [
+                "model_context_window",
+                "model_auto_compact_token_limit",
+                "model_reasoning_effort",
+            ] {
+                new_content = toml_delete_top(&new_content, key);
+            }
+        }
     } else {
         // Leaving a bundled vendor for a non-bundled vendor:
         // the canonical write evicted the `model_catalog_json` line, so Codex
@@ -372,31 +487,23 @@ pub(crate) fn apply_codex_at(
         if codex_catalog_referenced(&existing, &catalog_path.to_string_lossy())
             && catalog_path.exists()
         {
-            let _ = fs::remove_file(&catalog_path);
+            catalog_change = Some(None);
         }
     }
 
-    // Only write if content actually changed — avoids touching mtime
-    // for no-op applies and avoids unnecessary fs traffic.
-    if new_content != existing {
-        if let Err(e) = fs::write(&config_path, &new_content) {
-            return ApplyResult {
-                success: false,
-                message: format!("Codex config error: {}", e),
-            };
-        }
-    }
-
-    // Write the api-key auth.json that Codex v0.130+ expects.
-    let auth_payload = serde_json::json!({ "OPENAI_API_KEY": api_key });
-    ensure_parent(&auth_path);
-    if let Err(e) = fs::write(
-        &auth_path,
-        serde_json::to_string_pretty(&auth_payload).unwrap_or_default(),
-    ) {
+    if let Err(message) = write_codex_files(
+        &mut transaction,
+        codex_dir,
+        &existing,
+        &new_content,
+        catalog_change,
+        api_key,
+    )
+    .and_then(|()| transaction.commit_files())
+    {
         return ApplyResult {
             success: false,
-            message: format!("Codex auth.json error: {}", e),
+            message,
         };
     }
 
@@ -422,51 +529,100 @@ pub(crate) fn apply_codex_at(
     }
 }
 
+/// Publish one explicit selection; roll back only files still equal to our write.
+fn write_codex_files(
+    transaction: &mut Transaction,
+    codex_dir: &Path,
+    previous_config: &str,
+    config: &str,
+    catalog_change: Option<Option<serde_json::Value>>,
+    api_key: &str,
+) -> Result<(), String> {
+    let live =
+        crate::services::native_account_files::read_optional(&codex_dir.join("config.toml"))?;
+    if live.as_deref().unwrap_or_default() != previous_config.as_bytes() {
+        return Err("Codex configuration changed during selection; try again".into());
+    }
+    let catalog = codex_catalog::models_json_path(codex_dir);
+    match catalog_change {
+        Some(Some(value)) => transaction
+            .replace_private_file(
+                &catalog,
+                &serde_json::to_vec_pretty(&value).expect("Codex catalog JSON"),
+            )
+            .map_err(|error| format!("Codex model catalog error: {error}"))?,
+        Some(None) => transaction
+            .remove(&catalog)
+            .map_err(|error| format!("Codex model catalog error: {error}"))?,
+        None => {}
+    }
+    if config != previous_config {
+        transaction
+            .replace_private_file(&codex_dir.join("config.toml"), config.as_bytes())
+            .map_err(|error| format!("Codex config error: {error}"))?;
+    }
+    transaction
+        .replace_private_file(
+            &codex_dir.join("auth.json"),
+            &serde_json::to_vec_pretty(&serde_json::json!({"OPENAI_API_KEY":api_key}))
+                .expect("Codex auth JSON"),
+        )
+        .map_err(|error| format!("Codex auth.json error: {error}"))?;
+    Ok(())
+}
+
 pub(super) fn read_codex() -> Option<ModelInfo> {
     let codex_dir = codex_accounts::codex_home().ok()?;
-    let content = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
+    read_codex_at(&codex_dir, |name| std::env::var(name).ok())
+}
 
-    let model_from_toml = toml_read_top(&content, "model");
-    if model_from_toml.is_empty() {
+fn read_codex_at(codex_dir: &Path, env: impl Fn(&str) -> Option<String>) -> Option<ModelInfo> {
+    use toml_edit::{DocumentMut, Item};
+    let content = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
+    let document = content.parse::<DocumentMut>().ok()?;
+    let model = document.get("model")?.as_str()?.trim().to_owned();
+    if model.is_empty() {
         return None;
     }
-
-    let provider_id = toml_read_top(&content, "model_provider");
-    let base_url = if provider_id.is_empty() {
+    let provider_id = document
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .unwrap_or("openai");
+    let provider = document
+        .get("model_providers")
+        .and_then(|providers| providers.get(provider_id));
+    let builtin_openai = provider_id.eq_ignore_ascii_case("openai");
+    let field = |key: &str| provider.and_then(|p| p.get(key)).and_then(Item::as_str);
+    let base_url = field("base_url")
+        .or_else(|| {
+            builtin_openai
+                .then(|| document.get("openai_base_url").and_then(Item::as_str))
+                .flatten()
+        })
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let api_key = if provider.is_some_and(|item| {
+        ["auth", "aws", "gateway_oauth"]
+            .iter()
+            .any(|name| item.get(name).is_some())
+    }) {
         None
+    } else if let Some(env_key) = field("env_key") {
+        // Codex requires the configured environment key before considering a literal token.
+        env(env_key)
+    } else if let Some(token) =
+        field("experimental_bearer_token").filter(|key| !key.trim().is_empty())
+    {
+        Some(token.to_owned())
+    } else if provider
+        .and_then(|item| item.get("requires_openai_auth"))
+        .and_then(Item::as_bool)
+        .unwrap_or(builtin_openai)
+    {
+        read_codex_auth_key(codex_dir)
     } else {
-        let value = toml_read_table_value(
-            &content,
-            &format!("model_providers.{}", provider_id),
-            "base_url",
-        );
-        if value.is_empty() {
-            None
-        } else {
-            Some(value)
-        }
+        None
     };
-
-    let model = model_from_toml;
-
-    // API key now lives in ~/.codex/auth.json (preferred_auth_method=apikey).
-    // Fall back to the legacy env_key path for configs written before this change.
-    let api_key = read_codex_auth_key(&codex_dir).or_else(|| {
-        let env_key = if provider_id.is_empty() {
-            String::new()
-        } else {
-            toml_read_table_value(
-                &content,
-                &format!("model_providers.{}", provider_id),
-                "env_key",
-            )
-        };
-        if env_key.is_empty() {
-            None
-        } else {
-            std::env::var(&env_key).ok()
-        }
-    });
 
     Some(ModelInfo {
         name: Some(model.clone()),
@@ -474,7 +630,14 @@ pub(super) fn read_codex() -> Option<ModelInfo> {
         base_url,
         api_key,
         anthropic_url: None,
-        protocol: Some("openai".to_string()),
+        protocol: Some(
+            if field("wire_api") == Some("chat") {
+                "openai"
+            } else {
+                "openai-responses"
+            }
+            .into(),
+        ),
         display_model: None,
         relay_mode: None,
         web_search: None,
@@ -527,11 +690,18 @@ fn official_codex_config_from(content: &str) -> Result<String, String> {
         next = toml_delete_top(&next, key);
     }
 
-    let provider = "model_providers.OpenAI";
+    let provider = CODEX_PROVIDER_TABLE;
+    next = configure_codex_compaction(&next, None);
     next = toml_write_table_value(&next, provider, "name", CODEX_PROVIDER);
     next = toml_write_table_value(&next, provider, "wire_api", "responses");
     next = toml_write_table_value_raw(&next, provider, "requires_openai_auth", "true");
     next = toml_delete_table_value(&next, provider, "base_url");
+    if crate::services::smart_router::is_router_url(&toml_read_table_value(
+        content, provider, "base_url",
+    )) && toml_read_table_value(content, provider, "supports_websockets") == "false"
+    {
+        next = toml_delete_table_value(&next, provider, "supports_websockets");
+    }
 
     if toml_read_table_value(&next, "desktop", "enabled-reasoning-efforts")
         == DEEPSEEK_DESKTOP_EFFORTS
@@ -545,52 +715,111 @@ fn official_codex_config_from(content: &str) -> Result<String, String> {
     Ok(next)
 }
 
-fn restore_codex_config_at(config_path: &Path) -> Result<bool, String> {
-    let existing = match fs::read_to_string(config_path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(format!(
-                "Failed to read Codex config {}: {error}",
-                config_path.display()
-            ))
-        }
-    };
-    if !existing.trim().is_empty() && codex_route_is_official(&existing) {
-        return Ok(false);
+fn auth_has_api_key(raw: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(raw).is_ok_and(|auth| {
+        auth["OPENAI_API_KEY"]
+            .as_str()
+            .is_some_and(|key| !key.trim().is_empty())
+    })
+}
+
+pub(crate) fn official_codex_replacement(
+    existing: Option<&[u8]>,
+) -> Result<Option<String>, String> {
+    let content = std::str::from_utf8(existing.unwrap_or_default())
+        .map_err(|_| "Codex configuration is not valid UTF-8")?;
+    if !content.trim().is_empty() && codex_route_is_official(content) {
+        Ok(None)
+    } else {
+        official_codex_config_from(content).map(Some)
+    }
+}
+
+fn restore_codex_at(config_path: &Path, state_dir: &Path) -> Result<bool, String> {
+    use crate::services::native_account_files::{read_optional, DirectoryLock};
+
+    let home = config_path.parent().ok_or("accountError.home")?;
+    fs::create_dir_all(home).map_err(|_| "accountError.write")?;
+    let _lock = DirectoryLock::acquire_existing(config_path)?;
+    let backup = codex_accounts::auth_backup_path(home, state_dir)?;
+    codex_accounts::recover_selection_at(home, &backup)?;
+    let existing = read_optional(config_path)?;
+    let next = official_codex_replacement(existing.as_deref())?;
+    let auth = read_optional(&backup)?;
+    let saved_auth = auth
+        .as_deref()
+        .map(|bytes| {
+            let value: serde_json::Value =
+                serde_json::from_slice(bytes).map_err(|_| "accountError.format")?;
+            match value {
+                serde_json::Value::Null => Ok(None),
+                serde_json::Value::Object(_) => Ok(Some(bytes)),
+                _ => Err("accountError.format"),
+            }
+        })
+        .transpose()?;
+
+    let auth_path = home.join("auth.json");
+    let replacing_route = next.is_some()
+        && existing
+            .as_deref()
+            .is_some_and(|config| config.iter().any(|byte| !byte.is_ascii_whitespace()));
+    if replacing_route
+        && saved_auth.is_none()
+        && read_optional(&auth_path)?
+            .as_deref()
+            .is_some_and(auth_has_api_key)
+    {
+        return Err("Select a saved OpenAI account to restore the official provider. The current API key has no verified backup for this Codex directory.".into());
     }
 
-    let next = official_codex_config_from(&existing)?;
-    ensure_parent(config_path);
-    fs::write(config_path, next).map_err(|error| {
-        format!(
-            "Failed to write Codex config {}: {error}",
-            config_path.display()
-        )
-    })?;
-    Ok(true)
+    let mut transaction = codex_accounts::selection_transaction(home, &backup)?;
+    if let Some(saved_auth) = saved_auth {
+        // Applying a model only replaces auth.json. Leave Keychain alone
+        // and respect a native sign-in written after the model was applied.
+        let live = read_optional(&auth_path)?;
+        let signed_in = live
+            .as_deref()
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .is_some_and(|value| codex_accounts::is_oauth_auth(&value));
+        if !signed_in {
+            match saved_auth {
+                Some(bytes) => transaction.replace_private_file(&auth_path, bytes)?,
+                None => transaction.remove_private_file(&auth_path)?,
+            }
+        }
+    }
+    if let Some(next) = &next {
+        if read_optional(config_path)? != existing {
+            return Err("Codex configuration changed during restore; try again".into());
+        }
+        transaction.replace_private_file(config_path, next.as_bytes())?;
+    }
+    if saved_auth.is_some() {
+        if read_optional(&backup)? != auth {
+            return Err("Codex authentication backup changed during restore; try again".into());
+        }
+        // A retry still has its snapshot if either native write failed.
+        transaction.remove(&backup)?;
+    }
+    transaction.commit_files()?;
+    Ok(next.is_some())
+}
+
+#[cfg(test)]
+fn restore_codex_config_at(config_path: &Path) -> Result<bool, String> {
+    restore_codex_at(config_path, config_path.parent().unwrap())
 }
 
 pub(super) fn restore_codex_to_official(tool_id: &str, config_path: &Path) -> ApplyResult {
-    if let Err(error) = restore_codex_config_at(config_path) {
+    if let Err(error) = restore_codex_at(config_path, &echobird_dir()) {
         return ApplyResult {
             success: false,
-            message: format!("Failed to restore Codex config: {error}"),
-        };
-    }
-
-    // Restore auth.json from the snapshot taken before third-party mode.
-    // When no snapshot exists, keep the current file: deleting it while the
-    // client is running leaves the UI and disk state inconsistent.
-    let auth_path = config_path
-        .parent()
-        .unwrap_or(Path::new(""))
-        .join("auth.json");
-    let auth_backup_path = echobird_dir().join("codex-auth.bak.json");
-    if let Err(error) = codex_accounts::restore_legacy_oauth(&auth_path, &auth_backup_path) {
-        return ApplyResult {
-            success: false,
-            message: format!("Failed to restore Codex account: {error}"),
+            message: if error.starts_with("accountError.") {
+                error
+            } else {
+                format!("Failed to restore Codex configuration and account: {error}")
+            },
         };
     }
 
@@ -614,6 +843,277 @@ pub(super) fn restore_codex_to_official(tool_id: &str, config_path: &Path) -> Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_native_codex_provider_and_uses_its_own_credential() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config.toml");
+        let original = r#"model = "vendor/model"
+model_provider = "my-relay"
+[model_providers.my-relay]
+base_url = "https://relay.example/v1"
+wire_api = "responses"
+env_key = "FIXTURE_RELAY_KEY"
+experimental_bearer_token = "inline-key"
+"#;
+        fs::write(&config, original).unwrap();
+        fs::write(
+            root.path().join("auth.json"),
+            r#"{"OPENAI_API_KEY":"unrelated-key"}"#,
+        )
+        .unwrap();
+        let info = read_codex_at(root.path(), |_| Some("env-key".into())).unwrap();
+        assert_eq!(info.api_key.as_deref(), Some("env-key"));
+        assert_eq!(info.model.as_deref(), Some("vendor/model"));
+        assert_eq!(info.base_url.as_deref(), Some("https://relay.example/v1"));
+        assert_eq!(info.protocol.as_deref(), Some("openai-responses"));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+
+        let no_env = read_codex_at(root.path(), |_| None).unwrap();
+        assert!(no_env.api_key.is_none());
+
+        fs::write(
+            &config,
+            original.replace("env_key = \"FIXTURE_RELAY_KEY\"\n", ""),
+        )
+        .unwrap();
+        let inline = read_codex_at(root.path(), |_| None).unwrap();
+        assert_eq!(inline.api_key.as_deref(), Some("inline-key"));
+
+        let (without_credentials, _) = original.rsplit_once("env_key").unwrap();
+        fs::write(&config, without_credentials).unwrap();
+        assert!(read_codex_at(root.path(), |_| None)
+            .unwrap()
+            .api_key
+            .is_none());
+        fs::write(
+            &config,
+            format!("{without_credentials}requires_openai_auth = true\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            read_codex_at(root.path(), |_| None)
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("unrelated-key"),
+        );
+        fs::write(
+            &config,
+            format!("{without_credentials}requires_openai_auth = true\ngateway_oauth = {{}}\n"),
+        )
+        .unwrap();
+        assert!(read_codex_at(root.path(), |_| None)
+            .unwrap()
+            .api_key
+            .is_none());
+    }
+
+    fn publish_codex_files(
+        codex_dir: &Path,
+        previous_config: &str,
+        config: &str,
+        catalog_change: Option<Option<serde_json::Value>>,
+        api_key: &str,
+    ) -> Result<(), String> {
+        let backup = codex_accounts::auth_backup_path(codex_dir, codex_dir)?;
+        let mut transaction = codex_accounts::selection_transaction(codex_dir, &backup)?;
+        write_codex_files(
+            &mut transaction,
+            codex_dir,
+            previous_config,
+            config,
+            catalog_change,
+            api_key,
+        )?;
+        transaction.commit_files()
+    }
+
+    #[test]
+    fn reapplying_a_legacy_route_does_not_adopt_its_key_as_official() {
+        let root = super::super::switching::TestDir::new();
+        let home = root.path();
+        let config = home.join("config.toml");
+        let auth = home.join("auth.json");
+        let legacy = home.join("codex-auth.bak.json");
+        fs::write(&config, "model_provider = 'OpenAI'\n[model_providers.OpenAI]\nbase_url = 'https://route.invalid/v1'\n").unwrap();
+        fs::write(&auth, br#"{"OPENAI_API_KEY":"old-route-key"}"#).unwrap();
+        fs::write(&legacy, br#"{"tokens":{"access_token":"unattributed"}}"#).unwrap();
+        let info: ModelInfo = serde_json::from_value(serde_json::json!({
+            "model": "fixture", "baseUrl": "https://provider.invalid/v1", "apiKey": "new-route-key"
+        }))
+        .unwrap();
+        assert!(apply_codex_at("codex", &info, home, home).success);
+        assert!(!codex_accounts::auth_backup_path(home, home)
+            .unwrap()
+            .exists());
+        let before = fs::read(&config).unwrap();
+        let before_auth = fs::read(&auth).unwrap();
+        assert!(restore_codex_at(&config, home)
+            .unwrap_err()
+            .contains("Select a saved OpenAI account"));
+        assert_eq!(fs::read(config).unwrap(), before);
+        assert_eq!(fs::read(auth).unwrap(), before_auth);
+        assert_eq!(
+            fs::read(legacy).unwrap(),
+            br#"{"tokens":{"access_token":"unattributed"}}"#
+        );
+    }
+
+    #[test]
+    fn restoring_two_homes_uses_only_their_own_auth_backups() {
+        let root = super::super::switching::TestDir::new();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let legacy = state.join("codex-auth.bak.json");
+        fs::write(&legacy, br#"{"OPENAI_API_KEY":"unattributed"}"#).unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let original_first = br#"{"OPENAI_API_KEY":"first"}"#;
+        let original_second = br#"{"OPENAI_API_KEY":"second"}"#;
+        let info: ModelInfo = serde_json::from_value(serde_json::json!({
+            "model": "fixture", "baseUrl": "https://provider.invalid/v1", "apiKey": "fixture"
+        }))
+        .unwrap();
+        for (home, auth) in [
+            (&first, original_first.as_slice()),
+            (&second, original_second.as_slice()),
+        ] {
+            fs::create_dir(home).unwrap();
+            fs::write(home.join("auth.json"), auth).unwrap();
+            let result = apply_codex_at("codex", &info, home, &state);
+            assert!(result.success, "{}", result.message);
+        }
+        restore_codex_at(&second.join("config.toml"), &state).unwrap();
+        assert_eq!(fs::read(second.join("auth.json")).unwrap(), original_second);
+        assert_ne!(fs::read(first.join("auth.json")).unwrap(), original_first);
+        restore_codex_at(&first.join("config.toml"), &state).unwrap();
+        assert_eq!(fs::read(first.join("auth.json")).unwrap(), original_first);
+        assert_eq!(
+            fs::read(legacy).unwrap(),
+            br#"{"OPENAI_API_KEY":"unattributed"}"#
+        );
+    }
+
+    #[test]
+    fn official_restore_keeps_existing_route_and_snapshot_when_auth_cannot_be_written() {
+        let root = super::super::switching::TestDir::new();
+        let home = root.path();
+        let path = home.join("config.toml");
+        let prior = b"model_provider = 'OpenAI'\n[model_providers.OpenAI]\nbase_url = 'https://provider.invalid/v1'\n";
+        fs::write(&path, prior).unwrap();
+        let backup = codex_accounts::auth_backup_path(home, home).unwrap();
+        crate::services::native_account_files::write(&backup, br#"{"OPENAI_API_KEY":"original"}"#)
+            .unwrap();
+        fs::create_dir(home.join("auth.json")).unwrap();
+
+        assert!(restore_codex_at(&path, home).is_err());
+        assert_eq!(fs::read(&path).unwrap(), prior);
+        assert_eq!(
+            fs::read(&backup).unwrap(),
+            br#"{"OPENAI_API_KEY":"original"}"#
+        );
+        fs::remove_dir(home.join("auth.json")).unwrap();
+        assert!(restore_codex_at(&path, home).unwrap());
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn official_restore_removes_only_the_file_created_for_a_model_selection() {
+        let root = super::super::switching::TestDir::new();
+        let home = root.path();
+        let info: ModelInfo = serde_json::from_value(serde_json::json!({
+            "model": "fixture", "baseUrl": "https://provider.invalid/v1", "apiKey": "fixture"
+        }))
+        .unwrap();
+        let result = apply_codex_at("codex", &info, home, home);
+        assert!(result.success, "{}", result.message);
+        assert!(home.join("auth.json").exists());
+        restore_codex_at(&home.join("config.toml"), home).unwrap();
+        assert!(!home.join("auth.json").exists());
+
+        assert!(apply_codex_at("codex", &info, home, home).success);
+        let new_sign_in = br#"{"tokens":{"access_token":"fixture-native-token"}}"#;
+        fs::write(home.join("auth.json"), new_sign_in).unwrap();
+        restore_codex_at(&home.join("config.toml"), home).unwrap();
+        assert_eq!(fs::read(home.join("auth.json")).unwrap(), new_sign_in);
+    }
+
+    #[test]
+    fn selection_rejects_a_config_edited_after_it_was_read() {
+        let root = super::super::switching::TestDir::new();
+        let dir = root.path();
+        fs::write(dir.join("config.toml"), "user edit").unwrap();
+        fs::write(dir.join("auth.json"), b"original auth").unwrap();
+        fs::write(dir.join("models.json"), b"original catalog").unwrap();
+        assert!(
+            publish_codex_files(dir, "previous", "ours", Some(None), "fixture")
+                .unwrap_err()
+                .contains("changed during selection")
+        );
+        assert_eq!(fs::read(dir.join("config.toml")).unwrap(), b"user edit");
+        assert_eq!(fs::read(dir.join("auth.json")).unwrap(), b"original auth");
+        assert_eq!(
+            fs::read(dir.join("models.json")).unwrap(),
+            b"original catalog"
+        );
+    }
+
+    #[test]
+    fn auth_failure_restores_catalog_and_config_including_catalog_removal() {
+        let root = super::super::switching::TestDir::new();
+        let dir = root.path();
+        fs::write(dir.join("config.toml"), "model = \"original\"\n").unwrap();
+        fs::write(dir.join("models.json"), b"original catalog").unwrap();
+        // A directory is a deterministic write failure on every OS, even as root.
+        fs::create_dir(dir.join("auth.json")).unwrap();
+        for change in [Some(Some(serde_json::json!({"models":[]}))), Some(None)] {
+            let result = publish_codex_files(
+                dir,
+                "model = \"original\"\n",
+                "model = \"new\"\n",
+                change,
+                "fixture",
+            );
+            assert!(result.unwrap_err().contains("Codex auth.json error"));
+            assert_eq!(
+                fs::read_to_string(dir.join("config.toml")).unwrap(),
+                "model = \"original\"\n"
+            );
+            assert_eq!(
+                fs::read(dir.join("models.json")).unwrap(),
+                b"original catalog"
+            );
+        }
+        fs::remove_file(dir.join("models.json")).unwrap();
+        assert!(publish_codex_files(
+            dir,
+            "model = \"original\"\n",
+            "new",
+            Some(Some(serde_json::json!({"models":[]}))),
+            "fixture"
+        )
+        .is_err());
+        assert!(!dir.join("models.json").exists());
+        fs::remove_dir(dir.join("auth.json")).unwrap();
+        publish_codex_files(
+            dir,
+            "model = \"original\"\n",
+            "model = \"new\"\n",
+            Some(Some(serde_json::json!({"models":[]}))),
+            "fixture",
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("config.toml")).unwrap(),
+            "model = \"new\"\n"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("auth.json")).unwrap())
+                .unwrap()["OPENAI_API_KEY"],
+            "fixture"
+        );
+    }
 
     #[test]
     fn web_search_choice_survives_repeated_apply_for_both_clients() {
@@ -674,7 +1174,7 @@ mod tests {
                     "",
                     base_url,
                     "fixture",
-                    model_context::DEFAULT_CONTEXT_WINDOW,
+                    Some(model_context::DEFAULT_CONTEXT_WINDOW),
                     Some(enabled),
                 );
                 assert_eq!(toml_read_top(&out, "web_search"), expected);
@@ -683,16 +1183,23 @@ mod tests {
     }
 
     #[test]
-    fn auto_router_disables_hosted_search_without_changing_other_local_providers() {
+    fn auto_router_honors_explicit_search_choices_and_preserves_its_default() {
         for enabled in [None, Some(true), Some(false)] {
             let out = write_codex_canonical_fields(
                 "",
                 "http://127.0.0.1:53683/v1",
                 "auto",
-                model_context::DEFAULT_CONTEXT_WINDOW,
+                Some(model_context::DEFAULT_CONTEXT_WINDOW),
                 enabled,
             );
-            assert_eq!(toml_read_top(&out, "web_search"), "disabled");
+            assert_eq!(
+                toml_read_top(&out, "web_search"),
+                if enabled == Some(true) {
+                    "live"
+                } else {
+                    "disabled"
+                }
+            );
         }
         assert_eq!(
             codex_web_search_mode("http://127.0.0.1:1234/v1", Some(true)),
@@ -718,7 +1225,7 @@ mod tests {
             stale,
             "https://ark.cn-beijing.volces.com/api/coding/v1",
             "glm-5.2",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(
@@ -740,7 +1247,7 @@ mod tests {
             stale,
             "https://provider.example/v1",
             "provider-model",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(!out.contains("review_model"));
@@ -759,7 +1266,7 @@ mod tests {
             stale,
             "https://provider.example/v1",
             "provider-model",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(
@@ -806,8 +1313,13 @@ mod tests {
         for model in ["deepseek-flash", "deepseek-v4-pro"] {
             let context = model_context::context_window_for("https://api.deepseek.com", model);
             assert_eq!(context, 1_048_576);
-            let config =
-                write_codex_canonical_fields("", "https://api.deepseek.com", model, context, None);
+            let config = write_codex_canonical_fields(
+                "",
+                "https://api.deepseek.com",
+                model,
+                Some(context),
+                None,
+            );
             assert_eq!(toml_read_top(&config, "model_context_window"), "1048576");
             assert_eq!(
                 toml_read_top(&config, "model_auto_compact_token_limit"),
@@ -831,7 +1343,10 @@ mod tests {
                 &config,
                 "https://api.deepseek.com",
                 model,
-                model_context::context_window_for("https://api.deepseek.com", model),
+                Some(model_context::context_window_for(
+                    "https://api.deepseek.com",
+                    model,
+                )),
                 None,
             );
             assert_eq!(
@@ -845,7 +1360,10 @@ mod tests {
             &config,
             "https://api.deepseek.com",
             "deepseek-v4-pro",
-            model_context::context_window_for("https://api.deepseek.com", "deepseek-v4-pro"),
+            Some(model_context::context_window_for(
+                "https://api.deepseek.com",
+                "deepseek-v4-pro",
+            )),
             None,
         );
         assert_eq!(reapplied, config);
@@ -858,7 +1376,7 @@ mod tests {
                 &config,
                 base_url,
                 "other-model",
-                model_context::DEFAULT_CONTEXT_WINDOW,
+                Some(model_context::DEFAULT_CONTEXT_WINDOW),
                 None,
             );
             assert!(!other.contains("enabled-reasoning-efforts"));
@@ -889,7 +1407,7 @@ mod tests {
                 &config,
                 "https://provider.example/v1",
                 "other-model",
-                model_context::DEFAULT_CONTEXT_WINDOW,
+                Some(model_context::DEFAULT_CONTEXT_WINDOW),
                 None,
             );
             assert!(
@@ -920,7 +1438,7 @@ mod tests {
                 &config,
                 "https://api.xiaomimimo.com/v1",
                 "mimo-v2.5",
-                model_context::DEFAULT_CONTEXT_WINDOW,
+                Some(model_context::DEFAULT_CONTEXT_WINDOW),
                 None,
             );
             assert_eq!(
@@ -1052,6 +1570,41 @@ mod tests {
                 ),
                 (
                     "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+                    "qwen4-max",
+                    "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+                    1_000_000,
+                    "high",
+                ),
+                (
+                    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                    "qwen4-max",
+                    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                    1_000_000,
+                    "high",
+                ),
+                (
+                    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    "qwen4-max",
+                    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    983_616,
+                    "high",
+                ),
+                (
+                    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    "qwen4-max-preview",
+                    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    1_000_000,
+                    "xhigh",
+                ),
+                (
+                    "https://workspace.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    "deepseek-v4-pro",
+                    "https://workspace.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+                    1_000_000,
+                    "medium",
+                ),
+                (
+                    "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
                     "qwen3.8-max",
                     "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
                     983_616,
@@ -1068,7 +1621,7 @@ mod tests {
                     "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
                     "deepseek-v4-pro",
                     "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-                    163_840,
+                    1_000_000,
                     "medium",
                 ),
                 (
@@ -1096,13 +1649,18 @@ mod tests {
                     toml_read_table_value(&config, "model_providers.OpenAI", "wire_api"),
                     "responses"
                 );
+                let expected_context = (context > 0).then_some(context);
                 assert_eq!(
                     toml_read_top(&config, "model_context_window"),
-                    context.to_string()
+                    expected_context
+                        .map(|value| value.to_string())
+                        .unwrap_or_default()
                 );
                 assert_eq!(
                     toml_read_top(&config, "model_auto_compact_token_limit"),
-                    codex_compact_limit_for(context).to_string()
+                    expected_context
+                        .map(|value| codex_compact_limit_for(value).to_string())
+                        .unwrap_or_default()
                 );
                 assert_eq!(toml_read_top(&config, "model_reasoning_effort"), effort);
                 assert_eq!(toml_read_top(&config, "model"), model);
@@ -1121,18 +1679,26 @@ mod tests {
                 assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
                 assert_eq!(catalog["models"][0]["slug"], model);
                 assert_eq!(catalog["models"][0]["display_name"], "Custom name");
-                assert_eq!(catalog["models"][0]["context_window"], context);
+                assert_eq!(
+                    catalog["models"][0]["context_window"].as_u64(),
+                    expected_context
+                );
+                assert_eq!(
+                    catalog["models"][0]["max_context_window"].as_u64(),
+                    expected_context
+                );
                 let before = config;
                 assert!(apply_codex_at(tool, &info, &codex_dir, &state_dir).success);
                 assert_eq!(fs::read_to_string(&config_path).unwrap(), before);
             }
         }
         assert_eq!(
-            fs::read_to_string(state_dir.join("codex-auth.bak.json")).unwrap(),
+            fs::read_to_string(codex_accounts::auth_backup_path(&codex_dir, &state_dir).unwrap())
+                .unwrap(),
             original_auth
         );
         let unknown: ModelInfo = serde_json::from_value(serde_json::json!({
-            "model": "future", "baseUrl": "https://reseller.example/v1", "apiKey": "fixture-key"
+            "model": "deepseek-flash", "baseUrl": "https://reseller.example/v1", "apiKey": "fixture-key"
         }))
         .unwrap();
         assert!(apply_codex_at("codex", &unknown, &codex_dir, &state_dir).success);
@@ -1144,6 +1710,9 @@ mod tests {
         .is_empty());
 
         let config_before = fs::read(&config_path).unwrap();
+        let text = std::str::from_utf8(&config_before).unwrap();
+        assert!(toml_read_top(text, "model_context_window").is_empty());
+        assert!(toml_read_top(text, "model_auto_compact_token_limit").is_empty());
         let auth_before = fs::read(codex_dir.join("auth.json")).unwrap();
         let mut missing_key = unknown;
         missing_key.api_key = None;
@@ -1228,8 +1797,13 @@ mod tests {
         for (model, window) in [("claude-sonnet-4-5", 200_000), ("kimi-k2.7-code", 262_144)] {
             let context = model_context::context_window_for("https://relay.example/v1", model);
             assert_eq!(context, window);
-            let config =
-                write_codex_canonical_fields("", "https://relay.example/v1", model, context, None);
+            let config = write_codex_canonical_fields(
+                "",
+                "https://relay.example/v1",
+                model,
+                Some(context),
+                None,
+            );
             assert_eq!(
                 toml_read_top(&config, "model_context_window"),
                 window.to_string()
@@ -1254,7 +1828,7 @@ mod tests {
             stale,
             "https://provider.example/v1",
             "provider-model",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(
@@ -1272,7 +1846,7 @@ mod tests {
             "model = \"gpt-5.5\"\n[model_providers.OpenAI]\n",
             "http://127.0.0.1:53682/v1",
             "gpt-5.5",
-            204_800,
+            Some(204_800),
             None,
         );
         assert!(out.contains("model_context_window = 204800"), "got: {out}");
@@ -1302,7 +1876,7 @@ mod tests {
                 "",
                 base_url,
                 "provider-model",
-                model_context::DEFAULT_CONTEXT_WINDOW,
+                Some(model_context::DEFAULT_CONTEXT_WINDOW),
                 None,
             );
             assert!(out.contains("web_search = \"disabled\""), "got: {out}");
@@ -1315,7 +1889,7 @@ mod tests {
             "",
             "https://api.xiaomimimo.com/v1",
             "mimo-v2.5-pro",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(mimo.contains("model_supports_reasoning_summaries = true"));
@@ -1325,12 +1899,89 @@ mod tests {
             &mimo,
             "https://provider.example/v1",
             "provider-model",
-            model_context::DEFAULT_CONTEXT_WINDOW,
+            Some(model_context::DEFAULT_CONTEXT_WINDOW),
             None,
         );
         assert!(!other.contains("model_supports_reasoning_summaries"));
         assert!(!other.contains("model_reasoning_summary"));
         assert!(other.contains("web_search = \"live\""));
+    }
+
+    #[test]
+    fn codex_compaction_is_scoped_to_the_selected_upstream() {
+        let upstream = "https://relay.example/v1";
+        let config = r#"
+[model_providers.OpenAI]
+base_url = "https://relay.example/v1"
+capabilities = { remote_compaction = "v2", external_web_access = false }
+
+[model_providers.Other.capabilities]
+remote_compaction = "v2"
+"#;
+        let mode = |content: &str| {
+            toml_read_table_value(content, CODEX_CAPABILITIES_TABLE, "remote_compaction")
+        };
+        let switched = write_codex_canonical_fields(
+            config,
+            "http://127.0.0.1:1234/v1",
+            "auto",
+            Some(200_000),
+            None,
+        );
+        assert_eq!(mode(&switched), "unsupported");
+        assert_eq!(
+            toml_read_table_value(&switched, CODEX_CAPABILITIES_TABLE, "external_web_access"),
+            "false"
+        );
+        assert_eq!(
+            toml_read_table_value(
+                &switched,
+                "model_providers.Other.capabilities",
+                "remote_compaction"
+            ),
+            "v2"
+        );
+        assert_eq!(mode(&official_codex_config_from(&switched).unwrap()), "");
+        assert_eq!(
+            mode(&write_codex_canonical_fields(
+                &switched,
+                "https://api.openai.com/v1",
+                "gpt-test",
+                Some(200_000),
+                None,
+            )),
+            ""
+        );
+        assert_eq!(
+            mode(&write_codex_canonical_fields(
+                config,
+                upstream,
+                "model",
+                Some(200_000),
+                None
+            )),
+            "v2"
+        );
+        assert_eq!(
+            mode(&write_codex_canonical_fields(
+                "",
+                upstream,
+                "model",
+                Some(200_000),
+                None
+            )),
+            "unsupported"
+        );
+        assert_eq!(
+            mode(&write_codex_canonical_fields(
+                "",
+                "https://api.openai.com.example/v1",
+                "model",
+                Some(200_000),
+                None,
+            )),
+            "unsupported"
+        );
     }
 
     #[test]
@@ -1464,7 +2115,8 @@ command = "files-server"
             "https://provider.example/v1"
         );
 
-        assert!(restore_codex_config_at(&config_path).unwrap());
+        assert!(restore_codex_at(&config_path, &state_dir).unwrap());
+        assert!(!codex_dir.join("auth.json").exists());
         let restored = fs::read_to_string(&config_path).unwrap();
         assert_eq!(toml_read_top(&restored, "model_provider"), "OpenAI");
         assert_eq!(toml_read_table_value(&restored, "desktop", "theme"), "dark");
@@ -1523,8 +2175,7 @@ command = "files-server"
             fs::write(&path, &content).unwrap();
             let changed = restore_codex_config_at(&path).unwrap();
             let restored = fs::read_to_string(&path).unwrap();
-            fs::remove_file(&path).unwrap();
-            fs::remove_dir(&fixture).unwrap();
+            fs::remove_dir_all(&fixture).unwrap();
             assert!(!changed, "official provider {selected:?} must be a no-op");
             assert_eq!(restored, content);
         }
@@ -1543,5 +2194,68 @@ command = "files-server"
         assert!(error.contains("not valid TOML"));
         assert_eq!(fs::read_to_string(&path).unwrap(), content);
         fs::remove_dir_all(fixture).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    #[test]
+    fn smart_access_writes_responses_and_a_complete_picker_then_cleans_it_on_direct_apply() {
+        crate::services::smart_router::catalog::with_test_models(|| {
+            let root = super::super::switching::TestDir::new();
+            let dir = root.path().join("codex");
+            let state = root.path().join("state");
+            let mut info = super::super::switching::test_info();
+            for tool in ["codex", "chatgptdesktop"] {
+                for enabled in [false, true, false] {
+                    info.web_search = Some(enabled);
+                    let result = apply_codex_at(tool, &info, &dir, &state);
+                    assert!(result.success, "{}", result.message);
+                    let content = fs::read_to_string(dir.join("config.toml")).unwrap();
+                    assert_eq!(
+                        toml_read_table_value(&content, "model_providers.OpenAI", "wire_api"),
+                        "responses"
+                    );
+                    assert_eq!(toml_read_top(&content, "model"), "auto");
+                    for key in [
+                        "model_context_window",
+                        "model_auto_compact_token_limit",
+                        "model_reasoning_effort",
+                    ] {
+                        assert_eq!(toml_read_top(&content, key), "");
+                    }
+                    assert_eq!(
+                        toml_read_top(&content, "web_search"),
+                        if enabled { "live" } else { "disabled" }
+                    );
+                    let catalog: serde_json::Value = serde_json::from_slice(
+                        &fs::read(codex_catalog::models_json_path(&dir)).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(catalog["models"].as_array().unwrap().len(), 3);
+                    assert_eq!(catalog["models"][1]["display_name"], "First model");
+                    assert_eq!(
+                        catalog["models"][1]["slug"],
+                        crate::services::smart_router::catalog::selector("first")
+                    );
+                    assert_eq!(catalog["models"][0]["use_responses_lite"], false);
+                    for entry in catalog["models"].as_array().unwrap() {
+                        assert_eq!(entry["supports_search_tool"], enabled);
+                    }
+                }
+            }
+            info.base_url = Some("https://direct.invalid/v1".into());
+            info.model = Some("single".into());
+            assert!(apply_codex_at("codex", &info, &dir, &state).success);
+            assert!(!codex_catalog::models_json_path(&dir).exists());
+            assert_eq!(
+                toml_read_top(
+                    &fs::read_to_string(dir.join("config.toml")).unwrap(),
+                    "model_catalog_json"
+                ),
+                ""
+            );
+        });
     }
 }

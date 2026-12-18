@@ -3,9 +3,7 @@
 mod selection;
 
 use super::{extract_domain_name, ApplyResult, ModelInfo};
-use crate::services::{
-    native_account_files as files, process_manager, tool_manager, workbuddy_accounts::Edition,
-};
+use crate::services::{native_account_files as files, process_manager, tool_manager};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -203,7 +201,16 @@ fn prepare_models(config_path: &Path, model_info: &ModelInfo) -> Result<Vec<Valu
     model["reasoning"]["supportedEfforts"] = json!(["low", "medium", "high", "xhigh", "max"]);
     // The native catalog merges duplicate IDs in order, with the last entry winning.
     models.push(model);
-    Ok(models)
+    let mut entries = json!(models);
+    super::switching::model_array(model_info, &mut entries, "id", "name")?;
+    let entries = entries.as_array_mut().unwrap();
+    let selected = entries
+        .iter()
+        .rposition(|entry| entry["id"] == model_id)
+        .unwrap();
+    let selected = entries.remove(selected);
+    entries.push(selected);
+    Ok(entries.clone())
 }
 
 fn apply_workbuddy_at(
@@ -300,6 +307,23 @@ fn read_workbuddy_at(path: &Path, user_id: Option<&str>) -> Option<ModelInfo> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smart_switch_native_catalog_regression() {
+        crate::services::smart_router::catalog::with_test_models(|| {
+            let info = super::super::switching::test_info();
+            let dir = super::super::switching::TestDir::new();
+            for tool in ["workbuddy", "workbuddyai"] {
+                let path = config_path(dir.path(), tool);
+                let models = prepare_models(&path, &info).unwrap();
+                assert_eq!(models.len(), 3);
+                assert_eq!(models.last().unwrap()["id"], "auto");
+                assert_eq!(models[0]["name"], "First model");
+                write_json_file(&path, &json!(models)).unwrap();
+                assert_eq!(prepare_models(&path, &info).unwrap().len(), 3);
+            }
+        });
+    }
+
     use super::super::write_json_file;
     use super::*;
 
@@ -839,5 +863,29 @@ mod tests {
                 .unwrap(),
             "workbuddy-desktop.info"
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Edition {
+    Cn,
+    Ai,
+}
+impl Edition {
+    pub(crate) fn auth_path(self) -> Result<PathBuf, String> {
+        let home = dirs::home_dir().ok_or("accountError.home")?;
+        #[cfg(windows)]
+        let root = dirs::data_local_dir().ok_or("accountError.home")?;
+        #[cfg(target_os = "macos")]
+        let root = home.join("Library/Application Support");
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let root = home.join(".local/share");
+        let _ = home;
+        Ok(root
+            .join("CodeBuddyExtension/Data/Public/auth")
+            .join(match self {
+                Self::Cn => "workbuddy-desktop.info",
+                Self::Ai => "workbuddy-desktop-ai.info",
+            }))
     }
 }

@@ -26,7 +26,7 @@ export function ClaudeCodeLoginDialog({
 
   return (
     <div className="fixed inset-0 z-[9998] flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div className="absolute inset-0" onClick={onClose} />
       <form
         role="dialog"
         aria-modal="true"
@@ -49,7 +49,7 @@ export function ClaudeCodeLoginDialog({
             type="button"
             onClick={onClose}
             aria-label={t('btn.cancel')}
-            className="text-cyber-text-secondary hover:text-cyber-text transition-colors"
+            className="text-cyber-text-secondary close-button transition-colors"
           >
             <X size={18} />
           </button>

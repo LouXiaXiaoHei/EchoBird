@@ -3,6 +3,7 @@ import { useI18n } from '../../hooks/useI18n';
 import { useUsageClock } from '../../hooks/useUsageClock';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { useMotherAgent } from './context';
+import '../../components/brandCards.css';
 
 export function ConversationList() {
   const { t, locale } = useI18n();
@@ -37,23 +38,27 @@ export function ConversationList() {
         type="button"
         onClick={() => !isProcessing && createConversation()}
         disabled={isProcessing}
-        className="w-full h-9 px-3 text-[14px] font-semibold border border-cyber-border rounded-button transition-colors flex items-center justify-center gap-2 text-cyber-text-secondary hover:text-cyber-text hover:bg-cyber-elevated disabled:opacity-40"
+        className="brand-new-row rounded-card"
       >
-        <Plus size={14} />
+        <span className="brand-deck-plus" aria-hidden="true">
+          <Plus size={14} strokeWidth={3} />
+        </span>
         {t('mother.newConversation')}
       </button>
       <div className="mt-2 space-y-2">
         {conversations.map((conversation) => {
           const active = conversation.id === activeConversationId;
-          const messageCount =
-            conversation.messageCount ??
-            conversation.messages.filter(
-              (message) => message.type === 'user' || message.type === 'assistant'
-            ).length;
+          const userMessageCount =
+            conversation.userMessageCount ??
+            conversation.messages.filter((message) => message.type === 'user').length;
+          const countLabel =
+            locale === 'en' && userMessageCount === 1
+              ? 'mother.conversationSingleMessage'
+              : 'mother.conversationMessageCount';
           return (
             <div
               key={conversation.id}
-              className={`relative w-full p-3 pr-9 rounded-card border border-transparent text-left transition-colors ${active ? 'bg-cyber-elevated/75' : 'bg-cyber-surface/60 hover:bg-cyber-elevated/70'} ${isProcessing ? 'opacity-40' : ''}`}
+              className={`chat-row relative flex w-full h-14 shrink-0 items-center gap-3 px-[11px] py-1 pr-10 rounded-card text-left ${active ? 'is-active' : ''} ${isProcessing ? 'opacity-40' : ''}`}
             >
               <button
                 type="button"
@@ -63,13 +68,15 @@ export function ConversationList() {
                 aria-label={conversation.title || t('mother.newConversation')}
                 className="absolute inset-0 rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyber-accent"
               />
-              <div className="relative pointer-events-none text-sm font-semibold text-cyber-text truncate">
-                {conversation.title || t('mother.newConversation')}
-              </div>
-              <div className="relative pointer-events-none mt-1 text-xs text-cyber-text-secondary truncate">
-                {t('mother.conversationMessageCount').replace('{count}', String(messageCount))}
-                {' · '}
-                {formatUpdatedTime(conversation.updatedAt)}
+              <div className="relative z-10 min-w-0 flex-1 pointer-events-none grid grid-rows-[16px_16px] items-center">
+                <div className="truncate text-sm font-bold leading-4 text-cyber-text">
+                  {conversation.title || t('mother.newConversation')}
+                </div>
+                <div className="truncate text-[10px] leading-4 text-cyber-text-secondary">
+                  {t(countLabel).replace('{count}', String(userMessageCount))}
+                  {' · '}
+                  {formatUpdatedTime(conversation.updatedAt)}
+                </div>
               </div>
               <button
                 type="button"
@@ -79,9 +86,9 @@ export function ConversationList() {
                   event.stopPropagation();
                   if (!isProcessing) void deleteConversation(conversation.id);
                 }}
-                className="absolute right-3 top-1/2 -translate-y-1/2 p-0.5 text-cyber-text-secondary hover:text-red-500 transition-colors"
+                className="absolute right-3 top-1/2 z-10 flex h-5 w-5 -translate-y-1/2 items-center justify-center p-0 text-cyber-text-secondary transition-colors hover:text-red-500"
               >
-                <Trash2 size={20} />
+                <Trash2 size={16} />
               </button>
             </div>
           );

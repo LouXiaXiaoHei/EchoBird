@@ -1,8 +1,11 @@
+import { maintenanceMessage } from './maintenancePrompts';
+import { useModelRepository } from '../../hooks/useModelRepository';
 import { isSmartRouterId } from '../../utils/smartRouter';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useI18n } from '../../hooks/useI18n';
+import { listen } from '@tauri-apps/api/event';
 import * as api from '../../api/tauri';
-import type { ModelConfig, AgentEvent, ParasiteEvent, ReasoningEffort } from '../../api/types';
+import type { AgentEvent, ParasiteEvent, ReasoningEffort } from '../../api/types';
 import { useChatPersistence } from '../../hooks/useChatPersistence';
 import type { DiskMsg } from '../../hooks/useChatPersistence';
 import { errorToKey } from '../../utils/normalizeError';
@@ -26,19 +29,24 @@ export function selectAgentProtocol(baseUrl: string, anthropicUrl?: string) {
 
 // ===== Provider =====
 
-const countConversationMessage = (message: ChatMessage) =>
-  message.type === 'user' || message.type === 'assistant';
+const isUserMessage = (message: ChatMessage) => message.type === 'user';
 
 export function MotherAgentProvider({ children }: { children: React.ReactNode }) {
   // From stores (replaces drilled props)
   const { detectedTools: _detectedTools } = useToolsStore();
-  const { activePage, motherPrefill: initialMessage, clearMotherPrefill } = useNavigationStore();
+  const {
+    activePage,
+    motherPrefill: initialMessage,
+    motherPrefillCursor,
+    clearMotherPrefill,
+  } = useNavigationStore();
   const onAgentRunningChange = useNavigationStore((s) => s.setAgentRunning);
   const { t, locale } = useI18n(); // locale for agent hint; t for error messages
   const confirm = useConfirm();
   const { showToast } = useToast();
   const { routerEnabled } = useFreeModels();
-  const [savedModels, setModels] = useState<ModelConfig[]>([]);
+  const modelDirectory = useModelRepository();
+  const savedModels = modelDirectory.models;
   const models = useMemo(
     () => savedModels.filter((model) => !isSmartRouterId(model.internalId) || routerEnabled),
     [savedModels, routerEnabled]
@@ -95,7 +103,8 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       .catch(() => setParasiteAvailable([]));
   }, []);
 
-  const [isProcessing, setIsProcessing] = useState(false);
+  const [turnStartedAt, setTurnStartedAt] = useState<number>();
+  const isProcessing = turnStartedAt !== undefined;
   const [reasoningPreferences, setReasoningPreferences] = useState(loadReasoningPreferences);
   const reasoningModel = models.find((m) => m.internalId === agentModel);
   const reasoningLevels = parasiteAgent ? [] : getReasoningLevels(reasoningModel);
@@ -123,20 +132,13 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
   const [agentState, setAgentState] = useState('idle');
   const [chatInputFocused, setChatInputFocused] = useState(false);
   const [chatCursorPos, setChatCursorPos] = useState(0);
-  const chatEndRef = useRef<HTMLDivElement>(null!);
   const chatInputRef = useRef<HTMLTextAreaElement>(null!);
+  const chatPrefillRef = useRef<{ text: string; cursor: number } | null>(null);
   // Holds the prefill-focus timer so it survives the re-render that
   // clearMotherPrefill() triggers mid-effect — an effect cleanup would
   // tear it down before it fires, dropping the input focus.
   const prefillFocusRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const abortTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const finishRun = useCallback(() => {
-    if (abortTimeoutRef.current) clearTimeout(abortTimeoutRef.current);
-    abortTimeoutRef.current = null;
-    runningRef.current = null;
-    setIsProcessing(false);
-    setAgentState('idle');
-  }, []);
   useEffect(
     () => () => {
       if (prefillFocusRef.current) clearTimeout(prefillFocusRef.current);
@@ -147,6 +149,10 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     if (!initialMessage || activePage !== 'mother') return;
+    chatPrefillRef.current = {
+      text: initialMessage,
+      cursor: motherPrefillCursor ?? initialMessage.length,
+    };
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setChatInput(initialMessage);
     // One-shot: consume the prefill so it doesn't linger in the store and
@@ -154,8 +160,47 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
     // which would re-fill "安装XX" into an input the user already cleared.
     clearMotherPrefill();
     if (prefillFocusRef.current) clearTimeout(prefillFocusRef.current);
-    prefillFocusRef.current = setTimeout(() => chatInputRef.current?.focus(), 100);
-  }, [activePage, initialMessage, clearMotherPrefill]);
+    prefillFocusRef.current = setTimeout(() => {
+      const input = chatInputRef.current;
+      const prefill = chatPrefillRef.current;
+      if (input && !input.disabled && prefill && input.value === prefill.text) {
+        input.focus();
+        input.setSelectionRange(prefill.cursor, prefill.cursor);
+        chatPrefillRef.current = null;
+      }
+    }, 100);
+  }, [activePage, initialMessage, motherPrefillCursor, clearMotherPrefill]);
+
+  useEffect(() => {
+    let disposed = false;
+    let stop: (() => void) | undefined;
+    void listen<{
+      source: string;
+      error: 'voice.selectionEmpty' | 'voice.selectionTooLong' | null;
+    }>('voice-selection-ask', ({ payload }) => {
+      if (disposed) return;
+      if (payload.error || !payload.source.trim()) {
+        showToast('error', t(payload.error ?? 'voice.selectionEmpty'));
+        return;
+      }
+      const question = t('mother.selectionQuestion');
+      useNavigationStore
+        .getState()
+        .goToMother(
+          `${question}\n${t('mother.selectionContent')}${payload.source}`,
+          question.length
+        );
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else stop = unlisten;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [t, showToast]);
 
   // SSH servers shared state (persisted via backend)
   const [sshServers, setSSHServers] = useState<
@@ -180,6 +225,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       .catch(() => {});
   }, []);
 
+  const sshMutationPending = useRef(false);
   const addSSHServer = useCallback(
     async (server: {
       id: string;
@@ -189,29 +235,37 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       password?: string;
       alias?: string;
     }) => {
-      setSSHServers((prev) => [
-        ...prev,
-        {
-          id: server.id,
-          host: server.host,
-          port: server.port,
-          username: server.username,
-          alias: server.alias,
-        },
-      ]);
-      await api
-        .saveSSHServer(
+      if (sshMutationPending.current) return false;
+      sshMutationPending.current = true;
+      try {
+        await api.saveSSHServer(
           server.id,
           server.host,
           parseInt(server.port) || 22,
           server.username,
           server.password || '',
-          server.alias
-        )
-        .catch(() => {});
-      useNavigationStore.getState().bumpSshServersVersion();
+          server.alias ?? ''
+        );
+        setSSHServers((prev) => [
+          ...prev.filter((saved) => saved.id !== server.id),
+          {
+            id: server.id,
+            host: server.host,
+            port: server.port,
+            username: server.username,
+            alias: server.alias,
+          },
+        ]);
+        useNavigationStore.getState().bumpSshServersVersion();
+        return true;
+      } catch (error) {
+        showToast('error', typeof error === 'string' ? error : String(error));
+        return false;
+      } finally {
+        sshMutationPending.current = false;
+      }
     },
-    []
+    [showToast]
   );
   // Shared mapper: ChatMessage → disk format
   const toDisk = useCallback((m: ChatMessage): DiskMsg | null => {
@@ -219,7 +273,12 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
     if (m.type === 'assistant') {
       // Skip transient status messages — they're not real chat history
       if (m.text.includes('__CONN_RETRY__') || m.text.includes('__CONN_FAILED__')) return null;
-      return { role: 'assistant', content: m.text };
+      return {
+        role: 'assistant',
+        content: m.text,
+        replySummary: m.replySummary,
+        incomplete: m.incomplete,
+      };
     }
     if (m.type === 'tool_call') {
       // Persist tool invocations so the rebuilt timeline matches what the user saw.
@@ -229,7 +288,13 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       const status = m.status === 'running' ? 'failed' : m.status;
       return {
         role: 'tool',
-        content: JSON.stringify({ id: m.id, name: m.name, args: m.args, status, output: m.output }),
+        content: JSON.stringify({
+          id: m.id,
+          name: m.name,
+          args: m.args,
+          status,
+          output: m.output,
+        }),
       };
     }
     if (m.type === 'error')
@@ -268,17 +333,20 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
     if (m.role === 'system') {
       return { type: 'cancelled', text: m.content };
     }
+    if (m.role === 'user') return { type: 'user', text: m.content, chips: m.chips };
     return {
-      type: m.role === 'user' ? 'user' : 'assistant',
+      type: 'assistant',
+      messageId: crypto.randomUUID(),
       text: m.content,
-      ...(m.role === 'user' ? { chips: m.chips } : {}),
-    } as ChatMessage;
+      replySummary: m.replySummary,
+      incomplete: m.incomplete,
+    };
   }, []);
 
   const persistence = useChatPersistence<ChatMessage>({
     toDisk,
     fromDisk,
-    countMessage: countConversationMessage,
+    countUserMessage: isUserMessage,
   });
   const {
     messages: chatOutput,
@@ -288,11 +356,50 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
     createConversation: createStoredConversation,
     selectConversation: selectStoredConversation,
     activeConversationId,
+    setContextSize: setStoredContextSize,
     deleteConversation: deleteStoredConversation,
     conversations,
   } = persistence;
+  const finishRun = useCallback(
+    (completion?: Extract<AgentEvent, { type: 'done' }>) => {
+      if (abortTimeoutRef.current) clearTimeout(abortTimeoutRef.current);
+      abortTimeoutRef.current = null;
+      runningRef.current = null;
+      setTurnStartedAt(undefined);
+      setAgentState('idle');
+      setChatOutput((prev) => {
+        const lastIndex = prev.length - 1;
+        const last = prev[lastIndex];
+        const completed =
+          completion && completion.summary !== null && last?.type === 'assistant'
+            ? { ...last, replySummary: completion.summary, incomplete: undefined }
+            : last;
+        if (
+          completed === last &&
+          !prev.some((m) => m.type === 'tool_call' && m.status === 'running')
+        ) {
+          return prev;
+        }
+        return prev.map((m, index) => {
+          if (m.type === 'tool_call' && m.status === 'running') {
+            return { ...m, status: 'failed', liveOutput: undefined };
+          }
+          return index === lastIndex ? completed : m;
+        });
+      });
+    },
+    [setChatOutput]
+  );
   const selectedServerId = activeConversation.serverId;
   const sessionKey = activeConversation.sessionKey;
+  const contextSize = activeConversation.contextSize;
+  const setContextSize = useCallback(
+    (size: number) => {
+      if (resettingRef.current || runningRef.current) return;
+      setStoredContextSize(size);
+    },
+    [setStoredContextSize]
+  );
 
   const selectServer = useCallback(
     (id: string) => {
@@ -317,44 +424,38 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
   );
   const removeSSHServer = useCallback(
     async (id: string) => {
-      if (resettingRef.current || runningRef.current || isProcessing) return;
-      setSSHServers((prev) => prev.filter((s) => s.id !== id));
-      if (selectedServerId === id) selectStoredServer('local');
-      await api.removeSSHServerFromDisk(id).catch(() => {});
-      useNavigationStore.getState().bumpSshServersVersion();
+      if (resettingRef.current || runningRef.current || isProcessing || sshMutationPending.current)
+        return;
+      sshMutationPending.current = true;
+      try {
+        await api.removeSSHServerFromDisk(id);
+        setSSHServers((prev) => prev.filter((s) => s.id !== id));
+        if (selectedServerId === id) selectStoredServer('local');
+        useNavigationStore.getState().bumpSshServersVersion();
+      } catch (error) {
+        showToast('error', typeof error === 'string' ? error : String(error));
+      } finally {
+        sshMutationPending.current = false;
+      }
     },
-    [isProcessing, selectedServerId, selectStoredServer]
+    [isProcessing, selectedServerId, selectStoredServer, showToast]
   );
 
-  // Load models from config — refresh on mount and on window focus
-  const modelLoadRequest = useRef(0);
-  const loadModels = useCallback(() => {
-    if (!api.getModels) return;
-    const request = ++modelLoadRequest.current;
-    api
-      .getModels()
-      .then((loaded) => {
-        if (request !== modelLoadRequest.current) return;
-        setModels(loaded);
-        if (agentModel && loaded.length > 0 && !loaded.some((m) => m.internalId === agentModel)) {
-          setAgentModel(null);
-        } else if (loaded.length === 0) {
-          setAgentModel(null);
-        }
-      })
-      .catch((e) => console.error('Load models failed:', e));
-  }, [agentModel, setAgentModel]);
-
   useEffect(() => {
-    loadModels();
-    window.addEventListener('focus', loadModels);
-    window.addEventListener('models-changed', loadModels);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (
+        !cancelled &&
+        modelDirectory.loaded &&
+        agentModel &&
+        !savedModels.some((model) => model.internalId === agentModel)
+      )
+        setAgentModel(null);
+    });
     return () => {
-      window.removeEventListener('focus', loadModels);
-      window.removeEventListener('models-changed', loadModels);
-      modelLoadRequest.current += 1;
+      cancelled = true;
     };
-  }, [loadModels]);
+  }, [modelDirectory.loaded, savedModels, agentModel, setAgentModel]);
 
   const agentModelData = models.find((m) => m.internalId === agentModel);
 
@@ -365,6 +466,22 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
 
   // Chat scroll is managed by MotherAgentMain so the user can scroll up
   // freely while the agent is streaming.
+
+  const appendAssistantText = useCallback(
+    (text: string) => {
+      setChatOutput((prev) => {
+        const last = prev[prev.length - 1];
+        if (last?.type === 'assistant') {
+          return [...prev.slice(0, -1), { ...last, text: last.text + text }];
+        }
+        return [
+          ...prev,
+          { type: 'assistant', messageId: crypto.randomUUID(), text, incomplete: true },
+        ];
+      });
+    },
+    [setChatOutput]
+  );
 
   // Subscribe to parasite events — shape mirrors agent_event so the chat
   // renderer (ChatBubble) needs no special handling. Tool-call surface is
@@ -381,16 +498,10 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         if (event.request_id !== run.requestId) return;
         switch (event.type) {
           case 'text_delta':
-            setChatOutput((prev) => {
-              const last = prev[prev.length - 1];
-              if (last && last.type === 'assistant') {
-                return [...prev.slice(0, -1), { ...last, text: last.text + event.text }];
-              }
-              return [...prev, { type: 'assistant', text: event.text }];
-            });
+            appendAssistantText(event.text);
             break;
           case 'done':
-            finishRun();
+            finishRun(event);
             break;
           case 'error': {
             const key = errorToKey(event.message);
@@ -423,7 +534,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       cancelled = true;
       unlisten?.();
     };
-  }, [setChatOutput, finishRun]);
+  }, [setChatOutput, finishRun, appendAssistantText]);
 
   // Subscribe to agent events
   useEffect(() => {
@@ -437,13 +548,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         if (event.request_id !== run.requestId) return;
         switch (event.type) {
           case 'text_delta':
-            setChatOutput((prev) => {
-              const last = prev[prev.length - 1];
-              if (last && last.type === 'assistant') {
-                return [...prev.slice(0, -1), { ...last, text: last.text + event.text }];
-              }
-              return [...prev, { type: 'assistant', text: event.text }];
-            });
+            appendAssistantText(event.text);
             break;
           case 'thinking':
             // Reasoning is private — not surfaced into the chat stream
@@ -463,8 +568,32 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
           case 'tool_call_args':
             setChatOutput((prev) =>
               prev.map((m) =>
-                m.type === 'tool_call' && m.id === event.id
+                m.type === 'tool_call' &&
+                m.id === event.id &&
+                m.status === 'running' &&
+                !m.executing
                   ? { ...m, args: m.args + event.args }
+                  : m
+              )
+            );
+            break;
+          case 'tool_call_executing':
+            setChatOutput((prev) =>
+              prev.map((m) =>
+                m.type === 'tool_call' &&
+                m.id === event.id &&
+                m.status === 'running' &&
+                !m.executing
+                  ? { ...m, args: event.args, executing: true }
+                  : m
+              )
+            );
+            break;
+          case 'tool_call_output':
+            setChatOutput((prev) =>
+              prev.map((m) =>
+                m.type === 'tool_call' && m.id === event.id && m.status === 'running' && m.executing
+                  ? { ...m, liveOutput: event.preview }
                   : m
               )
             );
@@ -473,13 +602,18 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
             setChatOutput((prev) =>
               prev.map((m) =>
                 m.type === 'tool_call' && m.id === event.id
-                  ? { ...m, status: event.success ? 'done' : 'failed', output: event.output }
+                  ? {
+                      ...m,
+                      status: event.success ? 'done' : 'failed',
+                      output: event.output,
+                      liveOutput: undefined,
+                    }
                   : m
               )
             );
             break;
           case 'done':
-            finishRun();
+            finishRun(event);
             break;
           case 'error': {
             const key = errorToKey(event.message);
@@ -514,7 +648,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       unlisten?.();
     };
     // Subscribe-once on mount — the Tauri listener is torn down on unmount.
-  }, [setChatOutput, finishRun]);
+  }, [setChatOutput, finishRun, appendAssistantText]);
 
   // Internal send function
   const handleChatSendInternal = useCallback(
@@ -530,7 +664,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         reasoningEffort,
       };
       runningRef.current = run;
-      setIsProcessing(true);
+      setTurnStartedAt(performance.now());
       // Use display text + chips if provided (chip-send path), else full message text
       setChatOutput((prev) => [
         ...prev,
@@ -588,7 +722,15 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         const protocol = selectAgentProtocol(modelData.baseUrl, modelData.anthropicUrl);
         const anthropicUrl = protocol.anthropicUrl;
         await api.sendAgentMessage({
-          message: message.trim(),
+          message: maintenanceMessage(
+            message.trim(),
+            {
+              residuals: t('mother.hintAnalyzeResiduals'),
+              diskSpace: t('mother.hintAnalyzeDiskSpace'),
+            },
+            selectedServerId,
+            locale
+          ),
           conversation_id: sessionKey,
           request_id: run.requestId,
           model_id: modelData.internalId,
@@ -601,6 +743,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
           skills: [],
           locale: locale || undefined,
           ...(run.reasoningEffort ? { reasoning_effort: run.reasoningEffort } : {}),
+          ...(contextSize ? { context_size: contextSize } : {}),
         });
       } catch (e) {
         if (runningRef.current !== run) return;
@@ -622,11 +765,13 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       selectedServerId,
       sessionKey,
       activeConversation.id,
+      contextSize,
       locale,
       parasiteAgent,
       setChatOutput,
       finishRun,
       reasoningEffort,
+      t,
     ]
   );
 
@@ -644,7 +789,6 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
       const conversation = conversations.find((c) => c.id === id);
       if (!conversation) return;
       resettingRef.current = true;
-      setIsResetting(true);
       try {
         const ok = await confirm({
           title: t('mother.deleteConversationTitle'),
@@ -657,6 +801,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
           type: 'danger',
         });
         if (!ok) return;
+        setIsResetting(true);
         await deleteStoredConversation(id, async () => {
           const legacy = conversation.id.startsWith('legacy-');
           await api.resetConversationContext(
@@ -696,10 +841,15 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         chatOutput,
         conversations: persistence.conversations,
         activeConversationId: persistence.activeConversationId,
+        contextSize: activeConversation.contextSize,
+        contextSizeEditable:
+          activeConversation.contextSize !== undefined && activeConversation.messages.length === 0,
+        setContextSize,
         createConversation,
         selectConversation,
         deleteConversation,
         isProcessing: isProcessing || isResetting,
+        turnStartedAt,
         isResetting,
         agentModelData,
         reasoningLevels,
@@ -711,7 +861,7 @@ export function MotherAgentProvider({ children }: { children: React.ReactNode })
         chatCursorPos,
         setChatCursorPos,
         chatInputRef,
-        chatEndRef,
+        chatPrefillRef,
         handleChatSend,
         sendMessage: handleChatSendInternal,
 

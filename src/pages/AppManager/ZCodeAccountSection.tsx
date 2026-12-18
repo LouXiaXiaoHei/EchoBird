@@ -2,9 +2,16 @@ import React from 'react';
 import { ArrowLeftRight } from 'lucide-react';
 import { useI18n } from '../../hooks/useI18n';
 import { useAppManager } from './context';
-import { AccountSectionButton, AccountSectionRow } from './AccountSectionPrimitives';
+import {
+  AccountSection,
+  AccountSectionButton,
+  AccountSectionRow,
+  AccountQuotaWindows,
+} from './AccountSectionPrimitives';
 import { ModelSwitchDivider } from './ModelSwitchDivider';
 import { QuotaCountdown } from './QuotaCountdown';
+import { QuotaPercent } from './QuotaPercent';
+import { quotaTextClass } from '../../utils/quotaColors';
 import { accountPlanLabel } from './accountPlanLabel';
 
 export const ZCodeAccountProviderChoice: React.FC<{ disabled?: boolean }> = ({ disabled }) => {
@@ -49,7 +56,7 @@ export const ZCodeAccountSection: React.FC<{ showDivider?: boolean }> = ({
   const { t } = useI18n();
   const { accounts, selectedId, select, refreshing, refresh, remove } = zcodeAccounts;
   return (
-    <section>
+    <AccountSection>
       <ZCodeAccountButton />
       <div className="space-y-2">
         {accounts.map((account) => {
@@ -76,7 +83,6 @@ export const ZCodeAccountSection: React.FC<{ showDivider?: boolean }> = ({
                   </span>
                 ) : null
               }
-              widePlan={(account.plan?.length ?? 0) >= 8}
               planPrefix={
                 subscriptionEndAt ? (
                   <QuotaCountdown resetAt={subscriptionEndAt} compact />
@@ -91,26 +97,19 @@ export const ZCodeAccountSection: React.FC<{ showDivider?: boolean }> = ({
                 !account.quotaWindows?.some((window) => window.remainingPercent != null) &&
                 account.remainingPercent == null ? undefined : account.quotaWindows &&
                   account.quotaWindows.length > 1 ? (
-                  <span className="flex h-[16px] min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[11px] font-semibold leading-[16px] text-cyber-text">
-                    {account.quotaWindows.map((window, index) => (
-                      <span key={index} className="flex flex-shrink-0 items-center">
-                        {Math.round(window.remainingPercent)}%
-                        <QuotaCountdown resetAt={window.resetAt} compact small parenthesized />
-                      </span>
-                    ))}
-                  </span>
+                  <AccountQuotaWindows windows={account.quotaWindows} />
                 ) : (
-                  <span className="flex h-[16px] items-center justify-between">
-                    <span className="h-1.5 min-w-[56px] max-w-[80px] flex-1 overflow-hidden rounded-full bg-cyber-border">
+                  <span
+                    className={`flex h-[16px] items-center justify-between ${quotaTextClass(account.remainingPercent)}`}
+                  >
+                    <span className="h-1.5 min-w-[56px] max-w-[80px] flex-1 overflow-hidden rounded-full account-quota-track">
                       <span
                         className="quota-progress-fill block h-full rounded-full bg-cyber-bg"
                         style={{ width: `${account.remainingPercent ?? 0}%` }}
                       />
                     </span>
                     <span className="ml-[6px] w-[30px] flex-shrink-0 text-right text-[12px] font-semibold leading-[16px] text-cyber-text">
-                      {account.remainingPercent == null
-                        ? '—'
-                        : `${Math.round(account.remainingPercent)}%`}
+                      <QuotaPercent percent={account.remainingPercent} />
                     </span>
                     <QuotaCountdown resetAt={account.resetAt} />
                   </span>
@@ -121,6 +120,6 @@ export const ZCodeAccountSection: React.FC<{ showDivider?: boolean }> = ({
         })}
       </div>
       {showDivider && <ModelSwitchDivider />}
-    </section>
+    </AccountSection>
   );
 };

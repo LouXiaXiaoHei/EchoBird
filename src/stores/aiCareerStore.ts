@@ -1,6 +1,8 @@
 // AI-career dashboard selection and explicit refresh signal.
 
 import { create } from 'zustand';
+import { useNavigationStore } from './navigationStore';
+import { CAREER_FAMILIES } from '../data/aiCareerFamilies';
 import type {
   AiCareerFamily,
   DailyTokenEntry,
@@ -19,7 +21,7 @@ interface CareerSnapshot {
 
 const STORAGE_KEY = 'echobird-ai-career-cache';
 const CACHE_VERSION = 1;
-const SCOPES: Scope[] = ['overview', 'claude', 'codex', 'opencode', 'hermes', 'mimo', 'deepseek'];
+const SCOPES: Scope[] = ['overview', ...CAREER_FAMILIES.map(({ id }) => id)];
 const numeric = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const nullableNumber = (value: unknown) => value === null || numeric(value);
@@ -188,7 +190,7 @@ interface AiCareerState {
 }
 
 export const useAiCareerStore = create<AiCareerState>((set) => {
-  const restored = readSnapshots();
+  const restored = useNavigationStore.getState().optionalPages.aiCareer ? readSnapshots() : {};
   let compact = persistedSnapshots(restored);
   let savedPayload = JSON.stringify({ version: CACHE_VERSION, data: compact });
   const cache = <K extends keyof CareerSnapshot>(
@@ -197,6 +199,7 @@ export const useAiCareerStore = create<AiCareerState>((set) => {
     value: CareerSnapshot[K]
   ) =>
     set((state) => {
+      if (!useNavigationStore.getState().optionalPages.aiCareer) return state;
       const scope = family ?? 'overview';
       if (sameField(field, state.cachedScopes[scope]?.[field], value)) return state;
       const cachedScopes = {
@@ -234,4 +237,11 @@ export const useAiCareerStore = create<AiCareerState>((set) => {
     cacheDailyTokens: (family, data) => cache(family, 'dailyTokens', data),
     cacheSessions: (family, sessions) => cache(family, 'sessions', sessions.slice(0, 20)),
   };
+});
+
+// The display layers unmount on disable; discard their shared in-memory
+// snapshots too, without deleting persisted summaries or native history.
+useNavigationStore.subscribe((state, previous) => {
+  if (previous.optionalPages.aiCareer && !state.optionalPages.aiCareer)
+    useAiCareerStore.setState({ cachedScopes: {}, refreshing: false });
 });

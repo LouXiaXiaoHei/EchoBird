@@ -26,10 +26,10 @@ fn same_executable(actual: &Path, expected: &Path) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 fn appimage_process_matches(actual: &Path, expected: &Path, environment: &[u8]) -> bool {
-    if !expected
+    if expected
         .extension()
-        .is_some_and(|extension| extension == "AppImage")
-        || !actual.file_name().is_some_and(|name| name == "github")
+        .is_none_or(|extension| extension != "AppImage")
+        || actual.file_name().is_none_or(|name| name != "github")
         || !actual.to_string_lossy().contains("/.mount_")
     {
         return false;
@@ -52,9 +52,9 @@ fn appimage_process_matches(actual: &Path, expected: &Path, environment: &[u8]) 
 /// Only the APPIMAGE field is compared; process environment is never exposed.
 #[cfg(target_os = "linux")]
 pub(crate) fn verified_appimage_pid(executable: &Path) -> Option<u32> {
-    if !executable
+    if executable
         .extension()
-        .is_some_and(|extension| extension == "AppImage")
+        .is_none_or(|extension| extension != "AppImage")
     {
         return None;
     }
@@ -167,6 +167,15 @@ pub(crate) struct Desktop {
 }
 
 impl Desktop {
+    #[cfg(test)]
+    pub(crate) async fn fixture(address: &str) -> Self {
+        let (socket, _) = tokio_tungstenite::connect_async(address).await.unwrap();
+        Self {
+            socket,
+            pid: std::process::id(),
+        }
+    }
+
     pub(crate) async fn connect() -> Result<Self, String> {
         let executable = super::super::tool_manager::get_tool_exe_path("copilotdesktop")
             .ok_or("accountError.initializeClient")?;

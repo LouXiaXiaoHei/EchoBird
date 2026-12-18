@@ -1,4 +1,4 @@
-import React, { useLayoutEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../../api/tauri';
@@ -8,6 +8,11 @@ import { MotherAgentProvider } from './MotherAgentProvider';
 import { useMotherAgent } from './context';
 import type { MotherAgentCtx } from './types';
 import { REASONING_STORAGE_KEY } from './reasoning';
+import { listen } from '@tauri-apps/api/event';
+import { loadLocale, translate } from '../../i18n';
+
+const { selectionLabels } = vi.hoisted(() => ({ selectionLabels: new Map<string, string>() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
 
 vi.mock('../../api/tauri', () => ({
   getModels: vi.fn(),
@@ -26,7 +31,7 @@ vi.mock('../../api/tauri', () => ({
   parasiteReset: vi.fn(),
 }));
 vi.mock('../../hooks/useI18n', () => ({
-  useI18n: () => ({ t: (key: string) => key, locale: 'en' }),
+  useI18n: () => ({ t: (key: string) => selectionLabels.get(key) ?? key, locale: 'en' }),
 }));
 vi.mock('../../components/ConfirmDialog', () => ({ useConfirm: () => confirm }));
 vi.mock('../../components/Toast', () => ({ useToast: () => ({ showToast }) }));
@@ -48,6 +53,9 @@ let agentEvent: (event: AgentEvent) => void;
 let parasiteEvent: (event: ParasiteEvent) => void;
 let stored: Map<string, string>;
 let routerEnabled = true;
+let selectionQuestion: (event: {
+  payload: { source: string; error: 'voice.selectionEmpty' | 'voice.selectionTooLong' | null };
+}) => void;
 
 function Harness() {
   const result = useMotherAgent();
@@ -101,6 +109,11 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-10-12T09:00:00Z'));
   vi.resetAllMocks();
+  selectionLabels.clear();
+  vi.mocked(listen).mockImplementation(async (name, callback) => {
+    if (name === 'voice-selection-ask') selectionQuestion = callback as typeof selectionQuestion;
+    return vi.fn<() => void>();
+  });
   routerEnabled = true;
   confirm.mockResolvedValue(true);
   stored = new Map([['echobird_agent_model', model.internalId]]);
@@ -119,6 +132,7 @@ beforeEach(() => {
   useNavigationStore.setState({
     activePage: 'mother',
     motherPrefill: undefined,
+    motherPrefillCursor: undefined,
     agentRunning: false,
   });
   vi.mocked(api.getModels).mockResolvedValue([model]);
@@ -148,6 +162,78 @@ afterEach(() => {
   renderer = undefined;
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+it.each(['zh-Hans', 'zh-Hant', 'en', 'ja'])(
+  'prefills a %s selection question once without sending it or resetting the conversation',
+  async (locale) => {
+    await loadLocale(locale);
+    const question = translate('mother.selectionQuestion', locale);
+    const content = translate('mother.selectionContent', locale);
+    selectionLabels.set('mother.selectionQuestion', question);
+    selectionLabels.set('mother.selectionContent', content);
+    await mount();
+    const session = state.activeConversationId;
+    const source = 'Selected text 😀\n<script>plain text</script>';
+    act(() => selectionQuestion({ payload: { source, error: null } }));
+    const draft = `${question}\n${content}${source}`;
+    expect(useNavigationStore.getState().activePage).toBe('mother');
+    expect(state.chatInput).toBe(draft);
+    expect(state.chatPrefillRef.current).toEqual({ text: draft, cursor: question.length });
+    expect(useNavigationStore.getState().motherPrefill).toBeUndefined();
+    expect(state.activeConversationId).toBe(session);
+    expect(api.sendAgentMessage).not.toHaveBeenCalled();
+    expect(api.parasiteSendMessage).not.toHaveBeenCalled();
+  }
+);
+
+it('retains the existing application-install prefill with its caret at the end', async () => {
+  await mount();
+  const text = 'Install selected application';
+  act(() => useNavigationStore.getState().goToMother(text));
+  expect(state.chatInput).toBe(text);
+  expect(state.chatPrefillRef.current).toEqual({ text, cursor: text.length });
+  expect(api.sendAgentMessage).not.toHaveBeenCalled();
+});
+
+it('preserves an edited question through back and forward without replaying or sending its prefill', async () => {
+  await mount();
+  act(() => useNavigationStore.getState().setActivePage('voice'));
+  act(() => useNavigationStore.getState().goToMother('Question: \nSelected text: original', 10));
+  const edited = 'Question: explain this\nSelected text: original';
+  act(() => state.setChatInput(edited));
+  act(() => useNavigationStore.getState().goBack());
+  expect(useNavigationStore.getState().activePage).toBe('voice');
+  expect(state.chatInput).toBe(edited);
+  act(() => useNavigationStore.getState().goForward());
+  expect(useNavigationStore.getState().activePage).toBe('mother');
+  expect(state.chatInput).toBe(edited);
+  expect(useNavigationStore.getState().motherPrefill).toBeUndefined();
+  expect(api.sendAgentMessage).not.toHaveBeenCalled();
+  expect(api.parasiteSendMessage).not.toHaveBeenCalled();
+});
+
+it('preserves the draft and navigation if selection capture fails', async () => {
+  await mount();
+  act(() => state.setChatInput('Keep existing draft'));
+  act(() => useNavigationStore.getState().setActivePage('voice'));
+  act(() => selectionQuestion({ payload: { source: '', error: 'voice.selectionEmpty' } }));
+  expect(state.chatInput).toBe('Keep existing draft');
+  expect(useNavigationStore.getState().activePage).toBe('voice');
+  expect(showToast).toHaveBeenCalledWith('error', 'voice.selectionEmpty');
+  expect(api.sendAgentMessage).not.toHaveBeenCalled();
+  expect(api.parasiteSendMessage).not.toHaveBeenCalled();
+});
+
+it('ignores a queued selection event after the assistant provider unmounts', async () => {
+  await mount();
+  const callback = selectionQuestion;
+  act(() => renderer!.unmount());
+  renderer = undefined;
+  act(() => useNavigationStore.getState().setActivePage('voice'));
+  act(() => callback({ payload: { source: 'Stale selected text', error: null } }));
+  expect(useNavigationStore.getState().activePage).toBe('voice');
+  expect(api.sendAgentMessage).not.toHaveBeenCalled();
 });
 
 describe('Mother Agent reasoning workflow', () => {
@@ -279,8 +365,18 @@ describe('Mother Agent reasoning workflow', () => {
     });
     act(() => state.setReasoningEffort('low'));
     emitAgent({ type: 'text_delta', text: 'Finished', conversation_id });
-    expect(state.chatOutput).toContainEqual({ type: 'assistant', text: 'Still working' });
-    expect(state.chatOutput).toContainEqual({ type: 'assistant', text: 'Finished' });
+    expect(state.chatOutput).toContainEqual({
+      type: 'assistant',
+      messageId: expect.any(String),
+      text: 'Still working',
+      incomplete: true,
+    });
+    expect(state.chatOutput).toContainEqual({
+      type: 'assistant',
+      messageId: expect.any(String),
+      text: 'Finished',
+      incomplete: true,
+    });
     expect(state.chatOutput).toContainEqual({
       type: 'tool_call',
       id: 'tool',
@@ -655,7 +751,8 @@ describe('Mother Agent saved conversation workflow', () => {
       callbacks.sendMessage('Blocked');
     });
     expect(confirm).toHaveBeenCalledOnce();
-    expect(state.isProcessing).toBe(true);
+    expect(state.isProcessing).toBe(false);
+    expect(state.isResetting).toBe(false);
     expect(state.activeConversationId).toBe(current);
     await act(async () => {
       decision.resolve(false);
@@ -773,7 +870,7 @@ describe('Mother Agent saved conversation workflow', () => {
     expect(state.activeConversationId).toBe(current);
     expect(state.chatOutput.slice(0, 2)).toEqual([
       { type: 'user', text: 'Keep Connect context', chips: undefined },
-      { type: 'assistant', text: 'Connect reply' },
+      { type: 'assistant', messageId: expect.any(String), text: 'Connect reply' },
     ]);
     expect(api.resetConversationContext).toHaveBeenCalledExactlyOnceWith(session, true, session);
     expect(api.resetAgent).not.toHaveBeenCalled();
@@ -839,14 +936,19 @@ describe('Mother Agent saved conversation workflow', () => {
     );
   });
 
-  it('sends independent session keys while preserving the selected server as the execution target', async () => {
+  it('sends independent session keys with the selected server and inherited context size', async () => {
     await mount();
     act(() => state.selectServer('remote'));
+    act(() => state.setContextSize(1048576));
     const firstId = state.activeConversationId;
     const firstKey = activeSession();
     await send('First prompt');
     expect(api.sendAgentMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ conversation_id: firstKey, server_ids: ['remote'] })
+      expect.objectContaining({
+        conversation_id: firstKey,
+        server_ids: ['remote'],
+        context_size: 1048576,
+      })
     );
     expect(firstKey).not.toBe('remote');
     emitAgent({ type: 'text_delta', text: 'First reply', conversation_id: firstKey });
@@ -859,7 +961,11 @@ describe('Mother Agent saved conversation workflow', () => {
     emitAgent({ type: 'text_delta', text: 'Second reply', conversation_id: secondKey });
     emitAgent({ type: 'done', conversation_id: secondKey });
     expect(api.sendAgentMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ conversation_id: secondKey, server_ids: ['remote'] })
+      expect.objectContaining({
+        conversation_id: secondKey,
+        server_ids: ['remote'],
+        context_size: 1048576,
+      })
     );
     act(() => state.selectConversation(firstId));
     expect(state.chatOutput.map((m) => 'text' in m && m.text)).toEqual([
@@ -868,7 +974,7 @@ describe('Mother Agent saved conversation workflow', () => {
     ]);
     expect(state.conversations.find((c) => c.sessionKey === secondKey)?.messages).toEqual([
       { type: 'user', text: 'Second prompt', chips: undefined },
-      { type: 'assistant', text: 'Second reply' },
+      { type: 'assistant', messageId: expect.any(String), text: 'Second reply' },
     ]);
     await act(async () => {
       await state.deleteConversation(firstId);
@@ -877,9 +983,50 @@ describe('Mother Agent saved conversation workflow', () => {
     expect(state.conversations.some((c) => c.id === firstId)).toBe(false);
     expect(state.chatOutput).toEqual([
       { type: 'user', text: 'Second prompt', chips: undefined },
-      { type: 'assistant', text: 'Second reply' },
+      { type: 'assistant', messageId: expect.any(String), text: 'Second reply' },
     ]);
     expect(state.conversations.find((c) => c.sessionKey === secondKey)?.messages).toHaveLength(2);
+  });
+
+  it('publishes SSH changes only after durable storage and keeps failed rows', async () => {
+    vi.mocked(api.loadSSHServers).mockResolvedValueOnce([]);
+    await mount();
+    const server = {
+      id: 'durable',
+      host: 'fixture.invalid',
+      port: '22',
+      username: 'fixture',
+      password: 'fixture',
+    };
+    const revision = useNavigationStore.getState().sshServersVersion;
+    vi.mocked(api.saveSSHServer).mockRejectedValueOnce('Cannot save SSH');
+    await act(async () => {
+      expect(await state.addSSHServer(server)).toBe(false);
+    });
+    expect(state.sshServers).toEqual([]);
+    expect(useNavigationStore.getState().sshServersVersion).toBe(revision);
+    expect(showToast).toHaveBeenCalledWith('error', 'Cannot save SSH');
+    vi.mocked(api.saveSSHServer).mockResolvedValueOnce({ ...server, port: 22 });
+    await act(async () => {
+      expect(await state.addSSHServer(server)).toBe(true);
+    });
+    expect(state.sshServers).toHaveLength(1);
+    act(() => state.selectServer(server.id));
+    vi.mocked(api.removeSSHServerFromDisk).mockRejectedValueOnce('Cannot remove SSH');
+    const savedRevision = useNavigationStore.getState().sshServersVersion;
+    await act(async () => {
+      await state.removeSSHServer(server.id);
+    });
+    expect(state.sshServers).toHaveLength(1);
+    expect(state.selectedServerId).toBe(server.id);
+    expect(useNavigationStore.getState().sshServersVersion).toBe(savedRevision);
+    expect(showToast).toHaveBeenCalledWith('error', 'Cannot remove SSH');
+    vi.mocked(api.removeSSHServerFromDisk).mockResolvedValueOnce(true);
+    await act(async () => {
+      await state.removeSSHServer(server.id);
+    });
+    expect(state.sshServers).toEqual([]);
+    expect(state.selectedServerId).toBe('local');
   });
 
   it('blocks new, select, server changes, delete, and duplicate send even before the pending render', async () => {
@@ -934,10 +1081,150 @@ describe('Mother Agent saved conversation workflow', () => {
     emitAgent({ type: 'text_delta', text: 'Current reply', conversation_id: currentKey });
     expect(state.chatOutput[state.chatOutput.length - 1]).toEqual({
       type: 'assistant',
+      messageId: expect.any(String),
       text: 'Current reply',
+      incomplete: true,
     });
     emitAgent({ type: 'done', conversation_id: currentKey });
     expect(state.isProcessing).toBe(false);
+  });
+
+  it('persists one completed reply summary across a reload and leaves partial replies unmeasured', async () => {
+    await mount();
+    const session = activeSession();
+    await send('Run a tool');
+    emitAgent({ type: 'text_delta', text: 'Working', conversation_id: session });
+    emitAgent({
+      type: 'tool_call_start',
+      id: 'fixture-tool',
+      name: 'fixture',
+      conversation_id: session,
+    });
+    emitAgent({
+      type: 'tool_result',
+      id: 'fixture-tool',
+      output: 'ok',
+      success: true,
+      conversation_id: session,
+    });
+    emitAgent({ type: 'text_delta', text: 'Final answer', conversation_id: session });
+    const summary = { durationMs: 4000, totalTokens: 52400, estimatedCostMicros: 400 };
+    emitAgent({ type: 'done', conversation_id: session, summary });
+    await send('Interrupt this');
+    emitAgent({ type: 'text_delta', text: 'Partial answer', conversation_id: session });
+    emitAgent({ type: 'done', conversation_id: session, summary: null });
+    await act(async () => {
+      vi.runOnlyPendingTimers();
+      renderer?.unmount();
+    });
+    await mount();
+    expect(state.chatOutput.filter((message) => message.type === 'assistant')).toEqual([
+      { type: 'assistant', messageId: expect.any(String), text: 'Working', incomplete: true },
+      {
+        type: 'assistant',
+        messageId: expect.any(String),
+        text: 'Final answer',
+        replySummary: summary,
+      },
+      {
+        type: 'assistant',
+        messageId: expect.any(String),
+        text: 'Partial answer',
+        incomplete: true,
+      },
+    ]);
+  });
+
+  it('keeps one clock across commands and resets it on the next turn', async () => {
+    await mount();
+    const session = activeSession();
+    await send('Run shell fixtures');
+    const startedAt = state.turnStartedAt;
+    expect(startedAt).toEqual(expect.any(Number));
+    act(() => {
+      vi.advanceTimersByTime(1420);
+    });
+    for (const id of ['executed', 'queued']) {
+      emitAgent({ type: 'tool_call_start', id, name: 'shell_exec', conversation_id: session });
+      emitAgent({
+        type: 'tool_call_args',
+        id,
+        args: '{"command":"echo fixture"}',
+        conversation_id: session,
+      });
+    }
+    emitAgent({
+      type: 'tool_call_executing',
+      id: 'executed',
+      args: '{"command":"echo finalized fixture"}',
+      conversation_id: session,
+    });
+    emitAgent({
+      type: 'tool_call_args',
+      id: 'executed',
+      args: 'late fragment',
+      conversation_id: session,
+    });
+    for (const id of ['executed', 'queued']) {
+      emitAgent({
+        type: 'tool_call_output',
+        id,
+        preview: 'Reading fixture',
+        conversation_id: session,
+      });
+    }
+    const executed = state.chatOutput.find((m) => m.type === 'tool_call' && m.id === 'executed');
+    const queued = state.chatOutput.find((m) => m.type === 'tool_call' && m.id === 'queued');
+    expect(executed).toMatchObject({
+      args: '{"command":"echo finalized fixture"}',
+      executing: true,
+      liveOutput: 'Reading fixture',
+    });
+    expect(queued).not.toHaveProperty('executing');
+    expect(queued).not.toHaveProperty('liveOutput');
+    emitAgent({
+      type: 'tool_result',
+      id: 'executed',
+      output: 'fixture',
+      success: true,
+      conversation_id: session,
+    });
+    emitAgent({
+      type: 'tool_call_output',
+      id: 'executed',
+      preview: 'Late output',
+      conversation_id: session,
+    });
+    expect(
+      state.chatOutput.find((m) => m.type === 'tool_call' && m.id === 'executed')
+    ).toMatchObject({
+      status: 'done',
+      output: 'fixture',
+      liveOutput: undefined,
+    });
+    expect(state.turnStartedAt).toBe(startedAt);
+    emitAgent({ type: 'done', conversation_id: session, summary: null });
+    expect(state.turnStartedAt).toBeUndefined();
+    expect(state.chatOutput.find((m) => m.type === 'tool_call' && m.id === 'queued')).toMatchObject(
+      {
+        status: 'failed',
+      }
+    );
+    await act(async () => {
+      vi.runOnlyPendingTimers();
+      renderer?.unmount();
+    });
+    await mount();
+    const tools = state.chatOutput.filter((m) => m.type === 'tool_call');
+    expect(
+      tools.every((tool) => tool.executing === undefined && tool.liveOutput === undefined)
+    ).toBe(true);
+    expect(tools.map(({ id, status }) => [id, status])).toEqual([
+      ['executed', 'done'],
+      ['queued', 'failed'],
+    ]);
+    await send('Next turn');
+    expect(state.turnStartedAt).not.toBe(startedAt);
   });
 
   it('keeps late events and invocation rejection from an aborted run out of a later conversation', async () => {
@@ -967,7 +1254,9 @@ describe('Mother Agent saved conversation workflow', () => {
     emitAgent({ type: 'text_delta', text: 'Accepted reply', conversation_id: currentKey });
     expect(state.chatOutput[state.chatOutput.length - 1]).toEqual({
       type: 'assistant',
+      messageId: expect.any(String),
       text: 'Accepted reply',
+      incomplete: true,
     });
   });
 
@@ -1047,7 +1336,7 @@ describe('Mother Agent saved conversation workflow', () => {
     expect(state.activeConversationId).toBe(current);
     expect(state.chatOutput).toEqual([
       { type: 'user', text: 'Keep this prompt', chips: undefined },
-      { type: 'assistant', text: 'Keep this reply' },
+      { type: 'assistant', messageId: expect.any(String), text: 'Keep this reply' },
     ]);
     expect(state.chatInput).toBe('Keep this draft');
     expect(showToast).toHaveBeenCalledExactlyOnceWith(
@@ -1094,7 +1383,9 @@ describe('Mother Agent saved conversation workflow', () => {
       emit({ type: 'text_delta', text: 'New turn reply', conversation_id: session });
       expect(state.chatOutput[state.chatOutput.length - 1]).toEqual({
         type: 'assistant',
+        messageId: expect.any(String),
         text: 'New turn reply',
+        incomplete: true,
       });
       emit({ type: 'done', conversation_id: session });
       expect(state.isProcessing).toBe(false);
@@ -1161,7 +1452,9 @@ describe('Mother Agent saved conversation workflow', () => {
     emitParasite({ type: 'text_delta', text: 'Native reply' });
     expect(state.chatOutput[state.chatOutput.length - 1]).toEqual({
       type: 'assistant',
+      messageId: expect.any(String),
       text: 'Native reply',
+      incomplete: true,
     });
     act(() => state.abortAgent());
     expect(api.parasiteAbort).toHaveBeenCalledExactlyOnceWith('claudecode', undefined);
@@ -1185,7 +1478,9 @@ describe('Mother Agent saved conversation workflow', () => {
     emitParasite({ type: 'text_delta', text: 'Scoped reply', conversation_id: scopedKey });
     expect(state.chatOutput[state.chatOutput.length - 1]).toEqual({
       type: 'assistant',
+      messageId: expect.any(String),
       text: 'Scoped reply',
+      incomplete: true,
     });
   });
 });

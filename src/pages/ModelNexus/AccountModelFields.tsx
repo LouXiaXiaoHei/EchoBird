@@ -1,9 +1,12 @@
+import { accountProxySources, useAccountProviderFilter } from '../../hooks/useAccountCapability';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  accountProxyProviders,
+  accountSpeechProviders,
   accountModelPickerOptions,
   cacheAccountProxyModels,
   getAccountProxyModels,
+  getAccountSpeechModels,
+  fixedAccountSpeechModels,
   getCachedAccountProxyModels,
   listProxyAccounts,
   type ProxyAccount,
@@ -21,14 +24,18 @@ export function AccountModelFields({
   modelIdOptions,
   setForm,
   active = true,
+  voice = false,
 }: {
   source: AccountSource;
   modelId: string;
   modelIdOptions?: string[];
   setForm: React.Dispatch<React.SetStateAction<NewModelForm>>;
   active?: boolean;
+  voice?: boolean;
 }) {
   const { t } = useI18n();
+  const available = useAccountProviderFilter();
+  active = active && available({ id: source.provider });
   const { showToast } = useToast();
   const { provider, accountId } = source;
   const [accounts, setAccounts] = useState<ProxyAccount[]>([]);
@@ -109,23 +116,34 @@ export function AccountModelFields({
   );
   const fetchModels = useCallback(async () => {
     if (!active || !accountId || fetchingRef.current) return;
+    if (voice) {
+      const fixed = fixedAccountSpeechModels({ provider, accountId });
+      if (fixed !== undefined) {
+        applyModels(fixed);
+        return;
+      }
+    }
     const attempt = ++revision.current;
     fetchingRef.current = true;
     setFetching(true);
     try {
-      const models = await getAccountProxyModels({ provider, accountId });
+      const models = await (voice ? getAccountSpeechModels : getAccountProxyModels)({
+        provider,
+        accountId,
+      });
       if (attempt !== revision.current) return;
       if (
-        provider === 'qoder' ||
-        provider === 'qoderCn' ||
-        provider === 'kiro' ||
-        provider === 'doubaowork' ||
-        provider === 'dola' ||
-        provider === 'workBuddy' ||
-        provider === 'workBuddyAi' ||
-        provider === 'kilo' ||
-        provider === 'cline' ||
-        provider === 'zcode'
+        !voice &&
+        (provider === 'qoder' ||
+          provider === 'qoderCn' ||
+          provider === 'kiro' ||
+          provider === 'doubaowork' ||
+          provider === 'dola' ||
+          provider === 'workBuddy' ||
+          provider === 'workBuddyAi' ||
+          provider === 'kilo' ||
+          provider === 'cline' ||
+          provider === 'zcode')
       ) {
         try {
           const rows = await listProxyAccounts(provider);
@@ -138,7 +156,7 @@ export function AccountModelFields({
         }
         if (attempt !== revision.current) return;
       }
-      cacheAccountProxyModels({ provider, accountId }, models);
+      if (!voice) cacheAccountProxyModels({ provider, accountId }, models);
       applyModels(models);
     } catch (error) {
       if (attempt === revision.current) showToast('error', String(error));
@@ -148,7 +166,7 @@ export function AccountModelFields({
         setFetching(false);
       }
     }
-  }, [provider, accountId, active, applyModels, showToast]);
+  }, [provider, accountId, active, applyModels, showToast, voice]);
 
   useEffect(() => {
     const attempt = ++revision.current;
@@ -157,6 +175,12 @@ export function AccountModelFields({
       if (attempt !== revision.current) return;
       setFetching(false);
       if (active && accountId && !waitingForLabels) {
+        if (voice) {
+          const fixed = fixedAccountSpeechModels({ provider, accountId });
+          if (fixed !== undefined) applyModels(fixed);
+          else void fetchModels();
+          return;
+        }
         const cached = getCachedAccountProxyModels({ provider, accountId });
         if (cached !== undefined) applyModels(cached);
         else void fetchModels();
@@ -166,7 +190,7 @@ export function AccountModelFields({
       revision.current += 1;
       fetchingRef.current = false;
     };
-  }, [provider, accountId, active, waitingForLabels, applyModels, fetchModels]);
+  }, [provider, accountId, active, waitingForLabels, applyModels, fetchModels, voice]);
 
   const selectSource = (next: AccountSource) => {
     if (!active) return;
@@ -181,7 +205,9 @@ export function AccountModelFields({
       ...form,
       name:
         (account ? accountProxyIdentityLabel(account, t) : undefined) ??
-        accountProxyProviders.find((entry) => entry.id === next.provider)?.name ??
+        (voice ? accountSpeechProviders : accountProxySources()).find(
+          (entry) => entry.id === next.provider
+        )?.name ??
         '',
       accountSource: next,
       modelId: '',
@@ -191,6 +217,7 @@ export function AccountModelFields({
   const savedAccounts = accounts.filter((account) => account.source.provider === provider);
   const selectedAccount = savedAccounts.find((account) => account.source.accountId === accountId);
   const modelLabels = selectedAccount?.modelLabels;
+  const providers = (voice ? accountSpeechProviders : accountProxySources()).filter(available);
   return (
     <>
       <div>
@@ -203,10 +230,8 @@ export function AccountModelFields({
           inferFreeFromId={false}
           disabled={!active}
           value={provider}
-          options={accountProxyProviders.map((entry) => entry.id)}
-          optionLabels={Object.fromEntries(
-            accountProxyProviders.map((entry) => [entry.id, entry.name])
-          )}
+          options={providers.map((entry) => entry.id)}
+          optionLabels={Object.fromEntries(providers.map((entry) => [entry.id, entry.name]))}
           onChange={(value) => selectSource({ provider: value as AccountProvider, accountId: '' })}
         />
       </div>
@@ -243,8 +268,19 @@ export function AccountModelFields({
           ariaLabel={t('model.modelId')}
           value={modelId}
           options={accountModelPickerOptions(modelIdOptions ?? [], modelId, modelLabels)}
-          optionLabels={modelLabels}
-          freeModelIds={selectedAccount?.freeModelIds}
+          optionLabels={
+            voice
+              ? Object.fromEntries(
+                  (modelIdOptions ?? []).map((id) => [
+                    id,
+                    id.split(':').slice(2).join(':') ||
+                      accountSpeechProviders.find((entry) => entry.id === provider)?.name ||
+                      id,
+                  ])
+                )
+              : modelLabels
+          }
+          freeModelIds={voice ? undefined : selectedAccount?.freeModelIds}
           freeLabel={t('model.free')}
           placeholder="—"
           disabled={!active || !accountId || waitingForLabels || fetching}
@@ -257,7 +293,7 @@ export function AccountModelFields({
                 : form
             );
           }}
-          onRefresh={() => void fetchModels()}
+          onRefresh={voice && provider !== 'kilo' ? undefined : () => void fetchModels()}
           refreshLabel={t('btn.refresh')}
           refreshing={fetching}
         />

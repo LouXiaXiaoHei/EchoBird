@@ -1,41 +1,48 @@
+import {
+  catalogSystemApplicationIds,
+  isSystemCatalogTool,
+  linkCatalogSystemApplications,
+} from './catalogSystemApplications';
+import type { LocalTool } from '../../api/types';
+import { useSystemApplicationsStore } from '../../stores/systemApplicationsStore';
 import { isSmartRouterId } from '../../utils/smartRouter';
-import { useCursorAccounts } from './useCursorAccounts';
-import { useAntigravityAccounts } from './useAntigravityAccounts';
-import { useDeepSeekAccounts } from './useDeepSeekAccounts';
-import { useGrokAccounts } from './useGrokAccounts';
-import { useKiloAccounts, useCopilotAccounts } from './useClientAccounts';
+import { directModelProtocol } from '../../utils/directModelPolicy';
 import { accountError } from '../../utils/accountError';
+import { useApplicationLauncher } from '../../features/accounts/useApplicationLauncher';
+import { AccountDirectoryContext } from '../../features/accounts/context';
+import { useAccountDirectory } from '../../features/accounts/useAccountDirectory';
+import { useModelRepository } from '../../hooks/useModelRepository';
 import { ClaudeCodeLoginDialog } from './ClaudeCodeLoginDialog';
-import { useWorkBuddyAccounts } from './useWorkBuddyAccounts';
-import { useTraeAccounts } from './useTraeAccounts';
-import { useKiroAccounts } from './useKiroAccounts';
-import { useZCodeAccounts } from './useZCodeAccounts';
-import { useKimiAccounts } from './useKimiAccounts';
-import { useCodeArtsAccounts } from './useCodeArtsAccounts';
-import { switchCodeArtsAccount } from '../../api/codeArtsAccounts';
-import { switchKimiAccount } from '../../api/kimiAccounts';
-import { useDevinAccounts } from './useDevinAccounts';
-import { useOpenDesignAccounts } from './useOpenDesignAccounts';
-import { useMinimaxAccounts } from './useMinimaxAccounts';
-import { useClineAccounts } from './useClineAccounts';
-import { useQoderAccounts } from './useQoderAccounts';
-import { useDuMateAccounts } from './useDuMateAccounts';
-import { useDoubaoAccounts } from './useDoubaoAccounts';
-import { useQwenWorkAccounts } from './useQwenWorkAccounts';
-import { useClaudeCodeAccounts } from './useClaudeCodeAccounts';
-import { useClaudeDesktopAccounts } from './useClaudeDesktopAccounts';
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { useCodexAccounts } from './useCodexAccounts';
+import React, { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react';
 import { useI18n } from '../../hooks/useI18n';
 import * as api from '../../api/tauri';
-import type { ModelConfig } from '../../api/types';
 import { AppManagerContext } from './context';
 import { useToolsStore } from '../../stores/toolsStore';
 import { useNavigationStore } from '../../stores/navigationStore';
-import { useModelNexus } from '../ModelNexus/context';
 import { useFreeModels } from '../FreeModels/provider';
+import { accountCenterProviders } from '../AccountCenter/accountCenterData';
+import { useRewardClaimStore } from '../../stores/rewardClaimStore';
+import { useOptionalToast } from '../../components/Toast';
 import { getOfficialEndpoint, isOfficialModelSentinel } from '../../data/officialEndpoints';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+
+// System entries retain their native identity; they are never AI tool adapters.
+function activeDesktopTools(
+  managed: LocalTool[],
+  system: LocalTool[],
+  tab: string,
+  hidden: string[],
+  represented: Set<string>
+) {
+  if (tab !== 'desktop') return managed;
+  const known = new Set([
+    ...represented,
+    ...managed.flatMap((tool) => (tool.systemAppId ? [tool.systemAppId] : [])),
+  ]);
+  return [
+    ...managed,
+    ...system.filter((tool) => !known.has(tool.systemAppId ?? '') && !hidden.includes(tool.id)),
+  ];
+}
 
 // ===== Provider =====
 
@@ -45,6 +52,7 @@ interface AppManagerProviderProps {
 
 export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children }) => {
   const { t, locale } = useI18n();
+  const showToast = useOptionalToast();
   const [accountCardOrder, setAccountCardOrder] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('echobird_account_card_order');
@@ -63,9 +71,108 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     );
 
   // From stores (replaces drilled props)
-  const { detectedTools, setDetectedTools, isScanning, scanTools } = useToolsStore();
-  const { activePage, goToMother } = useNavigationStore();
-  const isActive = activePage === 'apps';
+  const {
+    detectedTools: scannedTools,
+    setDetectedTools,
+    isScanning: isScanningTools,
+    scanTools: scanManagedTools,
+    usingCachedTools,
+  } = useToolsStore();
+  const developerMode = useNavigationStore((state) => state.developerMode);
+  const appsTab = useNavigationStore((state) => state.appsTab);
+  const viewMode = useNavigationStore((state) => state.toolTab);
+  const systemApplications = useSystemApplicationsStore();
+  const managedTools = useMemo(
+    () => linkCatalogSystemApplications(scannedTools, systemApplications.applications),
+    [scannedTools, systemApplications.applications]
+  );
+  const defaultSystemIds = useMemo(
+    () => catalogSystemApplicationIds(managedTools, systemApplications.applications),
+    [managedTools, systemApplications.applications]
+  );
+  const visibleSystemApplications = useMemo(
+    () =>
+      systemApplications.applications.map((tool) =>
+        defaultSystemIds.has(tool.id) ? { ...tool, defaultInMyApplications: true } : tool
+      ),
+    [systemApplications.applications, defaultSystemIds]
+  );
+  const needsSystemApplications =
+    systemApplications.myApplicationIds.length > 0 || scannedTools.some(isSystemCatalogTool);
+  const activePage = useNavigationStore((state) => state.activePage);
+  const systemApplicationsActive = useNavigationStore(
+    (state) => state.activePage === 'apps' && state.appsTab === 'all'
+  );
+  const mySystemApplications = useMemo(
+    () =>
+      systemApplications.applications.filter((tool) =>
+        systemApplications.myApplicationIds.includes(tool.id)
+      ),
+    [systemApplications.applications, systemApplications.myApplicationIds]
+  );
+  const detectedTools = useMemo(
+    () =>
+      systemApplicationsActive
+        ? visibleSystemApplications
+        : activeDesktopTools(
+            managedTools,
+            mySystemApplications,
+            appsTab,
+            systemApplications.hiddenApplicationIds,
+            defaultSystemIds
+          ),
+    [
+      systemApplicationsActive,
+      visibleSystemApplications,
+      systemApplications.hiddenApplicationIds,
+      managedTools,
+      mySystemApplications,
+      defaultSystemIds,
+      appsTab,
+    ]
+  );
+  const isScanning = systemApplicationsActive
+    ? systemApplications.loading
+    : isScanningTools ||
+      ((appsTab === 'desktop' || appsTab === 'install') &&
+        needsSystemApplications &&
+        systemApplications.loading);
+  const loadSystemApplications = systemApplications.load;
+  const scanTools = useCallback(async () => {
+    if (systemApplicationsActive) await loadSystemApplications(true);
+    else {
+      await Promise.all([
+        scanManagedTools(),
+        ...((appsTab === 'desktop' || appsTab === 'install') && needsSystemApplications
+          ? [loadSystemApplications(true)]
+          : []),
+      ]);
+    }
+  }, [
+    systemApplicationsActive,
+    loadSystemApplications,
+    scanManagedTools,
+    appsTab,
+    needsSystemApplications,
+  ]);
+  useEffect(() => {
+    if (
+      systemApplicationsActive ||
+      (activePage === 'apps' &&
+        (appsTab === 'desktop' || appsTab === 'install') &&
+        needsSystemApplications)
+    ) {
+      void loadSystemApplications();
+    }
+  }, [
+    systemApplicationsActive,
+    activePage,
+    appsTab,
+    needsSystemApplications,
+    loadSystemApplications,
+  ]);
+  const { goToMother } = useNavigationStore();
+  const isActive = activePage === 'apps' && (appsTab === 'desktop' || appsTab === 'install');
 
   // Wrapped navigation: build prefill and go to Mother Agent (model check happens there)
   const handleGoToMother = useCallback(
@@ -85,48 +192,37 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     zcode: null,
   });
 
-  // Load models internally. userModels is consumed by BOTH the AppManager
-  // right panel AND the 我的AI项目 right panel (same ModelListSection
-  // component), so reload on either activation — otherwise a model added
-  // in 模型中心 only surfaces in 我的AI项目 after the user incidentally
-  // bounces through 应用桌面 (which flips isActive). Also reload when Model
-  // Nexus changes, including edits/deletes from this panel.
-  const [userModels, setUserModels] = useState<ModelConfig[]>([]);
-  const { userModels: modelNexusModels } = useModelNexus();
-  const { routerEnabled, routerBaseUrl, routers } = useFreeModels();
+  // Reload application models on entry and after model changes.
+  const {
+    models: userModels,
+    loaded: modelsLoaded,
+    reload: reloadModels,
+  } = useModelRepository(undefined, isActive);
+  const { routerEnabled, routers } = useFreeModels();
   const routerIdsKey = JSON.stringify(routers?.map((router) => router.id) ?? []);
-  const userModelsActive = isActive || activePage === 'myProjects';
   useEffect(() => {
-    if (!api.getModels) return;
-    // Guard against out-of-order resolution: rapid 应用桌面/我的AI项目 toggles can
-    // overlap getModels() calls, and a slower earlier one resolving last would
-    // clobber userModels with stale data.
-    let ignore = false;
-    api
-      .getModels()
-      .then((models) => {
-        if (ignore) return;
-        setUserModels(models);
-        setToolModelConfig((prev) => {
-          const configuredRouterIds: string[] = JSON.parse(routerIdsKey);
-          const removed = Object.keys(prev).filter(
-            (toolId) =>
-              prev[toolId] &&
-              !isOfficialModelSentinel(prev[toolId]!) &&
-              !configuredRouterIds.includes(prev[toolId]!) &&
-              !models.some((model) => model.internalId === prev[toolId])
-          );
-          if (removed.length === 0) return prev;
-          const next = { ...prev };
-          removed.forEach((toolId) => (next[toolId] = null));
-          return next;
-        });
-      })
-      .catch((e) => console.error('Load models failed:', e));
+    if (!isActive || !modelsLoaded) return;
+    const configuredRouterIds: string[] = JSON.parse(routerIdsKey);
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setToolModelConfig((previous) => {
+        const removed = Object.keys(previous).filter(
+          (id) =>
+            previous[id] &&
+            !isOfficialModelSentinel(previous[id]!) &&
+            (isSmartRouterId(previous[id]!) && routers !== undefined
+              ? !configuredRouterIds.includes(previous[id]!)
+              : !userModels.some((model) => model.internalId === previous[id]))
+        );
+        if (!removed.length) return previous;
+        return { ...previous, ...Object.fromEntries(removed.map((id) => [id, null])) };
+      });
+    });
     return () => {
-      ignore = true;
+      cancelled = true;
     };
-  }, [userModelsActive, modelNexusModels, routerEnabled, routerBaseUrl, routerIdsKey]);
+  }, [isActive, modelsLoaded, userModels, routerIdsKey, routers]);
 
   // AI-installable IDs from bundled install/index.json (offline-first).
   const [aiInstallableIds, setAiInstallableIds] = useState<string[]>([]);
@@ -148,49 +244,24 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
   }, [isActive]);
 
   // Internalized state
-  const [selectedTool, setSelectedTool] = useState<string | null>(null);
-  const clineSelectionRevision = useRef(0);
-  const accountNavigation = useRef({ tool: selectedTool, page: activePage });
-  useEffect(() => {
-    clineSelectionRevision.current += 1;
-    accountNavigation.current = { tool: selectedTool, page: activePage };
-  }, [selectedTool, activePage]);
-  const accountsEnabled =
-    isActive && detectedTools.some((tool) => tool.id === selectedTool && tool.installed);
-  const accountGroupEnabled = (...ids: string[]) =>
-    activePage === 'accounts'
-      ? detectedTools.some((tool) => ids.includes(tool.id) && tool.installed)
-      : accountsEnabled && ids.includes(selectedTool ?? '');
+  const [selectedToolId, setSelectedTool] = useState<string | null>(null);
+  const selectedTool = selectedToolId;
   const [isLaunching, setIsLaunching] = useState(false);
-  const launchGeneration = useRef(0);
+  const launchGenerationRef = useRef(0);
+  const previewLaunchRef = useRef(false);
   const [applyError, setApplyError] = useState<string | null>(null);
-  const isCodexTool = selectedTool === 'codex' || selectedTool === 'chatgptdesktop';
-  const codexManaged = useCodexAccounts(
-    accountGroupEnabled('codex', 'chatgptdesktop'),
-    !!(selectedTool && toolModelConfig[selectedTool]),
-    () => setToolModelConfig((prev) => ({ ...prev, codex: null, chatgptdesktop: null })),
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
+  useEffect(
+    () =>
+      useNavigationStore.subscribe((state, previous) => {
+        if (previous.developerMode && !state.developerMode && previewLaunchRef.current) {
+          launchGenerationRef.current += 1;
+          previewLaunchRef.current = false;
+          setIsLaunching(false);
+          setApplyError(null);
+        }
+      }),
+    []
   );
-  const {
-    accounts: codexAccounts,
-    selectedId: selectedCodexAccountId,
-    select: selectCodexAccount,
-    loading: isLoadingCodexAccounts,
-    loaded: codexAccountsLoaded,
-    readFailed: codexAccountsReadFailed,
-    mutationRevision: codexAccountsMutationRevision,
-    busy: isAddingCodexAccount,
-    remainingSeconds: codexOAuthRemainingSeconds,
-    refreshing: refreshingCodexAccountIds,
-    authorizationFailedIds: codexAuthorizationFailedIds,
-    reload: loadCodexAccounts,
-    add: addCodexAccount,
-    cancelLogin: cancelCodexLogin,
-    remove: deleteCodexAccount,
-    refresh: refreshCodexAccountQuota,
-  } = codexManaged;
-
   // Bottom-bar checkbox states are persisted across sessions — users get tired of
   // re-checking the same boxes every launch. Default both to true so picking an app
   // and clicking the big button "just launches it"; users who only want to rewrite
@@ -291,361 +362,320 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
   const [claudeDesktop1mMode, setClaudeDesktop1mModeRaw] = useState<boolean>(() =>
     readBool('echobird_claudedesktop_1m_mode', false)
   );
-  const [viewMode, setViewModeRaw] = useState<'desktop' | 'install'>('desktop');
-  const setViewMode = (mode: 'desktop' | 'install') => {
+  const setViewMode = (mode: 'desktop' | 'install' | 'all') => {
+    useNavigationStore.getState().setAppsTab(mode);
     if (mode === viewMode) return;
-    setViewModeRaw(mode);
     setSelectedTool(null);
     setApplyError(null);
   };
-  const clearClaudeCodeModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, claudecode: null }));
-  }, []);
-  const claudeCodeAccounts = useClaudeCodeAccounts(
-    accountGroupEnabled('claudecode'),
-    !!toolModelConfig.claudecode,
-    clearClaudeCodeModel,
-    setApplyError
-  );
-  const clearClaudeDesktopModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, claudedesktop: null }));
-  }, []);
-  const claudeDesktopAccounts = useClaudeDesktopAccounts(
-    accountGroupEnabled('claudedesktop'),
-    !!toolModelConfig.claudedesktop,
-    clearClaudeDesktopModel,
-    setApplyError
-  );
-
-  const workBuddyEdition =
-    selectedTool === 'workbuddy' || selectedTool === 'workbuddyai' ? selectedTool : null;
   const mimoTool =
     selectedTool === 'mimocode' || selectedTool === 'mimodesktop' ? selectedTool : null;
   const mimoValues = mimoCapabilities[mimoTool ?? 'mimodesktop'];
-  const clearWorkBuddyModel = useCallback((edition: api.WorkBuddyEdition) => {
-    setToolModelConfig((prev) => ({ ...prev, [edition]: null }));
-  }, []);
-  const workBuddyCnAccounts = useWorkBuddyAccounts(
-    'workbuddy',
-    !!toolModelConfig.workbuddy,
-    clearWorkBuddyModel,
-    setApplyError,
-    accountGroupEnabled('workbuddy')
-  );
-  const workBuddyAiAccounts = useWorkBuddyAccounts(
-    'workbuddyai',
-    !!toolModelConfig.workbuddyai,
-    clearWorkBuddyModel,
-    setApplyError,
-    accountGroupEnabled('workbuddyai')
-  );
-  const workBuddyAccounts =
-    workBuddyEdition === 'workbuddyai' ? workBuddyAiAccounts : workBuddyCnAccounts;
-
-  const traeCnAccounts = useTraeAccounts('traecn', accountGroupEnabled('traecn'), setApplyError);
-  const traeGlobalAccounts = useTraeAccounts('trae', accountGroupEnabled('trae'), setApplyError);
-  const traeAccounts = selectedTool === 'trae' ? traeGlobalAccounts : traeCnAccounts;
-  const kiroEdition =
-    selectedTool === 'kirocli' && accountGroupEnabled('kirocli')
-      ? 'kirocli'
-      : accountGroupEnabled('kirocrew')
-        ? 'kirocrew'
-        : 'kirocli';
-  const kiroAccounts = useKiroAccounts(
-    kiroEdition,
-    accountGroupEnabled('kirocrew', 'kirocli'),
-    setApplyError
-  );
-
-  const clearMinimaxModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, minimaxcode: null, minimaxdesktop: null }));
-  }, []);
-  const minimaxAccounts = useMinimaxAccounts(
-    accountGroupEnabled('minimaxcode', 'minimaxdesktop'),
-    !!(
-      selectedTool &&
-      ['minimaxcode', 'minimaxdesktop'].includes(selectedTool) &&
-      toolModelConfig[selectedTool]
-    ),
-    clearMinimaxModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const qoderEdition: api.QoderEdition = selectedTool === 'qodercn' ? 'qodercn' : 'qoder';
-  const clearQoderGlobalModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, qoder: null }));
-  }, []);
-  const clearQoderCnModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, qodercn: null }));
-  }, []);
-  const qoderGlobalAccounts = useQoderAccounts(
-    'qoder',
-    accountGroupEnabled('qoder'),
-    !!toolModelConfig.qoder,
-    clearQoderGlobalModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const qoderCnAccounts = useQoderAccounts(
-    'qodercn',
-    accountGroupEnabled('qodercn'),
-    !!toolModelConfig.qodercn,
-    clearQoderCnModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const qoderAccounts = qoderEdition === 'qodercn' ? qoderCnAccounts : qoderGlobalAccounts;
-  const clearDuMateModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, dumate: null }));
-  }, []);
-  const dumateAccounts = useDuMateAccounts(
-    accountGroupEnabled('dumate') ||
-      (activePage === 'freeModels' &&
-        detectedTools.some((tool) => tool.id === 'dumate' && tool.installed)),
-    clearDuMateModel,
-    setApplyError,
-    activePage === 'freeModels' ? 'dumate' : (selectedTool ?? '')
-  );
-  const doubaoEdition: api.DoubaoEdition = selectedTool === 'dola' ? 'dola' : 'doubaowork';
-  const clearDoubaoWorkModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, doubaowork: null }));
-  }, []);
-  const clearDolaModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, dola: null }));
-  }, []);
-  const doubaoWorkAccounts = useDoubaoAccounts(
-    'doubaowork',
-    accountGroupEnabled('doubaowork') ||
-      (activePage === 'freeModels' &&
-        detectedTools.some((tool) => tool.id === 'doubaowork' && tool.installed)),
-    !!toolModelConfig.doubaowork,
-    clearDoubaoWorkModel,
-    setApplyError,
-    activePage === 'freeModels' ? 'doubaowork' : (selectedTool ?? '')
-  );
-  const dolaAccounts = useDoubaoAccounts(
-    'dola',
-    accountGroupEnabled('dola') ||
-      (activePage === 'freeModels' &&
-        detectedTools.some((tool) => tool.id === 'dola' && tool.installed)),
-    !!toolModelConfig.dola,
-    clearDolaModel,
-    setApplyError,
-    activePage === 'freeModels' ? 'dola' : (selectedTool ?? '')
-  );
-  const doubaoAccounts = doubaoEdition === 'dola' ? dolaAccounts : doubaoWorkAccounts;
-  const doubaoSelectionRevision = useRef(0);
-  useEffect(() => {
-    doubaoSelectionRevision.current += 1;
-  }, [activePage, selectedTool, doubaoAccounts.selectedId]);
-  const qwenWorkEdition: api.QwenWorkEdition =
-    selectedTool === 'qwenworkcn' ? 'qwenworkcn' : 'qwenwork';
-  const clearQwenWorkModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, qwenwork: null }));
-  }, []);
-  const clearQwenWorkCnModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, qwenworkcn: null }));
-  }, []);
-  const qwenWorkGlobalAccounts = useQwenWorkAccounts(
-    'qwenwork',
-    accountGroupEnabled('qwenwork'),
-    clearQwenWorkModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const qwenWorkCnAccounts = useQwenWorkAccounts(
-    'qwenworkcn',
-    accountGroupEnabled('qwenworkcn'),
-    clearQwenWorkCnModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const qwenWorkAccounts =
-    qwenWorkEdition === 'qwenworkcn' ? qwenWorkCnAccounts : qwenWorkGlobalAccounts;
-
-  const clearDeepSeekModel = useCallback(() => {
-    setToolModelConfig((prev) => ({ ...prev, dsh: null }));
-  }, []);
-  const deepSeekAccounts = useDeepSeekAccounts(
-    accountGroupEnabled('dsh'),
-    !!toolModelConfig.dsh,
-    clearDeepSeekModel,
-    setApplyError
-  );
-  const clearGrokModel = useCallback(
-    () => setToolModelConfig((prev) => ({ ...prev, grok: null })),
-    []
-  );
   const selectedToolData = detectedTools.find(
     (t) => t.id === selectedTool && (!isActive || t.installed === (viewMode === 'desktop'))
   );
-  const grokAccounts = useGrokAccounts(
-    accountGroupEnabled('grok'),
-    !!toolModelConfig.grok,
-    clearGrokModel,
-    setApplyError
-  );
-  const manusAccounts = useGrokAccounts(
-    accountGroupEnabled('manus'),
-    false,
-    () => {},
+  const {
+    clineSelectionRevisionRef,
+    accountNavigation,
+    isCodexTool,
+    codexManaged,
+    claudeCodeAccounts,
+    commandCodeAccounts,
+    claudeDesktopAccounts,
+    workBuddyEdition,
+    workBuddyCnAccounts,
+    workBuddyAiAccounts,
+    workBuddyAccounts,
+    traeCnAccounts,
+    traeGlobalAccounts,
+    traeAccounts,
+    kiroAccounts,
+    minimaxAccounts,
+    qoderEdition,
+    qoderGlobalAccounts,
+    qoderCnAccounts,
+    qoderAccounts,
+    dumateAccounts,
+    doubaoEdition,
+    doubaoWorkAccounts,
+    dolaAccounts,
+    doubaoAccounts,
+    doubaoSelectionRevisionRef,
+    qwenWorkEdition,
+    qwenWorkGlobalAccounts,
+    qwenWorkCnAccounts,
+    qwenWorkAccounts,
+    deepSeekAccounts,
+    grokAccounts,
+    manusAccounts,
+    cueAccounts,
+    clineAccounts,
+    kiloAccounts,
+    copilotAccounts,
+    grokBotAccounts,
+    cursorAccounts,
+    cursorRevisionRef,
+    antigravityAccounts,
+    kimiSelectionRevisionRef,
+    kimiAccounts,
+    zcodeAccounts,
+    codeArtsAccounts,
+    codeArtsSelectionRevisionRef,
+    devinAccounts,
+    devinRevisionRef,
+    openDesignAccounts,
+    codexAccounts,
+    selectedCodexAccountId,
+    selectCodexAccount,
+    isLoadingCodexAccounts,
+    codexAccountsLoaded,
+    codexAccountsReadFailed,
+    codexAccountsMutationRevision,
+    isAddingCodexAccount,
+    codexOAuthRemainingSeconds,
+    refreshingCodexAccountIds,
+    codexAuthorizationFailedIds,
+    loadCodexAccounts,
+    addCodexAccount,
+    cancelCodexLogin,
+    deleteCodexAccount,
+    refreshCodexAccountQuota,
+  } = useAccountDirectory({
+    selectedTool,
+    activePage,
+    isActive,
+    developerMode,
+    appsTab,
+    detectedTools,
+    usingCachedTools,
+    toolModelConfig,
+    setToolModelConfig,
     setApplyError,
-    'manus'
-  );
-  const cueAccounts = useGrokAccounts(
-    accountGroupEnabled('cue'),
-    false,
-    () => {},
-    setApplyError,
-    'cue'
-  );
+  });
 
-  const clearClineModel = useCallback(() => {
-    clineSelectionRevision.current += 1;
-    setToolModelConfig((prev) => ({ ...prev, cline: null, clinedesktop: null }));
-  }, []);
-  const clineAccounts = useClineAccounts(
-    accountGroupEnabled('cline', 'clinedesktop'),
-    !!(
-      selectedTool &&
-      ['cline', 'clinedesktop'].includes(selectedTool) &&
-      toolModelConfig[selectedTool]
-    ),
-    clearClineModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-
-  const clearKiloModel = useCallback(
-    () => setToolModelConfig((prev) => ({ ...prev, kilo: null, kilodesktop: null })),
-    []
-  );
-  const kiloAccounts = useKiloAccounts(
-    accountGroupEnabled('kilo', 'kilodesktop'),
-    !!(
-      selectedTool &&
-      ['kilo', 'kilodesktop'].includes(selectedTool) &&
-      toolModelConfig[selectedTool]
-    ),
-    clearKiloModel,
-    setApplyError,
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-  const clearCopilotModel = useCallback(
-    () => setToolModelConfig((prev) => ({ ...prev, copilot: null, copilotdesktop: null })),
-    []
-  );
-  const copilotAccounts = useCopilotAccounts(
-    accountGroupEnabled('copilot', 'copilotdesktop'),
-    !!(
-      selectedTool &&
-      ['copilot', 'copilotdesktop'].includes(selectedTool) &&
-      toolModelConfig[selectedTool]
-    ),
-    clearCopilotModel,
-    setApplyError,
-    selectedTool === 'copilotdesktop' ||
-      (activePage === 'accounts' &&
-        !detectedTools.some((tool) => tool.id === 'copilot' && tool.installed))
-      ? 'copilotdesktop'
-      : 'copilot',
-    activePage === 'accounts' ? 'accounts' : (selectedTool ?? '')
-  );
-
-  const clearGrokBotModel = useCallback(
-    () => setToolModelConfig((prev) => ({ ...prev, grokbot: null })),
-    []
-  );
-  const grokBotAccounts = useCursorAccounts(
-    'grokbot',
-    accountGroupEnabled('grokbot'),
-    clearGrokBotModel,
-    setApplyError
-  );
-
-  const clearCursorModel = useCallback(
-    () => setToolModelConfig((prev) => ({ ...prev, cursor: null })),
-    []
-  );
-  const cursorAccounts = useCursorAccounts(
-    'cursor',
-    accountGroupEnabled('cursor'),
-    clearCursorModel,
-    setApplyError
-  );
-  const antigravityAccounts = useAntigravityAccounts(
-    accountGroupEnabled('antigravity', 'antigravitydesktop'),
-    activePage === 'accounts'
-      ? 'antigravitydesktop'
-      : selectedTool === 'antigravity'
-        ? 'antigravity'
-        : 'antigravitydesktop',
-    setApplyError
-  );
-
-  const kimiTool = selectedTool === 'kimicode' ? 'kimicode' : 'kimidesktop';
-  const kimiModel = toolModelConfig[kimiTool];
-  const kimiSelectionRevision = useRef(0);
-  const kimiAccounts = useKimiAccounts(
-    accountGroupEnabled('kimicode', 'kimidesktop'),
-    !!kimiModel,
-    () => setToolModelConfig((prev) => ({ ...prev, [kimiTool]: null })),
-    setApplyError,
-    activePage === 'accounts' ? 'kimi' : kimiTool
-  );
-  useEffect(() => {
-    kimiSelectionRevision.current += 1;
-  }, [selectedTool, activePage, kimiAccounts.selectedId, kimiModel]);
-  const zcodeAccounts = useZCodeAccounts(
-    accountGroupEnabled('zcode'),
-    !!toolModelConfig.zcode,
-    () => setToolModelConfig((prev) => ({ ...prev, zcode: null })),
-    setApplyError
-  );
-  const codeArtsAccounts = useCodeArtsAccounts(
-    accountGroupEnabled('codearts') ||
-      (activePage === 'freeModels' &&
-        detectedTools.some((tool) => tool.id === 'codearts' && tool.installed)),
-    !!toolModelConfig.codearts,
-    () => setToolModelConfig((prev) => ({ ...prev, codearts: null })),
-    setApplyError,
-    `${activePage}:${selectedTool ?? ''}`
-  );
-  const codeArtsModel = toolModelConfig.codearts;
-  const codeArtsSelectionRevision = useRef(0);
-  useEffect(() => {
-    codeArtsSelectionRevision.current += 1;
-  }, [activePage, selectedTool, codeArtsAccounts.selectedId, codeArtsModel]);
-  const devinTool =
-    selectedTool === 'devincli' ||
-    !detectedTools.some((tool) => tool.id === 'devin' && tool.installed)
-      ? 'devincli'
-      : 'devin';
-  const devinAccounts = useDevinAccounts(
-    devinTool,
-    accountGroupEnabled('devin', 'devincli'),
-    setApplyError,
-    activePage === 'accounts' ? 'devin' : devinTool
-  );
-  const devinRevision = useRef(0);
-  useEffect(() => {
-    devinRevision.current += 1;
-  }, [activePage, selectedTool, devinAccounts.selectedId]);
-  const openDesignAccounts = useOpenDesignAccounts(
-    accountGroupEnabled('opendesign'),
-    !!toolModelConfig.opendesign,
-    () => setToolModelConfig((prev) => ({ ...prev, opendesign: null })),
-    setApplyError
-  );
+  const [isRefreshingSelectedTool, setIsRefreshingSelectedTool] = useState(false);
+  const [selectedToolAction, setSelectedToolAction] = useState<'claim' | 'warmUp' | null>(null);
+  const modelsRefreshTime = useRef<number | null>(null);
+  const toolActionPending = useRef(false);
+  const toolActionScope = useRef({ key: '' });
+  const scopeKey = `${activePage}:${selectedTool}`;
+  useLayoutEffect(() => {
+    toolActionScope.current = { key: scopeKey };
+    return () => {
+      toolActionScope.current = { key: 'left' };
+    };
+  }, [scopeKey]);
+  type RefreshAccount = { id: string };
+  type RefreshGroup = {
+    accounts: RefreshAccount[];
+    reload: () => Promise<unknown>;
+    refresh: (
+      account: RefreshAccount,
+      operation?: undefined,
+      onError?: (error: unknown) => void
+    ) => Promise<unknown>;
+  };
+  const refreshSelectedTool = useCallback(async () => {
+    if (!selectedTool || !isActive || toolActionPending.current) return;
+    if (!useRewardClaimStore.getState().tryStart()) return;
+    toolActionPending.current = true;
+    const scope = toolActionScope.current;
+    const current = () => toolActionScope.current === scope;
+    const now = Date.now();
+    setIsRefreshingSelectedTool(true);
+    const refreshModels =
+      modelsRefreshTime.current === null || now - modelsRefreshTime.current >= 30_000;
+    const accountGroup = (() => {
+      switch (selectedTool) {
+        case 'codex':
+        case 'chatgptdesktop':
+          return codexManaged as unknown as RefreshGroup;
+        case 'commandcode':
+          return commandCodeAccounts as unknown as RefreshGroup;
+        case 'claudecode':
+          return claudeCodeAccounts as unknown as RefreshGroup;
+        case 'claudedesktop':
+          return claudeDesktopAccounts as unknown as RefreshGroup;
+        case 'workbuddy':
+        case 'workbuddyai':
+          return workBuddyAccounts as unknown as RefreshGroup;
+        case 'trae':
+        case 'traecn':
+          return traeAccounts as unknown as RefreshGroup;
+        case 'kirocrew':
+        case 'kirocli':
+          return kiroAccounts as unknown as RefreshGroup;
+        case 'minimaxcode':
+        case 'minimaxdesktop':
+          return minimaxAccounts as unknown as RefreshGroup;
+        case 'qoder':
+        case 'qodercn':
+          return qoderAccounts as unknown as RefreshGroup;
+        case 'dumate':
+          return dumateAccounts as unknown as RefreshGroup;
+        case 'doubaowork':
+        case 'dola':
+          return doubaoAccounts as unknown as RefreshGroup;
+        case 'qwenwork':
+        case 'qwenworkcn':
+          return qwenWorkAccounts as unknown as RefreshGroup;
+        case 'dsh':
+          return deepSeekAccounts as unknown as RefreshGroup;
+        case 'grok':
+          return grokAccounts as unknown as RefreshGroup;
+        case 'manus':
+          return manusAccounts as unknown as RefreshGroup;
+        case 'cue':
+          return cueAccounts as unknown as RefreshGroup;
+        case 'cline':
+        case 'clinedesktop':
+          return clineAccounts as unknown as RefreshGroup;
+        case 'kilo':
+        case 'kilodesktop':
+          return kiloAccounts as unknown as RefreshGroup;
+        case 'copilot':
+        case 'copilotdesktop':
+          return copilotAccounts as unknown as RefreshGroup;
+        case 'grokbot':
+          return grokBotAccounts as unknown as RefreshGroup;
+        case 'cursor':
+        case 'cursorcli':
+          return cursorAccounts as unknown as RefreshGroup;
+        case 'antigravity':
+        case 'antigravitydesktop':
+          return antigravityAccounts as unknown as RefreshGroup;
+        case 'kimi':
+        case 'kimicode':
+        case 'kimidesktop':
+          return kimiAccounts as unknown as RefreshGroup;
+        case 'zcode':
+          return zcodeAccounts as unknown as RefreshGroup;
+        case 'codearts':
+          return codeArtsAccounts as unknown as RefreshGroup;
+        case 'devin':
+        case 'devincli':
+          return devinAccounts as unknown as RefreshGroup;
+        case 'opendesign':
+          return openDesignAccounts as unknown as RefreshGroup;
+        default:
+          return undefined;
+      }
+    })();
+    const refreshAccounts = async () => {
+      if (!accountGroup) return;
+      const listed = await accountGroup.reload();
+      if (!current()) return;
+      const accounts = Array.isArray(listed) ? (listed as RefreshAccount[]) : accountGroup.accounts;
+      let failed = 0;
+      let completed = 0;
+      // The managed lifecycle reports errors through its callback and limits
+      // concurrency for some providers. Serial execution avoids silently skipping rows.
+      for (const account of accounts) {
+        if (!current()) break;
+        let error = false;
+        try {
+          await accountGroup.refresh(account, undefined, () => {
+            error = true;
+          });
+        } catch {
+          error = true;
+        }
+        completed += 1;
+        if (error) failed += 1;
+      }
+      if (failed && current()) {
+        showToast(
+          'warning',
+          t('accountCenter.batchRefreshSummary')
+            .replace('{success}', String(completed - failed))
+            .replace('{failed}', String(failed))
+        );
+      }
+    };
+    try {
+      const models = async () => {
+        if (!refreshModels) return;
+        let usageResult: Promise<boolean> | undefined;
+        const results = await Promise.allSettled([
+          reloadModels(),
+          (async () => {
+            window.dispatchEvent(
+              new CustomEvent('echobird-refresh-model-usage', {
+                detail: {
+                  respond: (result: Promise<boolean>) => {
+                    usageResult = result;
+                  },
+                },
+              })
+            );
+            return usageResult ? await usageResult : false;
+          })(),
+        ]);
+        if (results[0].status === 'rejected' && current()) {
+          setApplyError(accountError(results[0].reason, t));
+        }
+        if (
+          results[0].status === 'fulfilled' &&
+          results[1].status === 'fulfilled' &&
+          results[1].value === true
+        ) {
+          modelsRefreshTime.current = Date.now();
+        }
+      };
+      const results = await Promise.allSettled([models(), refreshAccounts()]);
+      const failure = results.find((result) => result.status === 'rejected');
+      if (failure?.status === 'rejected' && current())
+        setApplyError(accountError(failure.reason, t));
+    } catch (error) {
+      if (current()) setApplyError(accountError(error, t));
+    } finally {
+      toolActionPending.current = false;
+      useRewardClaimStore.getState().finish();
+      setIsRefreshingSelectedTool(false);
+    }
+  }, [
+    selectedTool,
+    isActive,
+    reloadModels,
+    codexManaged,
+    claudeCodeAccounts,
+    commandCodeAccounts,
+    claudeDesktopAccounts,
+    workBuddyAccounts,
+    traeAccounts,
+    kiroAccounts,
+    minimaxAccounts,
+    qoderAccounts,
+    dumateAccounts,
+    doubaoAccounts,
+    qwenWorkAccounts,
+    deepSeekAccounts,
+    grokAccounts,
+    manusAccounts,
+    cueAccounts,
+    clineAccounts,
+    kiloAccounts,
+    copilotAccounts,
+    grokBotAccounts,
+    cursorAccounts,
+    antigravityAccounts,
+    kimiAccounts,
+    zcodeAccounts,
+    codeArtsAccounts,
+    devinAccounts,
+    openDesignAccounts,
+    showToast,
+    t,
+  ]);
 
   // Set tool model (single selection) - UI state update
   const handleSelectModel = (toolId: string, modelId: string) => {
     if (toolId === 'codearts') {
-      codeArtsSelectionRevision.current += 1;
+      codeArtsSelectionRevisionRef.current += 1;
       codeArtsAccounts.select(null);
     }
     if (toolId === 'cline' || toolId === 'clinedesktop') {
-      clineSelectionRevision.current += 1;
+      clineSelectionRevisionRef.current += 1;
       clineAccounts.select(null);
     }
     if (toolId === 'minimaxcode' || toolId === 'minimaxdesktop') minimaxAccounts.select(null);
@@ -655,7 +685,7 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     if (toolId === 'zcode') zcodeAccounts.select(null);
     if (toolId === 'kimicode' || toolId === 'kimidesktop') kimiAccounts.select(null);
     if (toolId === 'opendesign') openDesignAccounts.select(null);
-    if (toolId === 'cursor') cursorAccounts.select(null);
+    if (toolId === 'cursor' || toolId === 'cursorcli') cursorAccounts.select(null);
     if (toolId === 'grokbot') grokBotAccounts.select(null);
     if (toolId === 'dsh') deepSeekAccounts.select(null);
     if (toolId === 'grok') grokAccounts.select(null);
@@ -663,6 +693,7 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     if (toolId === 'cue') cueAccounts.select(null);
     if (toolId === 'kilo' || toolId === 'kilodesktop') kiloAccounts.select(null);
     if (toolId === 'copilot' || toolId === 'copilotdesktop') copilotAccounts.select(null);
+    if (toolId === 'commandcode') commandCodeAccounts.select(null);
     if (toolId === 'claudecode') claudeCodeAccounts.setSelectedId(null);
     if (toolId === 'claudedesktop') claudeDesktopAccounts.select(null);
     if (toolId === 'workbuddy' || toolId === 'workbuddyai') workBuddyAccounts.select(null);
@@ -690,25 +721,14 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     }
 
     const toolData = detectedTools.find((t) => t.id === toolId);
-    const toolProtocols = toolData?.apiProtocol || ['openai'];
+    const selectedProtocol = directModelProtocol(
+      model,
+      toolId,
+      toolData?.apiProtocol ?? ['openai', 'anthropic']
+    );
+    if (!selectedProtocol) return t('agent.directModelUnavailable');
 
-    // Default to the protocol the model's URL actually speaks — NOT toolProtocols[0].
-    // For a single-URL model, defaulting to toolProtocols[0] would
-    // write an OpenAI-only model as @ai-sdk/anthropic against an OpenAI URL (or an
-    // Anthropic-only model as openai-compatible), 404-ing every call at runtime.
-    // Only a both-URL model falls back to toolProtocols[0].
-    const modelHasBoth = !!(model.baseUrl && model.anthropicUrl);
-    const defaultProtocol = modelHasBoth
-      ? toolProtocols[0] === 'anthropic'
-        ? 'anthropic'
-        : 'openai'
-      : model.anthropicUrl
-        ? 'anthropic'
-        : 'openai';
-    const selectedProtocol = defaultProtocol;
-
-    const useAnthropicUrl = selectedProtocol === 'anthropic' && model.anthropicUrl;
-    const apiUrl = useAnthropicUrl ? model.anthropicUrl! : model.baseUrl;
+    const apiUrl = selectedProtocol === 'anthropic' ? model.anthropicUrl! : model.baseUrl;
 
     // eslint-disable-next-line no-console
     console.debug(
@@ -741,9 +761,7 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
           : {}),
         ...(['codex', 'chatgptdesktop'].includes(toolId)
           ? {
-              webSearch: isSmartRouterId(model.internalId)
-                ? false
-                : (webSearchOverride ?? codexWebSearch),
+              webSearch: webSearchOverride ?? codexWebSearch,
             }
           : {}),
         ...(toolId === 'zcode'
@@ -813,184 +831,66 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     }
   };
 
-  // Restore the shared Web Search preference and apply it on an explicit flip.
+  // Capability tags stage preferences for the bottom-bar application action.
   const setCodexWebSearch = (value: boolean) => {
-    if (isLaunching || (selectedTool && isSmartRouterId(toolModelConfig[selectedTool]))) return;
+    if (isLaunching) return;
     setCodexWebSearchRaw(value);
     writeBool('echobird_codex_web_search', value);
-    if (!isCodexTool || !selectedTool || !selectedToolData?.installed || selectedCodexAccountId)
-      return;
-    const modelId = toolModelConfig[selectedTool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(selectedTool, modelId, undefined, value)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setClaudeWebSearch = (tool: 'claudedesktop' | 'claudecode', value: boolean) => {
     if (isLaunching || selectedTool !== tool) return;
-    const desktop = tool === 'claudedesktop';
-    (desktop ? setClaudeDesktopWebSearch : setClaudeCodeWebSearch)(value);
+    (tool === 'claudedesktop' ? setClaudeDesktopWebSearch : setClaudeCodeWebSearch)(value);
     writeBool(`echobird_${tool}_web_search`, value);
-    if (
-      !selectedToolData?.installed ||
-      (desktop ? claudeDesktopAccounts.selectedId : claudeCodeAccounts.selectedId)
-    )
-      return;
-    const modelId = toolModelConfig[tool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(tool, modelId, undefined, value)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setZCodeCapability = (capability: 'webSearch' | 'imageInput', value: boolean) => {
     if (isLaunching || selectedTool !== 'zcode') return;
     (capability === 'webSearch' ? setZCodeWebSearch : setZCodeImageInput)(value);
     writeBool(`echobird_zcode_${capability === 'webSearch' ? 'web_search' : 'image_input'}`, value);
-    if (!selectedToolData?.installed || zcodeAccounts.selectedId) return;
-    const modelId = toolModelConfig.zcode;
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(
-      'zcode',
-      modelId,
-      undefined,
-      capability === 'webSearch' ? value : zcodeWebSearch,
-      capability === 'imageInput' ? value : zcodeImageInput
-    )
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setWorkBuddyCapability = (capability: 'imageInput' | 'oneMContext', value: boolean) => {
     if (isLaunching || !workBuddyEdition) return;
     const tool = workBuddyEdition;
-    const values = { ...workBuddyCapabilities[tool], [capability]: value };
-    setWorkBuddyCapabilities((prev) => ({ ...prev, [tool]: values }));
+    setWorkBuddyCapabilities((prev) => ({
+      ...prev,
+      [tool]: { ...prev[tool], [capability]: value },
+    }));
     writeBool(`echobird_${tool}_${capability === 'imageInput' ? 'image_input' : '1m_mode'}`, value);
-    if (!selectedToolData?.installed || workBuddyAccounts.selectedId) return;
-    const modelId = toolModelConfig[tool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(tool, modelId, values.oneMContext, undefined, values.imageInput)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setMimoCapability = (capability: 'imageInput' | 'oneMContext', value: boolean) => {
     if (isLaunching || !mimoTool) return;
     const tool = mimoTool;
-    const values = { ...mimoCapabilities[tool], [capability]: value };
-    setMimoCapabilities((prev) => ({ ...prev, [tool]: values }));
+    setMimoCapabilities((prev) => ({ ...prev, [tool]: { ...prev[tool], [capability]: value } }));
     writeBool(`echobird_${tool}_${capability === 'imageInput' ? 'image_input' : '1m_mode'}`, value);
-    if (!selectedToolData?.installed) return;
-    const modelId = toolModelConfig[tool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(tool, modelId, values.oneMContext, undefined, values.imageInput)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setMinimaxCapability = (capability: 'imageInput' | 'oneMContext', value: boolean) => {
     if (isLaunching || (selectedTool !== 'minimaxcode' && selectedTool !== 'minimaxdesktop'))
       return;
-    const values = { ...minimaxCapabilities, [capability]: value };
-    setMinimaxCapabilities(values);
+    setMinimaxCapabilities((prev) => ({ ...prev, [capability]: value }));
     writeBool(`echobird_minimax_${capability === 'imageInput' ? 'image_input' : '1m_mode'}`, value);
-    if (!selectedToolData?.installed || minimaxAccounts.selectedId) return;
-    const modelId = toolModelConfig[selectedTool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(selectedTool, modelId, values.oneMContext, undefined, values.imageInput)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setQoderCapability = (capability: 'imageInput' | 'oneMContext', value: boolean) => {
     if (isLaunching || (selectedTool !== 'qoder' && selectedTool !== 'qodercn')) return;
     const tool = selectedTool;
-    const values = { ...qoderCapabilities[tool], [capability]: value };
-    setQoderCapabilities((prev) => ({ ...prev, [tool]: values }));
+    setQoderCapabilities((prev) => ({ ...prev, [tool]: { ...prev[tool], [capability]: value } }));
     writeBool(`echobird_${tool}_${capability === 'imageInput' ? 'image_input' : '1m_mode'}`, value);
-    if (!selectedToolData?.installed || qoderAccounts.selectedId) return;
-    const modelId = toolModelConfig[tool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(tool, modelId, values.oneMContext, undefined, values.imageInput)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setDshCapability = (capability: 'imageInput' | 'oneMContext', value: boolean) => {
     if (isLaunching || selectedTool !== 'dsh') return;
-    const values = { ...dshCapabilities, [capability]: value };
-    setDshCapabilities(values);
+    setDshCapabilities((prev) => ({ ...prev, [capability]: value }));
     writeBool(`echobird_dsh_${capability === 'imageInput' ? 'image_input' : '1m_mode'}`, value);
-    if (!selectedToolData?.installed || deepSeekAccounts.selectedId) return;
-    const modelId = toolModelConfig.dsh;
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig('dsh', modelId, values.oneMContext, undefined, values.imageInput)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
 
   const setClaudeOneM = (tool: 'claudedesktop' | 'claudecode', value: boolean) => {
     if (isLaunching || selectedTool !== tool) return;
-    const desktop = tool === 'claudedesktop';
-    (desktop ? setClaudeDesktop1mModeRaw : setClaude1mModeRaw)(value);
+    (tool === 'claudedesktop' ? setClaudeDesktop1mModeRaw : setClaude1mModeRaw)(value);
     writeBool(`echobird_${tool}_1m_mode`, value);
-    if (
-      !selectedToolData?.installed ||
-      (desktop ? claudeDesktopAccounts.selectedId : claudeCodeAccounts.selectedId)
-    )
-      return;
-    const modelId = toolModelConfig[tool];
-    if (!modelId || isOfficialModelSentinel(modelId)) return;
-    setIsLaunching(true);
-    setApplyError(null);
-    void applyModelConfig(tool, modelId, value)
-      .then((result) => {
-        if (result !== true)
-          setApplyError(typeof result === 'string' ? result : t('key.destroyed'));
-      })
-      .finally(() => setIsLaunching(false));
   };
   const setClaude1mMode = (value: boolean) => setClaudeOneM('claudecode', value);
   const setClaudeDesktop1mMode = (value: boolean) => setClaudeOneM('claudedesktop', value);
@@ -1009,7 +909,8 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
         );
         return true;
       }
-      return result?.message || false;
+      const message = result?.message;
+      return message?.startsWith('accountError.') ? accountError(message, t) : message || false;
     } catch (err) {
       console.error('[AppManager] Restore-to-official failed:', err);
       return String(err);
@@ -1027,810 +928,389 @@ export const AppManagerProvider: React.FC<AppManagerProviderProps> = ({ children
     }
   };
 
-  // Launch handler
-  const handleLaunch = async () => {
-    if (!selectedTool || isLaunching) return;
-    if (selectedTool === 'codearts' && codeArtsAccounts.busy) return;
-    if (selectedTool === 'zcode' && zcodeAccounts.busy) return;
-    if (['kimicode', 'kimidesktop'].includes(selectedTool) && kimiAccounts.busy) return;
-    if (['devin', 'devincli'].includes(selectedTool ?? '') && devinAccounts.busy) return;
-    if (selectedTool === 'opendesign' && openDesignAccounts.busy) return;
-    if (selectedTool === 'claudedesktop' && claudeDesktopAccounts.busy) return;
-    if (selectedTool === 'cue' && cueAccounts.busy) return;
-    if (['cline', 'clinedesktop'].includes(selectedTool) && clineAccounts.busy) return;
-    if (['kilo', 'kilodesktop'].includes(selectedTool) && kiloAccounts.busy) return;
-    if (['copilot', 'copilotdesktop'].includes(selectedTool) && copilotAccounts.busy) return;
-    if ((selectedTool === 'trae' || selectedTool === 'traecn') && traeAccounts.busy) return;
-    if (['minimaxcode', 'minimaxdesktop'].includes(selectedTool) && minimaxAccounts.busy) return;
-    if (['qoder', 'qodercn'].includes(selectedTool) && qoderAccounts.busy) return;
-    if (selectedTool === 'dumate' && dumateAccounts.busy) return;
-    if (['doubaowork', 'dola'].includes(selectedTool) && doubaoAccounts.busy) return;
-    if (['qwenwork', 'qwenworkcn'].includes(selectedTool) && qwenWorkAccounts.busy) return;
-    if ((selectedTool === 'kirocrew' || selectedTool === 'kirocli') && kiroAccounts.busy) return;
-    const generation = ++launchGeneration.current;
-    const finishLaunch = () => {
-      if (launchGeneration.current === generation) setIsLaunching(false);
-    };
-    const startCooldown = () => {
-      setTimeout(finishLaunch, 3000);
-    };
-    setIsLaunching(true);
-    const switchingClaudeAccount =
-      (selectedTool === 'claudecode' && !!claudeCodeAccounts.selectedId) ||
-      (selectedTool === 'claudedesktop' && !!claudeDesktopAccounts.selectedId);
-    if (
-      selectedTool !== 'vscode' &&
-      selectedTool !== 'copilotdesktop' &&
-      !workBuddyEdition &&
-      !switchingClaudeAccount &&
-      !((selectedTool === 'trae' || selectedTool === 'traecn') && traeAccounts.selectedId) &&
-      !(['minimaxcode', 'minimaxdesktop'].includes(selectedTool) && minimaxAccounts.selectedId) &&
-      !(['qoder', 'qodercn'].includes(selectedTool) && qoderAccounts.selectedId) &&
-      !(selectedTool === 'dumate' && dumateAccounts.selectedId) &&
-      !(['doubaowork', 'dola'].includes(selectedTool) && doubaoAccounts.selectedId) &&
-      !(['qwenwork', 'qwenworkcn'].includes(selectedTool) && qwenWorkAccounts.selectedId) &&
-      !((selectedTool === 'kirocrew' || selectedTool === 'kirocli') && kiroAccounts.selectedId) &&
-      !(selectedTool === 'zcode' && zcodeAccounts.selectedId) &&
-      !(selectedTool === 'codearts' && codeArtsAccounts.selectedId) &&
-      !(['kimicode', 'kimidesktop'].includes(selectedTool) && kimiAccounts.selectedId) &&
-      !(['devin', 'devincli'].includes(selectedTool ?? '') && devinAccounts.selectedId) &&
-      !(selectedTool === 'opendesign' && openDesignAccounts.selectedId) &&
-      !(selectedTool === 'dsh' && deepSeekAccounts.selectedId) &&
-      !(selectedTool === 'grok' && grokAccounts.selectedId) &&
-      !(['cline', 'clinedesktop'].includes(selectedTool) && clineAccounts.selectedId) &&
-      !(['kilo', 'kilodesktop'].includes(selectedTool) && kiloAccounts.selectedId) &&
-      !(['copilot', 'copilotdesktop'].includes(selectedTool) && copilotAccounts.selectedId) &&
-      !(selectedTool === 'manus' && manusAccounts.selectedId) &&
-      !(selectedTool === 'cue' && cueAccounts.selectedId) &&
-      !(selectedTool === 'cursor' && cursorAccounts.selectedId) &&
-      !(selectedTool === 'grokbot' && grokBotAccounts.selectedId) &&
-      !(
-        (selectedTool === 'antigravity' || selectedTool === 'antigravitydesktop') &&
-        antigravityAccounts.selectedId
-      )
-    )
-      startCooldown();
+  const handleLaunch = useApplicationLauncher({
+    clineSelectionRevisionRef,
+    accountNavigation,
+    isCodexTool,
+    claudeCodeAccounts,
+    commandCodeAccounts,
+    claudeDesktopAccounts,
+    workBuddyEdition,
+    workBuddyAccounts,
+    traeAccounts,
+    kiroAccounts,
+    minimaxAccounts,
+    qoderEdition,
+    qoderAccounts,
+    dumateAccounts,
+    doubaoEdition,
+    doubaoAccounts,
+    doubaoSelectionRevisionRef,
+    qwenWorkEdition,
+    qwenWorkAccounts,
+    deepSeekAccounts,
+    grokAccounts,
+    manusAccounts,
+    cueAccounts,
+    clineAccounts,
+    kiloAccounts,
+    copilotAccounts,
+    grokBotAccounts,
+    cursorAccounts,
+    cursorRevisionRef,
+    antigravityAccounts,
+    kimiSelectionRevisionRef,
+    kimiAccounts,
+    zcodeAccounts,
+    codeArtsAccounts,
+    codeArtsSelectionRevisionRef,
+    devinAccounts,
+    devinRevisionRef,
+    openDesignAccounts,
+    selectedCodexAccountId,
+    loadCodexAccounts,
+    selectedTool,
+    isLaunching,
+    launchGenerationRef,
+    previewLaunchRef,
+    setIsLaunching,
+    setApplyError,
+    detectedTools,
+    userModels,
+    toolModelConfig,
+    setToolModelConfig,
+    setDetectedTools,
+    launchAfterApply,
+    agreedConfigPolicy,
+    activePage,
+    locale,
+    t,
+    showToast,
+    applyRestore,
+    applyModelConfig,
+  });
 
-    const toolData = detectedTools.find((t) => t.id === selectedTool);
-    const isLaunchable = !!toolData?.launchFile;
-    const noModelConfig = !!toolData?.noModelConfig;
-    const pickWorkingDirectory = async () => {
-      if (toolData?.category !== 'CLI Code' || toolData.noCwdPrompt) return undefined;
-      const picked = await openDialog({ directory: true, multiple: false });
-      return typeof picked === 'string' && picked ? picked : null;
-    };
-
-    // An OpenAI account and a third-party API model are one exclusive choice.
-    // Selecting an account restores the official provider before writing that
-    // account's auth snapshot; selecting a model clears the account choice.
-    if (
-      (selectedTool === 'antigravity' || selectedTool === 'antigravitydesktop') &&
-      antigravityAccounts.selectedId
-    ) {
-      try {
-        await api.switchAntigravityAccount(antigravityAccounts.selectedId);
-        await antigravityAccounts.reload();
-      } catch (error) {
-        setApplyError(accountError(error, t));
-        finishLaunch();
-        return;
-      }
-      startCooldown();
-    } else if (isCodexTool && selectedCodexAccountId) {
-      const restoreResult = await applyRestore(selectedTool);
-      if (restoreResult !== true) {
-        setApplyError(
-          typeof restoreResult === 'string' ? accountError(restoreResult, t) : t('key.destroyed')
-        );
-        finishLaunch();
-        return;
-      }
-      try {
-        await api.switchCodexAccount(selectedCodexAccountId);
-        await loadCodexAccounts();
-      } catch (error) {
-        setApplyError(accountError(error, t));
-        finishLaunch();
-        return;
-      }
-    } else if (
-      ((selectedTool === 'kilo' || selectedTool === 'kilodesktop') && kiloAccounts.selectedId) ||
-      ((selectedTool === 'copilot' || selectedTool === 'copilotdesktop') &&
-        copilotAccounts.selectedId)
-    ) {
-      try {
-        if (selectedTool === 'kilo' || selectedTool === 'kilodesktop') {
-          await api.switchKiloAccount(kiloAccounts.selectedId!, selectedTool);
-          await kiloAccounts.reload();
-        } else {
-          await api.switchCopilotAccount(
-            copilotAccounts.selectedId!,
-            selectedTool as api.CopilotTool
-          );
-          await copilotAccounts.reload();
-        }
-        setDetectedTools((prev) =>
-          prev.map((tool) => (tool.id === selectedTool ? { ...tool, activeModel: '' } : tool))
-        );
-        if (launchAfterApply) {
-          let cwd: string | undefined;
-          if (toolData?.category === 'CLI Code' && !toolData.noCwdPrompt) {
-            const picked = await openDialog({ directory: true, multiple: false });
-            if (typeof picked !== 'string' || !picked) return;
-            cwd = picked;
-          }
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-        }
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'dsh' && deepSeekAccounts.selectedId) {
-      try {
-        await api.switchDeepSeekAccount(deepSeekAccounts.selectedId, locale);
-        setDetectedTools((prev) =>
-          prev.map((tool) => (tool.id === 'dsh' ? { ...tool, activeModel: '' } : tool))
-        );
-        await deepSeekAccounts.reload();
-        if (launchAfterApply) await api.startTool('dsh');
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'grokbot' && grokBotAccounts.selectedId) {
-      try {
-        await api.switchGrokBotAccount(grokBotAccounts.selectedId);
-        await grokBotAccounts.reload();
-        await api.startTool('grokbot');
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'cursor' && cursorAccounts.selectedId) {
-      try {
-        await api.switchCursorAccount(cursorAccounts.selectedId);
-        await cursorAccounts.reload();
-        await api.startTool('cursor');
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (
-      (selectedTool === 'manus' && manusAccounts.selectedId) ||
-      (selectedTool === 'cue' && cueAccounts.selectedId)
-    ) {
-      try {
-        await (selectedTool === 'cue' ? cueAccounts : manusAccounts).switchAccount();
-        await api.startTool(selectedTool);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'grok' && grokAccounts.selectedId) {
-      try {
-        const restored = await applyRestore('grok');
-        if (restored !== true)
-          throw new Error(typeof restored === 'string' ? restored : t('key.destroyed'));
-        await grokAccounts.switchAccount();
-        startCooldown();
-      } catch (error) {
-        setApplyError(accountError(error, t));
-        finishLaunch();
-        return;
-      }
-    } else if (['cline', 'clinedesktop'].includes(selectedTool) && clineAccounts.selectedId) {
-      const selectionRevision = clineSelectionRevision.current;
-      const current = () =>
-        selectionRevision === clineSelectionRevision.current &&
-        accountNavigation.current.tool === selectedTool &&
-        accountNavigation.current.page === activePage;
-      try {
-        const cwd = launchAfterApply ? await pickWorkingDirectory() : undefined;
-        if (cwd === null || !current()) return;
-        await api.switchClineAccount(clineAccounts.selectedId, selectedTool as api.ClineTool);
-        setDetectedTools((prev) =>
-          prev.map((tool) =>
-            ['cline', 'clinedesktop'].includes(tool.id) ? { ...tool, activeModel: '' } : tool
-          )
-        );
-        if (selectionRevision === clineSelectionRevision.current)
-          setToolModelConfig((prev) => ({ ...prev, cline: null, clinedesktop: null }));
-        await clineAccounts.reload();
-        if (launchAfterApply && current())
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (
-      ['minimaxcode', 'minimaxdesktop'].includes(selectedTool) &&
-      minimaxAccounts.selectedId
-    ) {
-      try {
-        const cwd = launchAfterApply ? await pickWorkingDirectory() : undefined;
-        if (cwd === null) return;
-        await api.switchMinimaxAccount(minimaxAccounts.selectedId, selectedTool as api.MinimaxTool);
-        setDetectedTools((prev) =>
-          prev.map((tool) =>
-            ['minimaxcode', 'minimaxdesktop'].includes(tool.id)
-              ? { ...tool, activeModel: '' }
-              : tool
-          )
-        );
-        await minimaxAccounts.reload();
-        if (launchAfterApply) await api.startTool(selectedTool, toolData?.startCommand, cwd);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (['doubaowork', 'dola'].includes(selectedTool) && doubaoAccounts.selectedId) {
-      const navigation = accountNavigation.current;
-      const selectionRevision = doubaoSelectionRevision.current;
-      const current = () =>
-        accountNavigation.current === navigation &&
-        doubaoSelectionRevision.current === selectionRevision;
-      try {
-        await api.switchDoubaoAccount(doubaoEdition, doubaoAccounts.selectedId);
-        if (current()) {
-          await doubaoAccounts.reload();
-          if (current()) await api.startTool(selectedTool, toolData?.startCommand);
-        }
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'dumate' && dumateAccounts.selectedId) {
-      const navigation = accountNavigation.current;
-      const current = () => accountNavigation.current === navigation;
-      try {
-        await api.switchDuMateAccount(dumateAccounts.selectedId);
-        if (current()) {
-          await dumateAccounts.reload();
-          if (current()) await api.startTool(selectedTool, toolData?.startCommand);
-        }
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (['qwenwork', 'qwenworkcn'].includes(selectedTool) && qwenWorkAccounts.selectedId) {
-      const navigation = accountNavigation.current;
-      const current = () => accountNavigation.current === navigation;
-      try {
-        await api.switchQwenWorkAccount(qwenWorkEdition, qwenWorkAccounts.selectedId);
-        if (current()) {
-          await qwenWorkAccounts.reload();
-          if (current()) await api.startTool(selectedTool, toolData?.startCommand);
-        }
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (['qoder', 'qodercn'].includes(selectedTool) && qoderAccounts.selectedId) {
-      try {
-        await api.switchQoderAccount(
-          qoderEdition,
-          qoderAccounts.selectedId,
-          selectedTool as api.QoderTool
-        );
-        await qoderAccounts.reload();
-        await api.startTool(selectedTool, toolData?.startCommand);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'codearts' && codeArtsAccounts.selectedId) {
-      const selectionRevision = codeArtsSelectionRevision.current;
-      const current = () =>
-        selectionRevision === codeArtsSelectionRevision.current &&
-        accountNavigation.current.tool === selectedTool &&
-        accountNavigation.current.page === activePage;
-      try {
-        const cwd = launchAfterApply ? await pickWorkingDirectory() : undefined;
-        if (cwd === null || !current()) return;
-        await switchCodeArtsAccount(codeArtsAccounts.selectedId);
-        if (current()) {
-          await codeArtsAccounts.reload();
-        }
-        if (launchAfterApply && current())
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (
-      (selectedTool === 'devin' || selectedTool === 'devincli') &&
-      devinAccounts.selectedId
-    ) {
-      const revision = devinRevision.current;
-      const current = () =>
-        revision === devinRevision.current &&
-        accountNavigation.current.tool === selectedTool &&
-        accountNavigation.current.page === activePage;
-      try {
-        const cwd = launchAfterApply || noModelConfig ? await pickWorkingDirectory() : undefined;
-        if (cwd === null || !current()) return;
-        await api.switchDevinAccount(devinAccounts.selectedId, selectedTool);
-        if (current()) await devinAccounts.reload();
-        if ((launchAfterApply || noModelConfig) && current())
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'opendesign' && openDesignAccounts.selectedId) {
-      try {
-        await api.switchOpenDesignAccount(openDesignAccounts.selectedId);
-        setDetectedTools((prev) =>
-          prev.map((tool) => (tool.id === 'opendesign' ? { ...tool, activeModel: '' } : tool))
-        );
-        await openDesignAccounts.reload();
-        if (launchAfterApply) await api.startTool('opendesign');
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (['kimicode', 'kimidesktop'].includes(selectedTool) && kimiAccounts.selectedId) {
-      const selectionRevision = kimiSelectionRevision.current;
-      const current = () =>
-        selectionRevision === kimiSelectionRevision.current &&
-        accountNavigation.current.tool === selectedTool &&
-        accountNavigation.current.page === activePage;
-      try {
-        const cwd = launchAfterApply ? await pickWorkingDirectory() : undefined;
-        if (cwd === null || !current()) return;
-        await switchKimiAccount(kimiAccounts.selectedId);
-        setDetectedTools((prev) =>
-          prev.map((tool) =>
-            ['kimicode', 'kimidesktop'].includes(tool.id) ? { ...tool, activeModel: '' } : tool
-          )
-        );
-        if (current()) {
-          setToolModelConfig((prev) => ({ ...prev, kimicode: null, kimidesktop: null }));
-          await kimiAccounts.reload();
-        }
-        if (launchAfterApply && current())
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-      } catch (error) {
-        if (current()) setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'zcode' && zcodeAccounts.selectedId) {
-      try {
-        await api.switchZCodeAccount(zcodeAccounts.selectedId);
-        setDetectedTools((prev) =>
-          prev.map((tool) => (tool.id === 'zcode' ? { ...tool, activeModel: '' } : tool))
-        );
-        await zcodeAccounts.reload();
-        if (launchAfterApply) await api.startTool('zcode', toolData?.startCommand);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (workBuddyEdition && workBuddyAccounts.selectedId) {
-      try {
-        await api.switchWorkBuddyAccount(workBuddyEdition, workBuddyAccounts.selectedId);
-        await workBuddyAccounts.reload();
-        if (launchAfterApply) await api.startTool(workBuddyEdition, toolData?.startCommand);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (
-      (selectedTool === 'kirocrew' || selectedTool === 'kirocli') &&
-      kiroAccounts.selectedId
-    ) {
-      try {
-        await api.switchKiroAccount(selectedTool, kiroAccounts.selectedId);
-        await kiroAccounts.reload();
-      } catch (error) {
-        setApplyError(accountError(error, t));
-        finishLaunch();
-        return;
-      }
-    } else if ((selectedTool === 'trae' || selectedTool === 'traecn') && traeAccounts.selectedId) {
-      try {
-        await api.switchTraeAccount(selectedTool, traeAccounts.selectedId);
-        await traeAccounts.reload();
-        if (launchAfterApply || noModelConfig)
-          await api.startTool(selectedTool, toolData?.startCommand);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'claudedesktop' && claudeDesktopAccounts.selectedId) {
-      try {
-        await api.switchClaudeDesktopAccount(claudeDesktopAccounts.selectedId);
-        const restored = await applyRestore(selectedTool);
-        if (restored !== true)
-          throw new Error(typeof restored === 'string' ? restored : t('key.destroyed'));
-        await claudeDesktopAccounts.reload();
-        if (launchAfterApply) await api.startTool(selectedTool, toolData?.startCommand);
-      } catch (error) {
-        setApplyError(accountError(error, t));
-      } finally {
-        finishLaunch();
-      }
-      return;
-    } else if (selectedTool === 'claudecode' && claudeCodeAccounts.selectedId) {
-      try {
-        const restored = await applyRestore(selectedTool);
-        if (restored !== true)
-          throw new Error(typeof restored === 'string' ? restored : t('key.destroyed'));
-        await api.switchClaudeCodeAccount(claudeCodeAccounts.selectedId);
-        await claudeCodeAccounts.reload();
-        startCooldown();
-      } catch (error) {
-        setApplyError(accountError(error, t));
-        finishLaunch();
-        return;
-      }
-    } else if (
-      !noModelConfig &&
-      agreedConfigPolicy &&
-      !isLaunchable &&
-      toolModelConfig[selectedTool]
-    ) {
-      const pending = toolModelConfig[selectedTool]!;
-      const applyResult = isOfficialModelSentinel(pending)
-        ? await applyRestore(selectedTool)
-        : await applyModelConfig(selectedTool, pending);
-      if (applyResult !== true) {
-        setApplyError(typeof applyResult === 'string' ? applyResult : t('key.destroyed'));
-        finishLaunch();
-        return;
-      }
-    }
-    // Launch tool when "launch directly" is checked, or unconditionally for desktop apps
-    if (
-      launchAfterApply ||
-      noModelConfig ||
-      ['qoder', 'qodercn', 'claudescience'].includes(selectedTool)
-    ) {
-      if (isLaunchable) {
-        // Launchable tool (e.g. game): open independent window with model config
-        const selectedModelId = toolModelConfig[selectedTool];
-        const selectedModel = selectedModelId
-          ? userModels.find((m) => m.internalId === selectedModelId)
-          : undefined;
-        const modelConfig = selectedModel
-          ? {
-              baseUrl: selectedModel.baseUrl,
-              anthropicUrl: selectedModel.anthropicUrl,
-              apiKey: selectedModel.apiKey,
-              model: selectedModel.modelId || selectedModel.name || 'unknown',
-              name: selectedModel.name,
-              protocol: selectedModel.baseUrl ? 'openai' : 'anthropic',
-              locale,
-            }
-          : { locale };
-        const result = await api.launchGame(selectedTool, toolData!.launchFile!, modelConfig);
-        if (result && !result.success) {
-          console.error('Failed to launch:', result.message);
-          if (result.message) setApplyError(result.message);
-        } else if (selectedModel) {
-          // Mirror the apply-path optimistic update (see line ~209). launchable
-          // tools (games / WebView utilities) inject the model via
-          // window.__MODEL_CONFIG__ instead of writing a config file, so the
-          // apply path is skipped — without this, the tool card would forever
-          // show "模型: -" even after a successful launch.
-          setDetectedTools((prev) =>
-            prev.map((t) =>
-              t.id === selectedTool
-                ? { ...t, activeModel: selectedModel.modelId || selectedModel.internalId }
-                : t
-            )
-          );
-        }
-      } else {
-        // Only "CLI Code" tools prompt for a working folder — their launch goes
-        // through start_cli_tool, which honors cwd. Desktop / IDE / Utility /
-        // Game tools launch via start_gui_tool / launch_vscode / launchGame,
-        // none of which consume cwd, so prompting would silently discard the
-        // user's pick (Coffee-CLI-style launchpad, minus persistence — we
-        // re-prompt every launch). If the user cancels the picker, abort the
-        // launch entirely — don't fall back to home, which is the bug this
-        // fixes (CLI tools used to spawn in ~/ and were useless for development).
-        // A CLI tool may opt out per-tool via paths.json `noCwdPrompt: true`
-        // (e.g. openclaw) — it launches directly with no prompt, spawning in
-        // the home dir, which is fine for self-contained CLI agents.
-        let cwd: string | undefined;
-        try {
-          const picked = await pickWorkingDirectory();
-          if (picked === null) {
-            finishLaunch();
-            return;
-          }
-          cwd = picked;
-        } catch (e) {
-          console.error('[AppManager] folder picker failed:', e);
-          setApplyError(e instanceof Error ? e.message : String(e));
-          finishLaunch();
-          return;
-        }
-        try {
-          await api.startTool(selectedTool, toolData?.startCommand, cwd);
-        } catch (err) {
-          console.error('Failed to launch tool:', err);
-          setApplyError(err instanceof Error ? err.message : String(err));
-        } finally {
-          if (
-            (selectedTool === 'kirocrew' || selectedTool === 'kirocli') &&
-            kiroAccounts.selectedId
-          )
-            finishLaunch();
-        }
-      }
-    }
-    if (selectedTool === 'vscode' || selectedTool === 'copilotdesktop' || workBuddyEdition)
-      startCooldown();
+  const accountDirectoryView = {
+    accountCardOrder,
+    setAccountCardOrder,
+    commandCodeAccounts: {
+      ...commandCodeAccounts,
+      accounts: orderedAccounts('commandcode', commandCodeAccounts.accounts),
+    },
+    claudeCodeAccounts: {
+      ...claudeCodeAccounts,
+      accounts: orderedAccounts('claudecode', claudeCodeAccounts.accounts),
+    },
+    claudeDesktopAccounts: {
+      ...claudeDesktopAccounts,
+      accounts: orderedAccounts('claudedesktop', claudeDesktopAccounts.accounts),
+    },
+    workBuddyAccounts: {
+      ...workBuddyAccounts,
+      accounts: orderedAccounts(workBuddyEdition ?? 'workbuddy', workBuddyAccounts.accounts),
+    },
+    workBuddyAccountGroups: {
+      workbuddy: {
+        ...workBuddyCnAccounts,
+        accounts: orderedAccounts('workbuddy', workBuddyCnAccounts.accounts),
+      },
+      workbuddyai: {
+        ...workBuddyAiAccounts,
+        accounts: orderedAccounts('workbuddyai', workBuddyAiAccounts.accounts),
+      },
+    },
+    kiroAccounts: {
+      ...kiroAccounts,
+      accounts: orderedAccounts('kiro', kiroAccounts.accounts),
+    },
+    traeAccounts: {
+      ...traeAccounts,
+      accounts: orderedAccounts(selectedTool === 'trae' ? 'trae' : 'traecn', traeAccounts.accounts),
+    },
+    traeAccountGroups: {
+      trae: {
+        ...traeGlobalAccounts,
+        accounts: orderedAccounts('trae', traeGlobalAccounts.accounts),
+      },
+      traecn: {
+        ...traeCnAccounts,
+        accounts: orderedAccounts('traecn', traeCnAccounts.accounts),
+      },
+    },
+    zcodeAccounts: {
+      ...zcodeAccounts,
+      accounts: orderedAccounts('zcode', zcodeAccounts.accounts),
+    },
+    kimiAccounts: {
+      ...kimiAccounts,
+      accounts: orderedAccounts('kimi', kimiAccounts.accounts),
+    },
+    codeArtsAccounts: {
+      ...codeArtsAccounts,
+      accounts: orderedAccounts('codearts', codeArtsAccounts.accounts),
+    },
+    devinAccounts: {
+      ...devinAccounts,
+      accounts: orderedAccounts('devin', devinAccounts.accounts),
+    },
+    openDesignAccounts: {
+      ...openDesignAccounts,
+      accounts: orderedAccounts('opendesign', openDesignAccounts.accounts),
+    },
+    minimaxAccounts: {
+      ...minimaxAccounts,
+      accounts: orderedAccounts('minimax', minimaxAccounts.accounts),
+    },
+    qoderAccounts: {
+      ...qoderAccounts,
+      accounts: orderedAccounts(qoderEdition, qoderAccounts.accounts),
+    },
+    dumateAccounts: {
+      ...dumateAccounts,
+      accounts: orderedAccounts('dumate', dumateAccounts.accounts),
+    },
+    doubaoAccounts: {
+      ...doubaoAccounts,
+      accounts: orderedAccounts(doubaoEdition, doubaoAccounts.accounts),
+    },
+    doubaoAccountGroups: {
+      doubaowork: {
+        ...doubaoWorkAccounts,
+        accounts: orderedAccounts('doubaowork', doubaoWorkAccounts.accounts),
+      },
+      dola: {
+        ...dolaAccounts,
+        accounts: orderedAccounts('dola', dolaAccounts.accounts),
+      },
+    },
+    qwenWorkAccounts: {
+      ...qwenWorkAccounts,
+      accounts: orderedAccounts(qwenWorkEdition, qwenWorkAccounts.accounts),
+    },
+    qwenWorkAccountGroups: {
+      qwenwork: {
+        ...qwenWorkGlobalAccounts,
+        accounts: orderedAccounts('qwenwork', qwenWorkGlobalAccounts.accounts),
+      },
+      qwenworkcn: {
+        ...qwenWorkCnAccounts,
+        accounts: orderedAccounts('qwenworkcn', qwenWorkCnAccounts.accounts),
+      },
+    },
+    qoderAccountGroups: {
+      qoder: {
+        ...qoderGlobalAccounts,
+        accounts: orderedAccounts('qoder', qoderGlobalAccounts.accounts),
+      },
+      qodercn: {
+        ...qoderCnAccounts,
+        accounts: orderedAccounts('qodercn', qoderCnAccounts.accounts),
+      },
+    },
+    deepSeekAccounts: {
+      ...deepSeekAccounts,
+      accounts: orderedAccounts('dsh', deepSeekAccounts.accounts),
+    },
+    grokAccounts: { ...grokAccounts, accounts: orderedAccounts('grok', grokAccounts.accounts) },
+    clineAccounts: {
+      ...clineAccounts,
+      accounts: orderedAccounts('cline', clineAccounts.accounts),
+    },
+    kiloAccounts: { ...kiloAccounts, accounts: orderedAccounts('kilo', kiloAccounts.accounts) },
+    copilotAccounts: {
+      ...copilotAccounts,
+      accounts: orderedAccounts('copilot', copilotAccounts.accounts),
+    },
+    manusAccounts: {
+      ...manusAccounts,
+      accounts: orderedAccounts('manus', manusAccounts.accounts),
+    },
+    cueAccounts: {
+      ...cueAccounts,
+      accounts: orderedAccounts('cue', cueAccounts.accounts),
+    },
+    grokBotAccounts: {
+      ...grokBotAccounts,
+      accounts: orderedAccounts('grokbot', grokBotAccounts.accounts),
+    },
+    cursorAccounts: {
+      ...cursorAccounts,
+      accounts: orderedAccounts('cursor', cursorAccounts.accounts),
+    },
+    antigravityAccounts: {
+      ...antigravityAccounts,
+      accounts: orderedAccounts('antigravity', antigravityAccounts.accounts),
+    },
+    codexAccounts: orderedAccounts('codex', codexAccounts),
+    selectedCodexAccountId,
+    setSelectedCodexAccountId: selectCodexAccount,
+    isLoadingCodexAccounts,
+    codexAccountsLoaded,
+    codexAccountsReadFailed,
+    codexAccountsMutationRevision,
+    isAddingCodexAccount,
+    codexOAuthRemainingSeconds,
+    refreshingCodexAccountIds,
+    codexAuthorizationFailedIds,
+    addCodexAccount,
+    cancelCodexLogin,
+    refreshCodexAccountQuota,
+    deleteCodexAccount,
+    detectedTools,
+    isScanning,
+    isLaunching,
+    applyError,
+    setApplyError,
   };
 
+  const latestAccountDirectory = useRef(accountDirectoryView);
+  useLayoutEffect(() => {
+    latestAccountDirectory.current = accountDirectoryView;
+  });
+  const runSelectedToolAction = useCallback(
+    async (action: 'claim' | 'warmUp') => {
+      if (!selectedTool || !isActive || toolActionPending.current) return;
+      if (!useRewardClaimStore.getState().tryStart()) return;
+      toolActionPending.current = true;
+      const scope = toolActionScope.current;
+      const current = () => toolActionScope.current === scope;
+      const providerId =
+        (
+          {
+            chatgptdesktop: 'codex',
+            minimaxcode: 'minimax',
+            minimaxdesktop: 'minimax',
+          } as Record<string, string>
+        )[selectedTool] ?? selectedTool;
+      const findProvider = () =>
+        accountCenterProviders(latestAccountDirectory.current, t, locale).find(
+          (provider) => provider.id === providerId || provider.id === `plugin:${selectedTool}`
+        );
+      setSelectedToolAction(action);
+      let failed = 0;
+      let completed = 0;
+      try {
+        const targets = findProvider()?.accounts ?? [];
+        for (const target of targets) {
+          if (!current()) break;
+          const account = findProvider()?.accounts.find((row) => row.id === target.id);
+          const operation = account?.[action === 'claim' ? 'claim' : 'warmUp'];
+          if (!account || account.pending || account.refreshing || !operation) continue;
+          let error = false;
+          let deviceClaimed: unknown;
+          try {
+            deviceClaimed = await operation(() => {
+              error = true;
+            });
+          } catch {
+            error = true;
+          }
+          completed += 1;
+          if (error) failed += 1;
+          // Some reward providers claim once per device rather than per account.
+          if (action === 'claim' && deviceClaimed === true) break;
+        }
+        if (failed && current()) {
+          const prefix = action === 'claim' ? 'batchClaim' : 'batchWarmUp';
+          showToast(
+            'warning',
+            t(`accountCenter.${prefix}Summary` as const)
+              .replace('{success}', String(completed - failed))
+              .replace('{failed}', String(failed))
+          );
+        }
+      } catch (error) {
+        if (current()) setApplyError(accountError(error, t));
+      } finally {
+        toolActionPending.current = false;
+        useRewardClaimStore.getState().finish();
+        setSelectedToolAction(null);
+      }
+    },
+    [selectedTool, isActive, t, locale, showToast]
+  );
+  const claimSelectedTool = useCallback(
+    () => runSelectedToolAction('claim'),
+    [runSelectedToolAction]
+  );
+  const warmUpSelectedTool = useCallback(
+    () => runSelectedToolAction('warmUp'),
+    [runSelectedToolAction]
+  );
+
   return (
-    <AppManagerContext.Provider
-      value={{
-        smartRouterEnabled: routerEnabled,
-        selectedTool,
-        setSelectedTool,
-        launchAfterApply,
-        setLaunchAfterApply,
-        isLaunching,
-        agreedConfigPolicy,
-        setAgreedConfigPolicy,
-        toolModelConfig,
-        handleSelectModel,
-        handleRestoreModel,
-        accountCardOrder,
-        setAccountCardOrder,
-        claudeCodeAccounts: {
-          ...claudeCodeAccounts,
-          accounts: orderedAccounts('claudecode', claudeCodeAccounts.accounts),
-        },
-        claudeDesktopAccounts: {
-          ...claudeDesktopAccounts,
-          accounts: orderedAccounts('claudedesktop', claudeDesktopAccounts.accounts),
-        },
-        workBuddyAccounts: {
-          ...workBuddyAccounts,
-          accounts: orderedAccounts(workBuddyEdition ?? 'workbuddy', workBuddyAccounts.accounts),
-        },
-        workBuddyAccountGroups: {
-          workbuddy: {
-            ...workBuddyCnAccounts,
-            accounts: orderedAccounts('workbuddy', workBuddyCnAccounts.accounts),
-          },
-          workbuddyai: {
-            ...workBuddyAiAccounts,
-            accounts: orderedAccounts('workbuddyai', workBuddyAiAccounts.accounts),
-          },
-        },
-        kiroAccounts: {
-          ...kiroAccounts,
-          accounts: orderedAccounts('kiro', kiroAccounts.accounts),
-        },
-        traeAccounts: {
-          ...traeAccounts,
-          accounts: orderedAccounts(
-            selectedTool === 'trae' ? 'trae' : 'traecn',
-            traeAccounts.accounts
-          ),
-        },
-        traeAccountGroups: {
-          trae: {
-            ...traeGlobalAccounts,
-            accounts: orderedAccounts('trae', traeGlobalAccounts.accounts),
-          },
-          traecn: {
-            ...traeCnAccounts,
-            accounts: orderedAccounts('traecn', traeCnAccounts.accounts),
-          },
-        },
-        zcodeAccounts: {
-          ...zcodeAccounts,
-          accounts: orderedAccounts('zcode', zcodeAccounts.accounts),
-        },
-        kimiAccounts: {
-          ...kimiAccounts,
-          accounts: orderedAccounts('kimi', kimiAccounts.accounts),
-        },
-        codeArtsAccounts: {
-          ...codeArtsAccounts,
-          accounts: orderedAccounts('codearts', codeArtsAccounts.accounts),
-        },
-        devinAccounts: {
-          ...devinAccounts,
-          accounts: orderedAccounts('devin', devinAccounts.accounts),
-        },
-        openDesignAccounts: {
-          ...openDesignAccounts,
-          accounts: orderedAccounts('opendesign', openDesignAccounts.accounts),
-        },
-        minimaxAccounts: {
-          ...minimaxAccounts,
-          accounts: orderedAccounts('minimax', minimaxAccounts.accounts),
-        },
-        qoderAccounts: {
-          ...qoderAccounts,
-          accounts: orderedAccounts(qoderEdition, qoderAccounts.accounts),
-        },
-        dumateAccounts: {
-          ...dumateAccounts,
-          accounts: orderedAccounts('dumate', dumateAccounts.accounts),
-        },
-        doubaoAccounts: {
-          ...doubaoAccounts,
-          accounts: orderedAccounts(doubaoEdition, doubaoAccounts.accounts),
-        },
-        doubaoAccountGroups: {
-          doubaowork: {
-            ...doubaoWorkAccounts,
-            accounts: orderedAccounts('doubaowork', doubaoWorkAccounts.accounts),
-          },
-          dola: {
-            ...dolaAccounts,
-            accounts: orderedAccounts('dola', dolaAccounts.accounts),
-          },
-        },
-        qwenWorkAccounts: {
-          ...qwenWorkAccounts,
-          accounts: orderedAccounts(qwenWorkEdition, qwenWorkAccounts.accounts),
-        },
-        qwenWorkAccountGroups: {
-          qwenwork: {
-            ...qwenWorkGlobalAccounts,
-            accounts: orderedAccounts('qwenwork', qwenWorkGlobalAccounts.accounts),
-          },
-          qwenworkcn: {
-            ...qwenWorkCnAccounts,
-            accounts: orderedAccounts('qwenworkcn', qwenWorkCnAccounts.accounts),
-          },
-        },
-        qoderAccountGroups: {
-          qoder: {
-            ...qoderGlobalAccounts,
-            accounts: orderedAccounts('qoder', qoderGlobalAccounts.accounts),
-          },
-          qodercn: {
-            ...qoderCnAccounts,
-            accounts: orderedAccounts('qodercn', qoderCnAccounts.accounts),
-          },
-        },
-        deepSeekAccounts: {
-          ...deepSeekAccounts,
-          accounts: orderedAccounts('dsh', deepSeekAccounts.accounts),
-        },
-        grokAccounts: { ...grokAccounts, accounts: orderedAccounts('grok', grokAccounts.accounts) },
-        clineAccounts: {
-          ...clineAccounts,
-          accounts: orderedAccounts('cline', clineAccounts.accounts),
-        },
-        kiloAccounts: { ...kiloAccounts, accounts: orderedAccounts('kilo', kiloAccounts.accounts) },
-        copilotAccounts: {
-          ...copilotAccounts,
-          accounts: orderedAccounts('copilot', copilotAccounts.accounts),
-        },
-        manusAccounts: {
-          ...manusAccounts,
-          accounts: orderedAccounts('manus', manusAccounts.accounts),
-        },
-        cueAccounts: {
-          ...cueAccounts,
-          accounts: orderedAccounts('cue', cueAccounts.accounts),
-        },
-        grokBotAccounts: {
-          ...grokBotAccounts,
-          accounts: orderedAccounts('grokbot', grokBotAccounts.accounts),
-        },
-        cursorAccounts: {
-          ...cursorAccounts,
-          accounts: orderedAccounts('cursor', cursorAccounts.accounts),
-        },
-        antigravityAccounts: {
-          ...antigravityAccounts,
-          accounts: orderedAccounts('antigravity', antigravityAccounts.accounts),
-        },
-        codexAccounts: orderedAccounts('codex', codexAccounts),
-        selectedCodexAccountId,
-        setSelectedCodexAccountId: selectCodexAccount,
-        isLoadingCodexAccounts,
-        codexAccountsLoaded,
-        codexAccountsReadFailed,
-        codexAccountsMutationRevision,
-        isAddingCodexAccount,
-        codexOAuthRemainingSeconds,
-        refreshingCodexAccountIds,
-        codexAuthorizationFailedIds,
-        addCodexAccount,
-        cancelCodexLogin,
-        refreshCodexAccountQuota,
-        deleteCodexAccount,
-        selectedToolData,
-        applyError,
-        setApplyError,
-        detectedTools,
-        setDetectedTools,
-        isScanning,
-        scanTools,
-        userModels,
-        codexWebSearch,
-        zcodeWebSearch,
-        zcodeImageInput,
-        setZCodeCapability,
-        workBuddyImageInput: workBuddyCapabilities[workBuddyEdition ?? 'workbuddy'].imageInput,
-        setWorkBuddyImageInput: (value) => setWorkBuddyCapability('imageInput', value),
-        workBuddy1mMode: workBuddyCapabilities[workBuddyEdition ?? 'workbuddy'].oneMContext,
-        setWorkBuddy1mMode: (value) => setWorkBuddyCapability('oneMContext', value),
-        mimoImageInput: mimoValues.imageInput,
-        mimo1mMode: mimoValues.oneMContext,
-        setMimoCapability,
-        minimaxImageInput: minimaxCapabilities.imageInput,
-        minimax1mMode: minimaxCapabilities.oneMContext,
-        setMinimaxCapability,
-        qoderImageInput: qoderCapabilities[qoderEdition].imageInput,
-        qoder1mMode: qoderCapabilities[qoderEdition].oneMContext,
-        setQoderCapability,
-        dshImageInput: dshCapabilities.imageInput,
-        dsh1mMode: dshCapabilities.oneMContext,
-        setDshCapability,
-        setCodexWebSearch,
-        claudeDesktopWebSearch,
-        claudeCodeWebSearch,
-        setClaudeWebSearch,
-        claudeDesktop1mMode,
-        setClaudeDesktop1mMode,
-        claude1mMode,
-        setClaude1mMode,
-        handleLaunch,
-        onGoToMother: handleGoToMother,
-        aiInstallableIds,
-        viewMode,
-        setViewMode,
-      }}
-    >
-      {children}
-      {claudeCodeAccounts.login && (
-        <ClaudeCodeLoginDialog
-          submitting={claudeCodeAccounts.submitting}
-          error={claudeCodeAccounts.loginError}
-          onClose={claudeCodeAccounts.cancelLogin}
-          onSubmit={claudeCodeAccounts.completeLogin}
-        />
-      )}
-    </AppManagerContext.Provider>
+    <AccountDirectoryContext.Provider value={accountDirectoryView}>
+      <AppManagerContext.Provider
+        value={{
+          smartRouterEnabled: routerEnabled,
+          selectedTool,
+          setSelectedTool,
+          launchAfterApply,
+          setLaunchAfterApply,
+          agreedConfigPolicy,
+          setAgreedConfigPolicy,
+          toolModelConfig,
+          handleSelectModel,
+          handleRestoreModel,
+          ...accountDirectoryView,
+          selectedToolData,
+          applyError,
+          setApplyError,
+          detectedTools,
+          setDetectedTools,
+          isScanning,
+          scanTools,
+          userModels,
+          codexWebSearch,
+          zcodeWebSearch,
+          zcodeImageInput,
+          setZCodeCapability,
+          workBuddyImageInput: workBuddyCapabilities[workBuddyEdition ?? 'workbuddy'].imageInput,
+          setWorkBuddyImageInput: (value) => setWorkBuddyCapability('imageInput', value),
+          workBuddy1mMode: workBuddyCapabilities[workBuddyEdition ?? 'workbuddy'].oneMContext,
+          setWorkBuddy1mMode: (value) => setWorkBuddyCapability('oneMContext', value),
+          mimoImageInput: mimoValues.imageInput,
+          mimo1mMode: mimoValues.oneMContext,
+          setMimoCapability,
+          minimaxImageInput: minimaxCapabilities.imageInput,
+          minimax1mMode: minimaxCapabilities.oneMContext,
+          setMinimaxCapability,
+          qoderImageInput: qoderCapabilities[qoderEdition].imageInput,
+          qoder1mMode: qoderCapabilities[qoderEdition].oneMContext,
+          setQoderCapability,
+          dshImageInput: dshCapabilities.imageInput,
+          dsh1mMode: dshCapabilities.oneMContext,
+          setDshCapability,
+          setCodexWebSearch,
+          claudeDesktopWebSearch,
+          claudeCodeWebSearch,
+          setClaudeWebSearch,
+          claudeDesktop1mMode,
+          setClaudeDesktop1mMode,
+          claude1mMode,
+          setClaude1mMode,
+          handleLaunch,
+          onGoToMother: handleGoToMother,
+          aiInstallableIds: [...aiInstallableIds],
+          viewMode,
+          setViewMode,
+          refreshSelectedTool,
+          isRefreshingSelectedTool,
+          claimSelectedTool,
+          warmUpSelectedTool,
+          selectedToolAction,
+        }}
+      >
+        {children}
+        {claudeCodeAccounts.login && (
+          <ClaudeCodeLoginDialog
+            submitting={claudeCodeAccounts.submitting}
+            error={claudeCodeAccounts.loginError}
+            onClose={claudeCodeAccounts.cancelLogin}
+            onSubmit={claudeCodeAccounts.completeLogin}
+          />
+        )}
+      </AppManagerContext.Provider>
+    </AccountDirectoryContext.Provider>
   );
 };

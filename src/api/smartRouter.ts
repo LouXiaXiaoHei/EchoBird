@@ -4,6 +4,7 @@ import type { ModelConfig } from './types';
 export interface SmartRouterConfig {
   id: string;
   name: string;
+  icon?: string;
   masterEnabled: boolean;
   groupEnabled: boolean;
   enabled: boolean;
@@ -87,6 +88,20 @@ export async function getSmartRouterCandidates(routerId?: string): Promise<Model
   return invoke('get_smart_router_candidates', routerId ? { routerId } : undefined);
 }
 
+export async function replaceSmartRouterCandidate(
+  internalId: string,
+  replacementId: string,
+  routerId?: string
+): Promise<SmartRouterConfig> {
+  const result = await invoke<SmartRouterConfig>('replace_smart_router_candidate', {
+    internalId,
+    replacementId,
+    routerId,
+  });
+  window.dispatchEvent(new Event('models-changed'));
+  return result;
+}
+
 export async function removeSmartRouterCandidate(
   internalId: string,
   routerId?: string
@@ -102,6 +117,7 @@ export async function removeSmartRouterCandidate(
 export interface SmartRouterSettings {
   id?: string;
   name: string;
+  icon?: string;
   modelId: string;
   port: number;
   apiKey: string;

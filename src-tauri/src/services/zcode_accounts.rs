@@ -1,4 +1,5 @@
 //! ZCode desktop accounts. Protocol and native storage follow zai-org/ZCode v3.14.3.
+use crate::utils::platform::native_username;
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use rand::RngCore;
@@ -172,50 +173,6 @@ fn save(accounts: &BTreeMap<String, Saved>) -> Result<(), String> {
     super::cursor_auth::write(&store_path()?, &encrypted)
 }
 
-#[cfg(windows)]
-fn native_username() -> Option<String> {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn GetUserNameW(buffer: *mut u16, size: *mut u32) -> i32;
-    }
-    let mut buffer = [0_u16; 257];
-    let mut size = buffer.len() as u32;
-    // Node's os.userInfo() uses the OS account, not the mutable USERNAME variable.
-    // SAFETY: the buffer is writable for size UTF-16 units; the API bounds its writes.
-    if unsafe { GetUserNameW(buffer.as_mut_ptr(), &mut size) } == 0 || size == 0 {
-        return None;
-    }
-    String::from_utf16(&buffer[..size as usize - 1]).ok()
-}
-
-#[cfg(unix)]
-fn native_username() -> Option<String> {
-    let mut buffer = vec![0_u8; 16384];
-    let mut result = std::ptr::null_mut();
-    // SAFETY: getpwuid_r initializes the supplied record and writes only into the
-    // owned buffer. The name is copied before that buffer is dropped.
-    unsafe {
-        let mut passwd: libc::passwd = std::mem::zeroed();
-        if libc::getpwuid_r(
-            libc::geteuid(),
-            &mut passwd,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        ) != 0
-            || result.is_null()
-            || passwd.pw_name.is_null()
-        {
-            return None;
-        }
-        Some(
-            std::ffi::CStr::from_ptr(passwd.pw_name)
-                .to_string_lossy()
-                .into_owned(),
-        )
-    }
-}
-
 fn cipher_key() -> Result<[u8; 32], String> {
     let secret = std::env::var("ZCODE_CREDENTIAL_SECRET")
         .ok()
@@ -372,7 +329,11 @@ pub async fn list() -> Result<Vec<Account>, String> {
     if accounts.is_empty() {
         return Ok(Vec::new());
     }
-    let active = native_account().ok().flatten().as_ref().map(id);
+    let active = if super::tool_manager::any_tool_installed(&["zcode"]) {
+        native_account().ok().flatten().as_ref().map(id)
+    } else {
+        None
+    };
     Ok(accounts
         .values()
         .map(|saved| row(saved, active.as_deref()))
@@ -627,7 +588,11 @@ pub async fn poll_login(login_id: &str) -> Result<Option<Account>, String> {
         reset_at: None,
     };
     let account_id = id(&saved);
-    let active = native_account().ok().flatten().as_ref().map(id);
+    let active = if super::tool_manager::any_tool_installed(&["zcode"]) {
+        native_account().ok().flatten().as_ref().map(id)
+    } else {
+        None
+    };
     let result = row(&saved, active.as_deref());
     accounts.insert(account_id, saved);
     save(&accounts)?;
@@ -812,7 +777,7 @@ fn apply_balance(saved: &mut Saved, data: &Value) {
     let plans = data["plans"].as_array();
     let active_plan = plans.and_then(|plans| {
         plans.iter().find(|p| {
-            p["status"] == "active" && unix_seconds(&p["ends_at"]).map_or(true, |end| end > now())
+            p["status"] == "active" && unix_seconds(&p["ends_at"]).is_none_or(|end| end > now())
         })
     });
     saved.subscription_end_at = active_plan.and_then(|p| unix_seconds(&p["ends_at"]));
@@ -830,7 +795,7 @@ fn apply_balance(saved: &mut Saved, data: &Value) {
         .into_iter()
         .flatten()
         .filter(|b| {
-            unix_seconds(&b["expires_at"]).map_or(true, |end| end > now())
+            unix_seconds(&b["expires_at"]).is_none_or(|end| end > now())
                 && !plans.into_iter().flatten().any(|p| {
                     let owner = if b["user_plan_id"].is_string() {
                         p["user_plan_id"] == b["user_plan_id"]
@@ -928,6 +893,28 @@ pub(crate) async fn proxy_credentials_after_rejection(
         return Err("accountError.loginRequired".into());
     }
     Ok(latest)
+}
+
+pub(crate) async fn import_native() -> Result<Option<bool>, String> {
+    let _guard = ACCOUNT_LOCK.lock().await;
+    let Some(saved) = native_account()? else {
+        return Ok(None);
+    };
+    let mut rows = load()?;
+    if rows.values().any(|s| {
+        super::auto_import::native::same_account(&id(&saved), &saved.email, &id(s), &s.email)
+    }) {
+        return Ok(Some(false));
+    }
+    rows.insert(id(&saved), saved);
+    save(&rows)?;
+    Ok(Some(true))
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
 }
 
 #[cfg(test)]

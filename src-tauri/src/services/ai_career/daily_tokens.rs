@@ -1,7 +1,8 @@
 use super::{
-    collect_dsh_paths, collect_jsonl_paths, drizzle_sessions_sql, drizzle_usage_boundary,
-    dsh_decode_checked, dsh_owns_usage, is_unmeasured_drizzle_zero, mimo_db_path,
-    parsed_cache_path, path_metadata, persistent_cache, sqlite_has_column, Family, TokenUsage,
+    antigravity, collect_jsonl_paths, collect_session_files, drizzle_sessions_sql,
+    drizzle_usage_boundary, dsh_decode_checked, dsh_owns_usage, family_cache_contains,
+    is_unmeasured_drizzle_zero, mimo_db_path, native_log, parsed_cache_path, path_metadata,
+    persistent_cache, sqlite_has_column, Family, TokenUsage,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -343,7 +344,7 @@ impl CodexUsage {
                 });
             if self
                 .previous_owned_checkpoint
-                .map_or(true, |(before, _)| ordinal > before)
+                .is_none_or(|(before, _)| ordinal > before)
             {
                 self.previous_owned_checkpoint = Some((ordinal, total));
             }
@@ -568,6 +569,27 @@ fn scan_deepseek_checked(path: &Path) -> Result<Scan, String> {
     Ok(scan)
 }
 
+fn scan_native(path: &Path, family: Family) -> Result<Scan, String> {
+    let log = if family == Family::Antigravity {
+        native_log::antigravity(path)
+    } else {
+        native_log::workbuddy(path)
+    }
+    .map_err(|error| error.to_string())?;
+    let mut scan = Scan {
+        incomplete: log.incomplete,
+        ..Scan::default()
+    };
+    for (ms, usage) in log.samples {
+        if let Some(entry) = entry(ms.map(|ts| ts / 1000), usage) {
+            scan.samples.push(Sample { id: None, entry });
+        } else {
+            scan.incomplete = true;
+        }
+    }
+    Ok(scan)
+}
+
 #[cfg(test)]
 fn cached_scan(path: &Path, family: Family) -> Scan {
     cached_scan_in(scan_cache(), path, family)
@@ -582,7 +604,6 @@ fn cached_scan(path: &Path, family: Family) -> Scan {
 #[cfg(test)]
 thread_local! { static DAILY_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-#[cfg(test)]
 fn cached_scan_in(
     cache: &Mutex<HashMap<PathBuf, CachedScan>>,
     path: &Path,
@@ -616,6 +637,7 @@ fn cached_scan_pages_in(
         Family::Claude => scan_claude_checked(path),
         Family::Codex => scan_codex_pages_checked(paths),
         Family::DeepSeek => scan_deepseek_checked(path),
+        Family::Antigravity | Family::WorkBuddy => scan_native(path, family),
         _ => Ok(Scan::default()),
     };
     let mut cache = cache.lock().map_err(|e| e.to_string())?;
@@ -767,7 +789,10 @@ fn hermes_has_usage(path: &Path) -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
-pub fn daily_tokens(family: Option<Family>) -> Result<DailyTokenResponse, String> {
+fn with_scan_cache<T>(
+    persist: bool,
+    scan: impl FnOnce(&Path, &Mutex<HashMap<PathBuf, CachedScan>>) -> Result<T, String>,
+) -> Result<T, String> {
     static REQUEST: Mutex<()> = Mutex::new(());
     let _request = REQUEST.lock().map_err(|e| e.to_string())?;
     let home = dirs::home_dir().ok_or_else(|| "Home directory is unavailable".to_string())?;
@@ -781,8 +806,8 @@ pub fn daily_tokens(family: Option<Family>) -> Result<DailyTokenResponse, String
             }
         }
     });
-    let result = daily_tokens_at_checked(&home, family, SystemTime::now(), scan_cache());
-    if result.is_ok() {
+    let result = scan(&home, scan_cache());
+    if persist && result.is_ok() {
         if let Ok(cache) = scan_cache().lock() {
             let _ = persistent_cache::write(
                 &parsed_cache_path("ai-career-daily-tokens-v1.json"),
@@ -793,8 +818,105 @@ pub fn daily_tokens(family: Option<Family>) -> Result<DailyTokenResponse, String
     result
 }
 
+pub fn daily_tokens(family: Option<Family>) -> Result<DailyTokenResponse, String> {
+    with_scan_cache(true, |home, cache| {
+        daily_tokens_at_checked(home, family, SystemTime::now(), cache)
+    })
+}
+
+pub(crate) fn pet_usage(since: i64, now: SystemTime) -> Vec<(Family, DailyTokenEntry)> {
+    with_scan_cache(false, |home, cache| {
+        Ok(pet_usage_at(home, since, now, cache))
+    })
+    .unwrap_or_default()
+}
+
+fn pet_usage_at(
+    home: &Path,
+    since: i64,
+    now: SystemTime,
+    cache: &Mutex<HashMap<PathBuf, CachedScan>>,
+) -> Vec<(Family, DailyTokenEntry)> {
+    let until = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let mut entries = Vec::new();
+    for family in Family::ALL {
+        let measured = if family == Family::Hermes {
+            hermes_pet_usage(&family.root(home).join("state.db"), since, until)
+        } else {
+            daily_tokens_at_checked(home, Some(family), now, cache).map(|scan| scan.entries)
+        };
+        if let Ok(samples) = measured {
+            entries.extend(
+                samples
+                    .into_iter()
+                    .filter(|entry| (since..=until).contains(&entry.ts))
+                    .map(|entry| (family, entry)),
+            );
+        }
+    }
+    entries
+}
+
+// Hermes exposes measured session totals. They can be compared with router
+// usage when the session fits in one UTC day.
+fn hermes_pet_usage(path: &Path, since: i64, until: i64) -> Result<Vec<DailyTokenEntry>, String> {
+    if path_metadata(path).map_err(|e| e.to_string())?.is_none() {
+        return Ok(Vec::new());
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| error.to_string())?;
+    for column in ["input_tokens", "output_tokens", "started_at"] {
+        if !sqlite_has_column(&conn, "sessions", column).map_err(|error| error.to_string())? {
+            return Ok(Vec::new());
+        }
+    }
+    let end_column =
+        if sqlite_has_column(&conn, "sessions", "ended_at").map_err(|error| error.to_string())? {
+            "ended_at"
+        } else {
+            "NULL"
+        };
+    let visibility = super::hermes_session_visibility(&conn).map_err(|error| error.to_string())?;
+    let query = format!(
+        "SELECT started_at, {end_column}, input_tokens, output_tokens FROM sessions
+         WHERE {visibility} AND started_at >= ?1 AND started_at <= ?2
+         AND input_tokens >= 0 AND output_tokens >= 0 AND (input_tokens > 0 OR output_tokens > 0)"
+    );
+    let mut stmt = conn.prepare(&query).map_err(|error| error.to_string())?;
+    let rows = stmt
+        .query_map([since, until], |row| {
+            Ok((
+                row.get::<_, f64>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, u64>(3)?,
+            ))
+        })
+        .map_err(|error| error.to_string())?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let (started, ended, input_tokens, output_tokens) =
+            row.map_err(|error| error.to_string())?;
+        let start = started as i64;
+        let end = ended.map_or(until, |ended| ended as i64);
+        if started.is_finite() && end >= start && end <= until && start / 86_400 == end / 86_400 {
+            entries.push(DailyTokenEntry {
+                ts: start,
+                input_tokens,
+                output_tokens,
+            });
+        }
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
-fn daily_tokens_at(home: &Path, selected: Option<Family>, now: SystemTime) -> DailyTokenResponse {
+pub(super) fn daily_tokens_at(
+    home: &Path,
+    selected: Option<Family>,
+    now: SystemTime,
+) -> DailyTokenResponse {
     daily_tokens_at_checked(home, selected, now, scan_cache()).unwrap()
 }
 
@@ -832,14 +954,40 @@ fn daily_tokens_at_checked(
             }
             Family::OpenCode => scan_drizzle_checked(&root.join("opencode.db"), cutoff)?,
             Family::MiMo => scan_drizzle_checked(&mimo_db_path(home), cutoff)?,
+            Family::Antigravity => {
+                let mut scan = Scan::default();
+                let mut paths = HashSet::new();
+                for session in antigravity::index(&root)? {
+                    if session.modified_ms / 1000 < cutoff {
+                        break;
+                    }
+                    let cached = if let Some(path) = &session.transcript {
+                        paths.insert(path.clone());
+                        cached_scan_in(cache, path, family)?
+                    } else {
+                        None
+                    };
+                    if let Some(cached) = cached {
+                        scan.incomplete |= cached.incomplete || cached.samples.is_empty();
+                        scan.samples.extend(cached.samples);
+                    } else {
+                        scan.incomplete = true;
+                    }
+                }
+                if let Ok(mut cache) = cache.lock() {
+                    cache.retain(|path, _| {
+                        !family_cache_contains(&root, family, path) || paths.contains(path)
+                    });
+                }
+                scan
+            }
             _ => {
                 let mut candidates = Vec::new();
-                if family == Family::DeepSeek {
-                    collect_dsh_paths(&root, family, &mut candidates).map_err(|e| e.to_string())?;
-                } else if let Some(depth) = family.jsonl_depth() {
-                    let depth = if family == Family::Claude { 4 } else { depth };
-                    collect_jsonl_paths(root.clone(), depth, family, &mut candidates)
-                        .map_err(|e| e.to_string())?;
+                if family == Family::Claude {
+                    collect_jsonl_paths(root.clone(), 4, family, &mut candidates)
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    collect_session_files(&root, family, &mut candidates)?;
                 }
                 let groups = if family == Family::Codex {
                     let recent: HashSet<_> = candidates
@@ -870,7 +1018,9 @@ fn daily_tokens_at_checked(
                     }
                 }
                 if let Ok(mut cache) = cache.lock() {
-                    cache.retain(|path, _| !path.starts_with(&root) || cache_keys.contains(path));
+                    cache.retain(|path, _| {
+                        !family_cache_contains(&root, family, path) || cache_keys.contains(path)
+                    });
                 }
                 scan
             }
@@ -886,7 +1036,7 @@ fn daily_tokens_at_checked(
             }
             if let Some(id) = sample.id {
                 let key = format!("{}:{id}", family.as_id());
-                let replace = calls.get(&key).map_or(true, |existing| {
+                let replace = calls.get(&key).is_none_or(|existing| {
                     if family == Family::Claude {
                         sample.entry.ts >= existing.ts
                     } else {
@@ -1865,5 +2015,35 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pet_uses_measured_hermes_totals_only_for_datable_visible_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (started_at REAL, ended_at REAL, input_tokens INTEGER,
+                output_tokens INTEGER, archived INTEGER, hidden INTEGER);
+             INSERT INTO sessions VALUES
+                (86520, 86540, 20, 8, 0, 0),
+                (86560, NULL, 12, 4, 0, 0),
+                (86430, 86450, 100, 10, 0, 0),
+                (85000, 86500, 100, 10, 0, 0),
+                (86580, 86600, 0, 0, 0, 0),
+                (86700, 86710, 100, 10, 1, 0),
+                (86720, 86730, 100, 10, 0, 1),
+                (89900, 90010, 100, 10, 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+        let entries = hermes_pet_usage(&db, 84000, 90000).unwrap();
+        let mut amounts: Vec<_> = entries
+            .into_iter()
+            .map(|entry| (entry.ts, entry.input_tokens + entry.output_tokens))
+            .collect();
+        amounts.sort_unstable();
+        assert_eq!(amounts, [(86430, 110), (86520, 28), (86560, 16)]);
+        assert_eq!(hermes_pet_usage(&db, 86500, 90000).unwrap().len(), 2);
     }
 }

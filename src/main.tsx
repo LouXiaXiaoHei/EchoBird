@@ -7,11 +7,37 @@ import { useThemeStore } from './stores/themeStore';
 import { initializeUiScale } from './stores/uiScaleStore';
 import { detectLocale, loadLocale, resolveLocale } from './i18n';
 import * as api from './api/tauri';
+import { TRAY_USAGE_WINDOW } from './api/usageIsland';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { IS_MACOS } from './utils/platform';
+import { IS_LINUX, IS_MACOS } from './utils/platform';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ERROR_MESSAGES, pickErrorLang } from './components/errorMessages';
 import { initializeWindowVisibility } from './utils/windowVisibility';
+import { VoiceIsland } from './pages/VoiceInput/VoiceIsland';
+import { SelectionTranslation } from './pages/VoiceInput/SelectionTranslation';
+import { handleDesktopContextMenu } from './utils/desktopInteraction';
+import { preloadDesktopToolIcons } from './utils/toolIcons';
+import { useToolsStore } from './stores/toolsStore';
+
+document.addEventListener('contextmenu', handleDesktopContextMenu);
+const isVoiceIsland = getCurrentWindow().label === 'voice-island';
+const isVoiceTranslation = getCurrentWindow().label === 'voice-translation';
+const isUsageIsland = getCurrentWindow().label === 'usage-island';
+const isUsageIslandTooltip = getCurrentWindow().label === 'usage-island-tooltip';
+const isTrayUsage = getCurrentWindow().label === TRAY_USAGE_WINDOW;
+// Start cached desktop icons alongside fonts/theme, without delaying window
+// visibility or loading desktop artwork in auxiliary windows.
+if (
+  !isVoiceIsland &&
+  !isVoiceTranslation &&
+  !isUsageIsland &&
+  !isUsageIslandTooltip &&
+  !isTrayUsage
+) {
+  void preloadDesktopToolIcons(
+    useToolsStore.getState().detectedTools.filter((tool) => tool.installed)
+  );
+}
 
 // ── Object.hasOwn polyfill ───────────────────────────────────────────────────
 // ES2022 runtime API; native in Safari 15.4+ (macOS 12.3+), absent in Safari
@@ -43,6 +69,7 @@ if (typeof Obj.hasOwn !== 'function') {
 // borderless rounded shell; native decorations own the window corners) applies
 // without a flash. Windows/Linux keep the custom frameless chrome unchanged.
 if (IS_MACOS) document.documentElement.classList.add('is-macos');
+if (!IS_MACOS && !IS_LINUX) document.documentElement.classList.add('is-windows');
 
 // 1. Theme — must run before any CSS reads --bg-base-rgb. Sync.
 useThemeStore.getState().init();
@@ -116,6 +143,7 @@ async function bootBrandImage(): Promise<void> {
 // second fires after the paint that draws our first frame. This is what
 // makes the window appear with the real UI already on screen.
 function showWindowAfterFirstPaint(): void {
+  if (isVoiceIsland || isVoiceTranslation || isUsageIsland) return;
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       api.appReady();
@@ -161,6 +189,64 @@ function renderBootError(err: unknown): void {
 }
 
 async function bootAndRender(): Promise<void> {
+  if (isUsageIslandTooltip) {
+    document.documentElement.classList.add('usage-island-tooltip-window');
+    const [, { UsageIslandTooltipWindow }] = await Promise.all([
+      bootFonts(),
+      import('./pages/UsageIsland/UsageIslandTooltipWindow'),
+    ]);
+    ReactDOM.createRoot(document.getElementById('root')!).render(<UsageIslandTooltipWindow />);
+    return;
+  }
+  if (isTrayUsage) {
+    document.documentElement.classList.add('usage-island-tooltip-window');
+    const [locale, , { TrayUsageWindow }] = await Promise.all([
+      bootI18n(),
+      bootFonts(),
+      import('./pages/UsageIsland/TrayUsageWindow'),
+    ]);
+    document.documentElement.lang = locale;
+    ReactDOM.createRoot(document.getElementById('root')!).render(
+      <I18nProvider initialLocale={locale}>
+        <TrayUsageWindow />
+      </I18nProvider>
+    );
+    return;
+  }
+  if (isUsageIsland) {
+    document.documentElement.classList.add('usage-island-window');
+    const [locale, , { UsageIslandWindow }] = await Promise.all([
+      bootI18n(),
+      bootFonts(),
+      import('./pages/UsageIsland/UsageIslandWindow'),
+    ]);
+    document.documentElement.lang = locale;
+    ReactDOM.createRoot(document.getElementById('root')!).render(
+      <I18nProvider initialLocale={locale}>
+        <UsageIslandWindow />
+      </I18nProvider>
+    );
+    return;
+  }
+  if (isVoiceIsland || isVoiceTranslation) {
+    document.documentElement.classList.add(
+      isVoiceTranslation ? 'voice-translation-window' : 'voice-island-window'
+    );
+    // The island's zoom is its own setting, applied natively by the backend.
+    const [locale, , disposeUiScale] = await Promise.all([
+      bootI18n(),
+      bootFonts(),
+      isVoiceTranslation ? initializeUiScale() : undefined,
+    ]);
+    if (disposeUiScale) import.meta.hot?.dispose(disposeUiScale);
+    document.documentElement.lang = locale;
+    ReactDOM.createRoot(document.getElementById('root')!).render(
+      <I18nProvider initialLocale={locale}>
+        {isVoiceTranslation ? <SelectionTranslation /> : <VoiceIsland />}
+      </I18nProvider>
+    );
+    return;
+  }
   const disposeWindowVisibility = initializeWindowVisibility();
   import.meta.hot?.dispose(disposeWindowVisibility);
   const [locale, , , disposeUiScale] = await Promise.all([
@@ -171,32 +257,12 @@ async function bootAndRender(): Promise<void> {
   ]);
   import.meta.hot?.dispose(disposeUiScale);
 
+  void api.syncDesktopLocale(locale).catch(() => {});
+
   // Sync <html lang> before render so :lang(zh) CJK overrides apply on the
   // first paint instead of triggering a reflow when I18nProvider's effect
   // runs post-mount.
   document.documentElement.lang = locale;
-
-  // Register window close handler BEFORE React mounts to ensure it's always active
-  const win = getCurrentWindow();
-  win
-    .onCloseRequested(async (event) => {
-      try {
-        const settings = await api.getSettings();
-        const closeToTray = settings.closeToTray ?? false;
-
-        if (closeToTray) {
-          // Prevent default close and hide window instead
-          event.preventDefault();
-          await api.hideMainWindow();
-        }
-        // Otherwise let the window close normally
-      } catch (err) {
-        console.error('[main.tsx] Error in close handler:', err);
-      }
-    })
-    .catch((err) => {
-      console.error('[main.tsx] Failed to register close handler:', err);
-    });
 
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

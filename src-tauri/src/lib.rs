@@ -6,7 +6,11 @@
 //! in this crate's CARGO_MANIFEST_DIR), reads the tray icon, registers
 //! the bundled public install-asset table, and starts the Tauri app.
 
+mod app_lifecycle;
 pub mod commands;
+mod desktop_locale;
+#[cfg(target_os = "macos")]
+mod macos_appearance;
 pub mod models;
 pub mod services;
 pub mod utils;
@@ -44,241 +48,13 @@ use tauri::Manager;
 
 use services::bundled_assets::BundledAssets;
 
-/// Compile-time bundle of every PUBLIC install JSON the smart-install flow
-/// reads. Built here (the only place `docs/api/tools/install/` paths resolve
-/// against CARGO_MANIFEST_DIR) and registered with `services::bundled_assets`
-/// before the Tauri app starts. Internal-only assets (Mother Agent prompt,
-/// Quick-Action scripts) are bundled by `services::bundled_assets` itself
-/// from `src-tauri/assets/`.
-static BUNDLED: BundledAssets = BundledAssets {
-    install_index_json: include_str!("../../docs/api/tools/install/index.json"),
-    install_refs: &[
-        (
-            "cline",
-            include_str!("../../docs/api/tools/install/cline.json"),
-        ),
-        (
-            "clinedesktop",
-            include_str!("../../docs/api/tools/install/clinedesktop.json"),
-        ),
-        (
-            "antigravity",
-            include_str!("../../docs/api/tools/install/antigravity.json"),
-        ),
-        (
-            "antigravitydesktop",
-            include_str!("../../docs/api/tools/install/antigravitydesktop.json"),
-        ),
-        (
-            "minimaxcode",
-            include_str!("../../docs/api/tools/install/minimaxcode.json"),
-        ),
-        (
-            "minimaxdesktop",
-            include_str!("../../docs/api/tools/install/minimaxdesktop.json"),
-        ),
-        (
-            "qoder",
-            include_str!("../../docs/api/tools/install/qoder.json"),
-        ),
-        (
-            "qodercn",
-            include_str!("../../docs/api/tools/install/qodercn.json"),
-        ),
-        (
-            "qwenworkcn",
-            include_str!("../../docs/api/tools/install/qwenworkcn.json"),
-        ),
-        (
-            "dumate",
-            include_str!("../../docs/api/tools/install/dumate.json"),
-        ),
-        (
-            "doubaowork",
-            include_str!("../../docs/api/tools/install/doubaowork.json"),
-        ),
-        (
-            "dola",
-            include_str!("../../docs/api/tools/install/dola.json"),
-        ),
-        (
-            "qwenwork",
-            include_str!("../../docs/api/tools/install/qwenwork.json"),
-        ),
-        (
-            "claudecode",
-            include_str!("../../docs/api/tools/install/claudecode.json"),
-        ),
-        (
-            "codex",
-            include_str!("../../docs/api/tools/install/codex.json"),
-        ),
-        (
-            "qwencode",
-            include_str!("../../docs/api/tools/install/qwencode.json"),
-        ),
-        (
-            "musecode",
-            include_str!("../../docs/api/tools/install/musecode.json"),
-        ),
-        (
-            "aider",
-            include_str!("../../docs/api/tools/install/aider.json"),
-        ),
-        ("pi", include_str!("../../docs/api/tools/install/pi.json")),
-        ("omp", include_str!("../../docs/api/tools/install/omp.json")),
-        (
-            "hermes",
-            include_str!("../../docs/api/tools/install/hermes.json"),
-        ),
-        (
-            "openclaw",
-            include_str!("../../docs/api/tools/install/openclaw.json"),
-        ),
-        (
-            "opencode",
-            include_str!("../../docs/api/tools/install/opencode.json"),
-        ),
-        (
-            "mimocode",
-            include_str!("../../docs/api/tools/install/mimocode.json"),
-        ),
-        (
-            "kilo",
-            include_str!("../../docs/api/tools/install/kilo.json"),
-        ),
-        (
-            "kimicode",
-            include_str!("../../docs/api/tools/install/kimicode.json"),
-        ),
-        (
-            "kimidesktop",
-            include_str!("../../docs/api/tools/install/kimidesktop.json"),
-        ),
-        (
-            "claudedesktop",
-            include_str!("../../docs/api/tools/install/claudedesktop.json"),
-        ),
-        (
-            "chatgptdesktop",
-            include_str!("../../docs/api/tools/install/chatgptdesktop.json"),
-        ),
-        (
-            "geminidesktop",
-            include_str!("../../docs/api/tools/install/geminidesktop.json"),
-        ),
-        (
-            "opencodedesktop",
-            include_str!("../../docs/api/tools/install/opencodedesktop.json"),
-        ),
-        (
-            "mimodesktop",
-            include_str!("../../docs/api/tools/install/mimodesktop.json"),
-        ),
-        (
-            "coffeecli",
-            include_str!("../../docs/api/tools/install/coffeecli.json"),
-        ),
-        (
-            "claudescience",
-            include_str!("../../docs/api/tools/install/claudescience.json"),
-        ),
-        (
-            "openscience",
-            include_str!("../../docs/api/tools/install/openscience.json"),
-        ),
-        (
-            "vscode",
-            include_str!("../../docs/api/tools/install/vscode.json"),
-        ),
-        (
-            "cursor",
-            include_str!("../../docs/api/tools/install/cursor.json"),
-        ),
-        (
-            "clashverge",
-            include_str!("../../docs/api/tools/install/clashverge.json"),
-        ),
-        (
-            "kirocrew",
-            include_str!("../../docs/api/tools/install/kirocrew.json"),
-        ),
-        (
-            "kirocli",
-            include_str!("../../docs/api/tools/install/kirocli.json"),
-        ),
-        (
-            "trae",
-            include_str!("../../docs/api/tools/install/trae.json"),
-        ),
-        (
-            "traecn",
-            include_str!("../../docs/api/tools/install/traecn.json"),
-        ),
-        (
-            "grok",
-            include_str!("../../docs/api/tools/install/grok.json"),
-        ),
-        (
-            "vibe-trading",
-            include_str!("../../docs/api/tools/install/vibe-trading.json"),
-        ),
-        (
-            "workbuddy",
-            include_str!("../../docs/api/tools/install/workbuddy.json"),
-        ),
-        (
-            "codearts",
-            include_str!("../../docs/api/tools/install/codearts.json"),
-        ),
-        (
-            "workbuddyai",
-            include_str!("../../docs/api/tools/install/workbuddyai.json"),
-        ),
-        (
-            "zcode",
-            include_str!("../../docs/api/tools/install/zcode.json"),
-        ),
-        (
-            "devin",
-            include_str!("../../docs/api/tools/install/devin.json"),
-        ),
-        (
-            "devincli",
-            include_str!("../../docs/api/tools/install/devincli.json"),
-        ),
-        (
-            "opendesign",
-            include_str!("../../docs/api/tools/install/opendesign.json"),
-        ),
-        (
-            "kilodesktop",
-            include_str!("../../docs/api/tools/install/kilodesktop.json"),
-        ),
-        (
-            "copilot",
-            include_str!("../../docs/api/tools/install/copilot.json"),
-        ),
-        (
-            "copilotdesktop",
-            include_str!("../../docs/api/tools/install/copilotdesktop.json"),
-        ),
-        ("dsh", include_str!("../../docs/api/tools/install/dsh.json")),
-        (
-            "grokbot",
-            include_str!("../../docs/api/tools/install/grokbot.json"),
-        ),
-        (
-            "manus",
-            include_str!("../../docs/api/tools/install/manus.json"),
-        ),
-        ("cue", include_str!("../../docs/api/tools/install/cue.json")),
-        (
-            "muse",
-            include_str!("../../docs/api/tools/install/muse.json"),
-        ),
-    ],
-};
+// Compile-time bundle of every PUBLIC install JSON the smart-install flow
+// reads. Built here (the only place `docs/api/tools/install/` paths resolve
+// against CARGO_MANIFEST_DIR) and registered with `services::bundled_assets`
+// before the Tauri app starts. Internal-only assets (Mother Agent prompt,
+// Quick-Action scripts) are bundled by `services::bundled_assets` itself
+// from `src-tauri/assets/`.
+include!(concat!(env!("OUT_DIR"), "/install_bundle.rs"));
 
 /// Managed state for tray locale
 pub struct TrayState {
@@ -304,63 +80,24 @@ fn load_tray_icon() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba.into_raw(), width, height)
 }
 
-/// Get localized tray string
-fn tray_t(locale: &str, key: &str) -> String {
-    match (locale, key) {
-        // English
-        ("en", "show") => "Show EchoBird".into(),
-        ("en", "quit") => "Quit".into(),
-        // Simplified Chinese
-        ("zh-Hans", "show") => "显示 EchoBird".into(),
-        ("zh-Hans", "quit") => "退出".into(),
-        // Fallback to English
-        (_, key) => tray_t("en", key),
-    }
-}
-
-/// Localized labels for the macOS application menu. Only the user-facing custom
-/// items need this — predefined items (Quit, Copy, Paste, …) are localized by
-/// the OS automatically. Mirrors [`tray_t`]: English + Simplified Chinese, with
-/// every other locale falling back to English.
-#[allow(dead_code)] // only reachable from install_macos_menu (macOS-only call site)
-fn menu_t(locale: &str, key: &str) -> String {
-    match (locale, key) {
-        ("zh-Hans", "settings") => "设置…".into(),
-        ("zh-Hans", "feedback") => "问题反馈".into(),
-        ("zh-Hans", "edit") => "编辑".into(),
-        ("zh-Hans", "view") => "视图".into(),
-        ("zh-Hans", "window") => "窗口".into(),
-        ("zh-Hans", "help") => "帮助".into(),
-        ("en", "settings") => "Settings…".into(),
-        ("en", "feedback") => "Feedback".into(),
-        ("en", "edit") => "Edit".into(),
-        ("en", "view") => "View".into(),
-        ("en", "window") => "Window".into(),
-        ("en", "help") => "Help".into(),
-        // Fallback to English
-        (_, key) => menu_t("en", key),
-    }
-}
-
 /// Build and install EchoBird's macOS application menu (the screen-top menu bar).
 ///
 /// Tauri auto-creates a default menu on macOS, but it has no Settings entry, so
-/// we replace it with an equivalent complete menu that adds **Settings… (⌘,)**
-/// and **Feedback**. Every standard shortcut stays bound — ⌘W close, ⌘M
+/// we replace it with an equivalent menu that adds **Settings… (⌘,)**.
+/// Every standard shortcut stays bound — ⌘W close, ⌘M
 /// minimize, ⌘Q quit, ⌘H hide, ⌘X/⌘C/⌘V/⌘A edit, ⌃⌘F fullscreen — and the
 /// window items route through the same `CloseRequested`/lifecycle paths as the
 /// in-window controls (so ⌘W honors the close-to-tray setting just like the X
 /// button). Called on macOS only: Windows/Linux render menus inside the window,
 /// which would clash with the custom frameless title bar.
-#[allow(dead_code)] // call site is gated to macOS; kept un-cfg'd so it type-checks everywhere
-fn install_macos_menu(app: &tauri::App, locale: &str) -> tauri::Result<()> {
+#[cfg(target_os = "macos")]
+fn install_macos_menu(app: &tauri::AppHandle, locale: &str) -> tauri::Result<()> {
     use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 
-    let settings_item = MenuItemBuilder::with_id("menu-open-settings", menu_t(locale, "settings"))
+    let [settings, edit, view, window] = desktop_locale::desktop_labels(locale).mac_menu;
+    let settings_item = MenuItemBuilder::with_id("menu-open-settings", settings)
         .accelerator("CmdOrCtrl+,")
         .build(app)?;
-    let feedback_item =
-        MenuItemBuilder::with_id("menu-open-feedback", menu_t(locale, "feedback")).build(app)?;
 
     // App menu — macOS uses the app name as the title automatically.
     let app_menu = SubmenuBuilder::new(app, "EchoBird")
@@ -377,7 +114,7 @@ fn install_macos_menu(app: &tauri::App, locale: &str) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::quit(app, None)?)
         .build()?;
 
-    let edit_menu = SubmenuBuilder::new(app, menu_t(locale, "edit"))
+    let edit_menu = SubmenuBuilder::new(app, edit)
         .item(&PredefinedMenuItem::undo(app, None)?)
         .item(&PredefinedMenuItem::redo(app, None)?)
         .separator()
@@ -387,19 +124,15 @@ fn install_macos_menu(app: &tauri::App, locale: &str) -> tauri::Result<()> {
         .item(&PredefinedMenuItem::select_all(app, None)?)
         .build()?;
 
-    let view_menu = SubmenuBuilder::new(app, menu_t(locale, "view"))
+    let view_menu = SubmenuBuilder::new(app, view)
         .item(&PredefinedMenuItem::fullscreen(app, None)?)
         .build()?;
 
-    let window_menu = SubmenuBuilder::new(app, menu_t(locale, "window"))
+    let window_menu = SubmenuBuilder::new(app, window)
         .item(&PredefinedMenuItem::minimize(app, None)?)
         .item(&PredefinedMenuItem::maximize(app, None)?)
         .separator()
         .item(&PredefinedMenuItem::close_window(app, None)?)
-        .build()?;
-
-    let help_menu = SubmenuBuilder::new(app, menu_t(locale, "help"))
-        .item(&feedback_item)
         .build()?;
 
     let menu = MenuBuilder::new(app)
@@ -407,28 +140,18 @@ fn install_macos_menu(app: &tauri::App, locale: &str) -> tauri::Result<()> {
         .item(&edit_menu)
         .item(&view_menu)
         .item(&window_menu)
-        .item(&help_menu)
         .build()?;
 
     app.set_menu(menu)?;
     Ok(())
 }
 
-/// Handle clicks on the macOS application-menu items by forwarding them to the
-/// frontend, which opens the same Settings dialog / Feedback page as the
-/// in-window buttons. Kept as a free function (not an inline closure) so it
-/// type-checks on every platform even though it is only registered on macOS.
-#[allow(dead_code)] // registered only under #[cfg(target_os = "macos")]
+/// Open the same Settings dialog as the sidebar when the macOS menu is used.
+#[cfg(target_os = "macos")]
 fn handle_app_menu_event(app_handle: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     use tauri::Emitter;
-    match event.id().as_ref() {
-        "menu-open-settings" => {
-            let _ = app_handle.emit("menu-open-settings", ());
-        }
-        "menu-open-feedback" => {
-            let _ = app_handle.emit("menu-open-feedback", ());
-        }
-        _ => {}
+    if event.id().as_ref() == "menu-open-settings" {
+        let _ = app_handle.emit("menu-open-settings", ());
     }
 }
 
@@ -444,15 +167,16 @@ pub fn rebuild_tray_menu(app: &tauri::AppHandle) {
     };
 
     // Build menu items
+    let labels = desktop_locale::desktop_labels(&locale);
     let app_name = "EchoBird";
     let brand_item = MenuItemBuilder::with_id("brand", app_name)
         .enabled(false)
         .build(app)
         .unwrap();
-    let show_item = MenuItemBuilder::with_id("show", tray_t(&locale, "show"))
+    let show_item = MenuItemBuilder::with_id("show", labels.show)
         .build(app)
         .unwrap();
-    let quit_item = MenuItemBuilder::with_id("quit", tray_t(&locale, "quit"))
+    let quit_item = MenuItemBuilder::with_id("quit", labels.quit)
         .build(app)
         .unwrap();
 
@@ -474,6 +198,11 @@ pub fn rebuild_tray_menu(app: &tauri::AppHandle) {
 
     // Update tooltip
     let _ = tray.set_tooltip(Some(app_name));
+
+    #[cfg(target_os = "macos")]
+    if let Err(error) = install_macos_menu(app, &locale) {
+        log::warn!("[Menu] Could not update menu locale: {error}");
+    }
 
     log::info!("[Tray] Menu rebuilt: locale={}", locale);
 }
@@ -610,10 +339,10 @@ fn initial_window_state(
 ) -> WindowStateRecord {
     // Leave room around a first-run window, including native macOS decorations.
     // Sizes in tauri.conf.json are logical; work areas and saved state are physical.
-    let width = (1400.0 * scale_factor)
+    let width = (1150.0 * scale_factor)
         .min(f64::from(area.size.width) * 0.9)
         .max((960.0 * scale_factor).min(f64::from(area.size.width))) as u32;
-    let height = (900.0 * scale_factor)
+    let height = (790.0 * scale_factor)
         .min(f64::from(area.size.height) * 0.9)
         .max((600.0 * scale_factor).min(f64::from(area.size.height))) as u32;
     fit_window_state_to_work_area(
@@ -772,8 +501,14 @@ fn kill_stale_llama_server() {
 /// tray icon PNG, registers the bundled public install-asset table, then
 /// starts the Tauri app. The tray icon bytes are cached in a [`OnceLock`]
 /// so [`rebuild_tray_menu`] can repaint the tray after locale changes.
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Gemini thought signatures (shared gateway crate) are cached where EchoBird always kept them.
+    if let Some(home) = dirs::home_dir() {
+        echo_gateway::signatures::configure(echo_gateway::signatures::Store {
+            directory: home.join(".echobird/cache/code-assist-signatures"),
+            write: services::native_account_files::write,
+        });
+    }
     // Hydrate the process PATH from the Windows registry (HKLM + HKCU
     // `Path`) before anything resolves executables — the Windows analog of
     // the Unix login-shell PATH sourcing in `utils::platform::shell_command_path`.
@@ -819,6 +554,14 @@ pub fn run() {
             // every agent CLI EchoBird launches — uses it.
             services::network_proxy::apply_persisted();
 
+            let statistics_settings = settings_commands::get_settings();
+            services::developer_preview::configure(
+                app.handle(),
+                statistics_settings.developer_mode_enabled(),
+            );
+            services::smart_router::statistics::configure(
+                statistics_settings.statistics_recording_enabled(),
+            );
             // Clean up orphaned llama-server from a previous EchoBird session.
             kill_stale_llama_server();
             log::info!("[Setup] Cleaned up any leftover llama-server processes");
@@ -846,19 +589,10 @@ pub fn run() {
             }
 
             // Enable file logging in all builds for diagnostics.
-            //
-            // Rotation tuned for the Feedback page's "copy last 30 lines"
-            // button: the default rotation strategy can flip the file
-            // mid-session and orphan the head of the user's window in a
-            // sibling file. We bump max_file_size to 4 MB so a normal
-            // session stays in one file, and switch to KeepAll so any
-            // rotated files stay readable by read_log_tail's
-            // multi-file walker.
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .level(log::LevelFilter::Info)
                     .max_file_size(4 * 1024 * 1024)
-                    .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepAll)
                     .targets([
                         // Log to file
                         tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
@@ -884,9 +618,11 @@ pub fn run() {
             // bypasses the WebView's clipboard-read permission prompt.
             app.handle()
                 .plugin(tauri_plugin_clipboard_manager::init())?;
+            app.handle()
+                .plugin(tauri_plugin_global_shortcut::Builder::new().build())?;
+            services::voice_input::init(app.handle());
 
-            // Register dialog plugin (native file pickers, used by the
-            // "我的AI项目" Add dialog for icon / launcher / models.json paths)
+            // Register native file pickers.
             app.handle().plugin(tauri_plugin_dialog::init())?;
 
             // Register autostart plugin (launch at login). Initialized with a
@@ -906,14 +642,14 @@ pub fn run() {
                 .locale
                 .unwrap_or_else(|| "en".to_string());
 
+            let labels = desktop_locale::desktop_labels(&user_locale);
+
             // Build initial tray menu with user's locale
             let brand_item = MenuItemBuilder::with_id("brand", "EchoBird")
                 .enabled(false)
                 .build(app)?;
-            let show_item =
-                MenuItemBuilder::with_id("show", tray_t(&user_locale, "show")).build(app)?;
-            let quit_item =
-                MenuItemBuilder::with_id("quit", tray_t(&user_locale, "quit")).build(app)?;
+            let show_item = MenuItemBuilder::with_id("show", labels.show).build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", labels.quit).build(app)?;
             let tray_menu = MenuBuilder::new(app)
                 .item(&brand_item)
                 .separator()
@@ -941,6 +677,23 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
+                    match &event {
+                        tauri::tray::TrayIconEvent::Enter { rect, .. } => {
+                            services::tray_usage::enter(tray.app_handle(), *rect);
+                        }
+                        #[cfg(windows)]
+                        tauri::tray::TrayIconEvent::Move { rect, .. } => {
+                            services::tray_usage::pointer_moved(tray.app_handle(), *rect);
+                        }
+                        tauri::tray::TrayIconEvent::Leave { .. } => {
+                            services::tray_usage::leave(tray.app_handle());
+                        }
+                        tauri::tray::TrayIconEvent::Click { .. }
+                        | tauri::tray::TrayIconEvent::DoubleClick { .. } => {
+                            services::tray_usage::dismiss(tray.app_handle());
+                        }
+                        _ => {}
+                    }
                     // Left click: toggle window visibility (only on button release)
                     if let tauri::tray::TrayIconEvent::Click {
                         button: tauri::tray::MouseButton::Left,
@@ -971,17 +724,14 @@ pub fn run() {
             // the custom frameless title bar, so they are left untouched.
             #[cfg(target_os = "macos")]
             {
+                macos_appearance::install(app);
                 let menu_locale = settings_commands::get_settings()
                     .locale
                     .unwrap_or_else(|| "en".to_string());
-                if let Err(e) = install_macos_menu(app, &menu_locale) {
+                if let Err(e) = install_macos_menu(app.handle(), &menu_locale) {
                     log::warn!("[macOS] Failed to install application menu: {e}");
                 }
 
-                // Route app-menu clicks to the frontend, which opens the same
-                // Settings dialog / Feedback page as the in-window buttons. Tray
-                // menu ids ("show"/"quit") are handled by the tray's own handler
-                // and fall through here.
                 app.on_menu_event(handle_app_menu_event);
             }
 
@@ -1028,9 +778,8 @@ pub fn run() {
                 }
             }
 
-            // Note: Window close interception is now handled in the frontend (App.tsx)
-            // using getCurrentWindow().onCloseRequested() API, which is the recommended
-            // approach in Tauri 2.0 for cross-platform compatibility.
+            // app_lifecycle owns native close policy and requests the existing
+            // frontend close dialog when confirmation is required.
 
             // Restore previous window size + position (saved at ~/.echobird/window-state.json).
             // Manual because the tauri-plugin-window-state plugin intercepts
@@ -1112,343 +861,375 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            mod_stub::app_ready,
-            window_visibility::get_main_window_visibility,
-            window_visibility::hide_main_window,
-            mod_stub::read_log_tail,
-            tool_commands::scan_tools,
-            tool_commands::list_antigravity_accounts,
-            tool_commands::start_antigravity_login,
-            tool_commands::poll_antigravity_login,
-            tool_commands::cancel_antigravity_login,
-            tool_commands::switch_antigravity_account,
-            tool_commands::delete_antigravity_account,
-            tool_commands::refresh_antigravity_account,
-            tool_commands::apply_model_to_tool,
-            tool_commands::restore_tool_to_official,
-            tool_commands::list_claude_code_accounts,
-            tool_commands::start_claude_code_login,
-            tool_commands::complete_claude_code_login,
-            tool_commands::cancel_claude_code_login,
-            tool_commands::switch_claude_code_account,
-            tool_commands::refresh_claude_code_account_quota,
-            tool_commands::delete_claude_code_account,
-            tool_commands::list_deepseek_accounts,
-            tool_commands::start_deepseek_login,
-            tool_commands::poll_deepseek_login,
-            tool_commands::cancel_deepseek_login,
-            tool_commands::switch_deepseek_account,
-            tool_commands::refresh_deepseek_account_quota,
-            tool_commands::delete_deepseek_account,
-            tool_commands::list_grok_bot_accounts,
-            tool_commands::start_grok_bot_login,
-            tool_commands::poll_grok_bot_login,
-            tool_commands::cancel_grok_bot_login,
-            tool_commands::switch_grok_bot_account,
-            tool_commands::delete_grok_bot_account,
-            tool_commands::refresh_grok_bot_account,
-            tool_commands::list_cursor_accounts,
-            tool_commands::start_cursor_login,
-            tool_commands::poll_cursor_login,
-            tool_commands::cancel_cursor_login,
-            tool_commands::switch_cursor_account,
-            tool_commands::delete_cursor_account,
-            tool_commands::refresh_cursor_account,
-            tool_commands::start_grok_login,
-            tool_commands::poll_grok_login,
-            tool_commands::cancel_grok_login,
-            tool_commands::list_grok_accounts,
-            tool_commands::switch_grok_account,
-            tool_commands::delete_grok_account,
-            tool_commands::refresh_grok_account,
-            cline_account_commands::list_cline_accounts,
-            cline_account_commands::start_cline_login,
-            cline_account_commands::poll_cline_login,
-            cline_account_commands::cancel_cline_login,
-            cline_account_commands::switch_cline_account,
-            cline_account_commands::delete_cline_account,
-            cline_account_commands::refresh_cline_account,
-            tool_commands::list_claude_desktop_accounts,
-            tool_commands::start_claude_desktop_login,
-            tool_commands::poll_claude_desktop_login,
-            tool_commands::cancel_claude_desktop_login,
-            tool_commands::switch_claude_desktop_account,
-            tool_commands::refresh_claude_desktop_account,
-            tool_commands::delete_claude_desktop_account,
-            tool_commands::list_manus_accounts,
-            tool_commands::start_manus_login,
-            tool_commands::poll_manus_login,
-            tool_commands::cancel_manus_login,
-            tool_commands::switch_manus_account,
-            tool_commands::refresh_manus_account,
-            tool_commands::delete_manus_account,
-            tool_commands::list_cue_accounts,
-            tool_commands::start_cue_login,
-            tool_commands::poll_cue_login,
-            tool_commands::cancel_cue_login,
-            tool_commands::switch_cue_account,
-            tool_commands::refresh_cue_account,
-            tool_commands::delete_cue_account,
-            tool_commands::list_workbuddy_accounts,
-            tool_commands::list_kiro_accounts,
-            tool_commands::start_kiro_login,
-            tool_commands::poll_kiro_login,
-            tool_commands::cancel_kiro_login,
-            tool_commands::switch_kiro_account,
-            tool_commands::refresh_kiro_account_quota,
-            tool_commands::delete_kiro_account,
-            tool_commands::list_trae_accounts,
-            tool_commands::start_trae_login,
-            tool_commands::poll_trae_login,
-            tool_commands::cancel_trae_login,
-            tool_commands::switch_trae_account,
-            tool_commands::refresh_trae_account_quota,
-            tool_commands::claim_trae_daily_credits,
-            tool_commands::delete_trae_account,
-            tool_commands::list_zcode_accounts,
-            commands::kimi_account_commands::list_kimi_accounts,
-            commands::codearts_account_commands::list_codearts_accounts,
-            commands::codearts_account_commands::list_saved_codearts_accounts,
-            commands::codearts_account_commands::start_codearts_login,
-            commands::codearts_account_commands::poll_codearts_login,
-            commands::codearts_account_commands::cancel_codearts_login,
-            commands::codearts_account_commands::refresh_codearts_account,
-            commands::codearts_account_commands::switch_codearts_account,
-            commands::codearts_account_commands::delete_codearts_account,
-            commands::codearts_account_commands::claim_codearts_credits,
-            commands::kimi_account_commands::start_kimi_login,
-            commands::kimi_account_commands::poll_kimi_login,
-            commands::kimi_account_commands::cancel_kimi_login,
-            commands::kimi_account_commands::refresh_kimi_account,
-            commands::kimi_account_commands::switch_kimi_account,
-            commands::kimi_account_commands::delete_kimi_account,
-            tool_commands::list_devin_accounts,
-            tool_commands::start_devin_login,
-            tool_commands::poll_devin_login,
-            tool_commands::cancel_devin_login,
-            tool_commands::switch_devin_account,
-            tool_commands::refresh_devin_account,
-            tool_commands::delete_devin_account,
-            tool_commands::list_opendesign_accounts,
-            tool_commands::start_opendesign_login,
-            tool_commands::poll_opendesign_login,
-            tool_commands::cancel_opendesign_login,
-            tool_commands::switch_opendesign_account,
-            tool_commands::refresh_opendesign_account,
-            tool_commands::delete_opendesign_account,
-            tool_commands::start_zcode_login,
-            tool_commands::poll_zcode_login,
-            tool_commands::cancel_zcode_login,
-            tool_commands::switch_zcode_account,
-            tool_commands::refresh_zcode_account_quota,
-            tool_commands::delete_zcode_account,
-            tool_commands::start_workbuddy_login,
-            tool_commands::poll_workbuddy_login,
-            tool_commands::cancel_workbuddy_login,
-            tool_commands::switch_workbuddy_account,
-            tool_commands::refresh_workbuddy_account_quota,
-            tool_commands::claim_workbuddy_daily_credits,
-            tool_commands::delete_workbuddy_account,
-            tool_commands::list_codex_accounts,
-            tool_commands::capture_current_codex_account,
-            tool_commands::add_codex_account_via_oauth,
-            tool_commands::start_codex_login,
-            tool_commands::cancel_codex_login,
-            tool_commands::switch_codex_account,
-            tool_commands::refresh_codex_account_quota,
-            tool_commands::delete_codex_account,
-            tool_commands::launch_game,
-            tool_commands::apply_user_project_model,
-            tool_commands::launch_user_project,
-            tool_commands::seed_builtin_to_user_dir,
-            tool_commands::open_folder,
-            tool_commands::open_tool_paths_config,
-            model_commands::get_models,
-            model_commands::fetch_upstream_model_catalog,
-            model_commands::get_cached_upstream_model_catalog,
-            account_proxy_commands::list_proxy_accounts,
-            account_proxy_commands::get_account_proxy_models,
-            minimax_account_commands::list_minimax_accounts,
-            minimax_account_commands::start_minimax_login,
-            minimax_account_commands::poll_minimax_login,
-            minimax_account_commands::cancel_minimax_login,
-            minimax_account_commands::delete_minimax_account,
-            minimax_account_commands::refresh_minimax_account,
-            minimax_account_commands::claim_minimax_daily_credits,
-            native_account_commands::switch_minimax_account,
-            native_account_commands::switch_qoder_account,
-            qoder_account_commands::list_qoder_accounts,
-            qoder_account_commands::start_qoder_login,
-            qoder_account_commands::poll_qoder_login,
-            qoder_account_commands::cancel_qoder_login,
-            qoder_account_commands::refresh_qoder_account_quota,
-            qoder_account_commands::claim_qoder_daily_credits,
-            qoder_account_commands::delete_qoder_account,
-            qwenwork_account_commands::list_qwenwork_accounts,
-            dumate_account_commands::list_dumate_accounts,
-            doubao_account_commands::list_doubao_accounts,
-            doubao_account_commands::start_doubao_login,
-            doubao_account_commands::poll_doubao_login,
-            doubao_account_commands::cancel_doubao_login,
-            doubao_account_commands::refresh_doubao_account_quota,
-            doubao_account_commands::claim_doubao_daily_credits,
-            doubao_account_commands::delete_doubao_account,
-            doubao_account_commands::switch_doubao_account,
-            dumate_account_commands::start_dumate_login,
-            dumate_account_commands::poll_dumate_login,
-            dumate_account_commands::cancel_dumate_login,
-            dumate_account_commands::refresh_dumate_account_quota,
-            dumate_account_commands::claim_dumate_daily_credits,
-            dumate_account_commands::delete_dumate_account,
-            dumate_account_commands::switch_dumate_account,
-            qwenwork_account_commands::start_qwenwork_login,
-            qwenwork_account_commands::poll_qwenwork_login,
-            qwenwork_account_commands::cancel_qwenwork_login,
-            qwenwork_account_commands::refresh_qwenwork_account_quota,
-            qwenwork_account_commands::delete_qwenwork_account,
-            qwenwork_account_commands::switch_qwenwork_account,
-            kilo_account_commands::list_kilo_accounts,
-            kilo_account_commands::start_kilo_login,
-            kilo_account_commands::poll_kilo_login,
-            kilo_account_commands::cancel_kilo_login,
-            kilo_account_commands::switch_kilo_account,
-            kilo_account_commands::refresh_kilo_account,
-            kilo_account_commands::delete_kilo_account,
-            kilo_account_commands::capture_kilo_account,
-            copilot_account_commands::list_copilot_accounts,
-            copilot_account_commands::import_copilot_accounts,
-            copilot_account_commands::start_copilot_login,
-            copilot_account_commands::poll_copilot_login,
-            copilot_account_commands::cancel_copilot_login,
-            copilot_account_commands::switch_copilot_account,
-            copilot_account_commands::refresh_copilot_account,
-            copilot_account_commands::delete_copilot_account,
-            model_commands::add_model,
-            model_commands::delete_model,
-            model_commands::update_model,
-            model_commands::reorder_models,
-            model_commands::test_model,
-            model_commands::ping_model,
-            model_commands::finish_connection_test_batch,
-            model_commands::is_key_destroyed,
-            model_commands::query_model_usage,
-            model_commands::save_volc_aksk,
-            model_commands::has_volc_aksk,
-            model_commands::clear_volc_aksk,
-            model_commands::get_volc_aksk,
-            model_commands::get_zhipu_team_access,
-            model_commands::save_zhipu_team_access,
-            smart_router_commands::get_smart_router_config,
-            smart_router_commands::list_smart_routers,
-            smart_router_commands::get_smart_router_settings,
-            smart_router_commands::get_smart_router_available_port,
-            smart_router_commands::save_smart_router,
-            smart_router_commands::delete_smart_router,
-            smart_router_commands::set_smart_router_group_enabled,
-            smart_router_commands::set_smart_router_enabled,
-            smart_router_commands::set_smart_router_candidate_enabled,
-            smart_router_commands::get_smart_router_activity,
-            smart_router_commands::get_smart_router_candidates,
-            smart_router_commands::remove_smart_router_candidate,
-            smart_router_commands::set_smart_router_candidates,
-            smart_router_commands::test_smart_router_candidate,
-            smart_router_commands::cancel_smart_router_probe,
-            process_commands::start_tool,
-            process_commands::start_llm_server,
-            process_commands::stop_llm_server,
-            process_commands::get_llm_server_info,
-            process_commands::get_llm_server_logs,
-            process_commands::get_llm_default_command,
-            process_commands::get_llm_custom_command,
-            process_commands::set_llm_custom_command,
-            process_commands::clear_llm_custom_command,
-            process_commands::download_and_install_update,
-            process_commands::get_models_dirs,
-            process_commands::get_download_dir,
-            process_commands::scan_gguf_files,
-            process_commands::scan_hf_models,
-            process_commands::add_models_dir,
-            process_commands::remove_models_dir,
-            process_commands::detect_gpu,
-            process_commands::get_gpu_info,
-            process_commands::set_download_dir,
-            process_commands::get_store_models,
-            process_commands::get_model_directory,
-            process_commands::get_free_model_directory,
-            process_commands::get_cached_free_model_directory,
-            process_commands::download_model,
-            process_commands::pause_download,
-            process_commands::cancel_download,
-            process_commands::get_system_info,
-            process_commands::get_local_engine_status,
-            process_commands::install_local_engine,
-            process_commands::list_engine_release_options,
-            settings_commands::get_settings,
-            settings_commands::save_settings,
-            settings_commands::get_my_projects,
-            settings_commands::save_my_projects,
-            ssh_commands::ssh_test_connection,
-            ssh_commands::load_ssh_servers,
-            ssh_commands::save_ssh_server,
-            ssh_commands::remove_ssh_server,
-            secret_commands::decrypt_secret,
-            secret_commands::encrypt_secret,
-            agent_commands::agent_send_message,
-            agent_commands::agent_abort,
-            agent_commands::agent_reset,
-            agent_commands::agent_reset_conversation_context,
-            parasite_commands::parasite_list_installed,
-            parasite_commands::parasite_send_message,
-            parasite_commands::parasite_abort,
-            parasite_commands::parasite_reset,
-            bundled_commands::get_mother_hints,
-            bundled_commands::get_install_index,
-            ai_career_commands::ai_career_family_history,
-            ai_career_commands::ai_career_heatmap,
-            ai_career_commands::ai_career_token_bytes,
-            ai_career_commands::ai_career_daily_tokens,
-            ai_career_commands::reveal_ai_career_session_file,
-            pulse_commands::pulse_save,
-            pulse_commands::pulse_load_all,
-            settings_commands::set_avatar,
-            settings_commands::get_avatar,
-        ])
+        .invoke_handler(services::developer_preview::guard(
+            tauri::generate_handler![
+                services::builtin_apps::acquire_builtin_app,
+                commands::builtin_tool_commands::launch_game,
+                commands::commandcode_account_commands::list_commandcode_accounts,
+                commands::commandcode_account_commands::start_commandcode_login,
+                commands::commandcode_account_commands::poll_commandcode_login,
+                commands::commandcode_account_commands::cancel_commandcode_login,
+                commands::commandcode_account_commands::refresh_commandcode_account,
+                commands::commandcode_account_commands::switch_commandcode_account,
+                commands::commandcode_account_commands::delete_commandcode_account,
+                mod_stub::app_ready,
+                window_visibility::get_main_window_visibility,
+                window_visibility::hide_main_window,
+                tool_commands::scan_tools,
+                tool_commands::list_system_applications,
+                tool_commands::get_system_application_icon,
+                tool_commands::get_system_application_details,
+                tool_commands::get_tool_configuration_paths,
+                tool_commands::launch_system_application,
+                tool_commands::list_antigravity_accounts,
+                tool_commands::start_antigravity_login,
+                tool_commands::poll_antigravity_login,
+                tool_commands::cancel_antigravity_login,
+                tool_commands::switch_antigravity_account,
+                tool_commands::delete_antigravity_account,
+                tool_commands::refresh_antigravity_account,
+                tool_commands::apply_model_to_tool,
+                tool_commands::restore_tool_to_official,
+                tool_commands::list_claude_code_accounts,
+                tool_commands::start_claude_code_login,
+                tool_commands::complete_claude_code_login,
+                tool_commands::cancel_claude_code_login,
+                tool_commands::switch_claude_code_account,
+                tool_commands::refresh_claude_code_account_quota,
+                tool_commands::warm_up_claude_code_account,
+                tool_commands::delete_claude_code_account,
+                tool_commands::list_deepseek_accounts,
+                tool_commands::start_deepseek_login,
+                tool_commands::poll_deepseek_login,
+                tool_commands::cancel_deepseek_login,
+                tool_commands::switch_deepseek_account,
+                tool_commands::refresh_deepseek_account_quota,
+                tool_commands::delete_deepseek_account,
+                tool_commands::list_grok_bot_accounts,
+                tool_commands::start_grok_bot_login,
+                tool_commands::poll_grok_bot_login,
+                tool_commands::cancel_grok_bot_login,
+                tool_commands::switch_grok_bot_account,
+                tool_commands::delete_grok_bot_account,
+                tool_commands::refresh_grok_bot_account,
+                tool_commands::list_cursor_accounts,
+                tool_commands::start_cursor_login,
+                tool_commands::poll_cursor_login,
+                tool_commands::cancel_cursor_login,
+                tool_commands::switch_cursor_account,
+                tool_commands::delete_cursor_account,
+                tool_commands::refresh_cursor_account,
+                tool_commands::start_grok_login,
+                tool_commands::poll_grok_login,
+                tool_commands::cancel_grok_login,
+                tool_commands::list_grok_accounts,
+                tool_commands::switch_grok_account,
+                tool_commands::delete_grok_account,
+                tool_commands::refresh_grok_account,
+                cline_account_commands::list_cline_accounts,
+                cline_account_commands::start_cline_login,
+                cline_account_commands::poll_cline_login,
+                cline_account_commands::cancel_cline_login,
+                cline_account_commands::switch_cline_account,
+                cline_account_commands::delete_cline_account,
+                cline_account_commands::refresh_cline_account,
+                tool_commands::list_claude_desktop_accounts,
+                tool_commands::start_claude_desktop_login,
+                tool_commands::reset_claude_desktop_login,
+                tool_commands::poll_claude_desktop_login,
+                tool_commands::cancel_claude_desktop_login,
+                tool_commands::switch_claude_desktop_account,
+                tool_commands::refresh_claude_desktop_account,
+                tool_commands::warm_up_claude_desktop_account,
+                tool_commands::delete_claude_desktop_account,
+                tool_commands::list_manus_accounts,
+                tool_commands::start_manus_login,
+                tool_commands::poll_manus_login,
+                tool_commands::cancel_manus_login,
+                tool_commands::switch_manus_account,
+                tool_commands::refresh_manus_account,
+                tool_commands::delete_manus_account,
+                tool_commands::list_cue_accounts,
+                tool_commands::start_cue_login,
+                tool_commands::poll_cue_login,
+                tool_commands::cancel_cue_login,
+                tool_commands::switch_cue_account,
+                tool_commands::refresh_cue_account,
+                tool_commands::delete_cue_account,
+                tool_commands::list_workbuddy_accounts,
+                tool_commands::list_kiro_accounts,
+                tool_commands::start_kiro_login,
+                tool_commands::poll_kiro_login,
+                tool_commands::cancel_kiro_login,
+                tool_commands::switch_kiro_account,
+                tool_commands::refresh_kiro_account_quota,
+                tool_commands::delete_kiro_account,
+                tool_commands::list_trae_accounts,
+                tool_commands::start_trae_login,
+                tool_commands::poll_trae_login,
+                tool_commands::cancel_trae_login,
+                tool_commands::switch_trae_account,
+                tool_commands::refresh_trae_account_quota,
+                tool_commands::claim_trae_daily_credits,
+                tool_commands::delete_trae_account,
+                tool_commands::list_zcode_accounts,
+                commands::kimi_account_commands::list_kimi_accounts,
+                commands::codearts_account_commands::list_codearts_accounts,
+                commands::codearts_account_commands::list_saved_codearts_accounts,
+                commands::codearts_account_commands::start_codearts_login,
+                commands::codearts_account_commands::poll_codearts_login,
+                commands::codearts_account_commands::cancel_codearts_login,
+                commands::codearts_account_commands::refresh_codearts_account,
+                commands::codearts_account_commands::switch_codearts_account,
+                commands::codearts_account_commands::delete_codearts_account,
+                commands::codearts_account_commands::claim_codearts_credits,
+                commands::kimi_account_commands::start_kimi_login,
+                commands::kimi_account_commands::poll_kimi_login,
+                commands::kimi_account_commands::cancel_kimi_login,
+                commands::kimi_account_commands::refresh_kimi_account,
+                commands::kimi_account_commands::switch_kimi_account,
+                commands::kimi_account_commands::delete_kimi_account,
+                tool_commands::list_devin_accounts,
+                tool_commands::start_devin_login,
+                tool_commands::poll_devin_login,
+                tool_commands::cancel_devin_login,
+                tool_commands::switch_devin_account,
+                tool_commands::refresh_devin_account,
+                tool_commands::delete_devin_account,
+                tool_commands::list_opendesign_accounts,
+                tool_commands::start_opendesign_login,
+                tool_commands::poll_opendesign_login,
+                tool_commands::cancel_opendesign_login,
+                tool_commands::switch_opendesign_account,
+                tool_commands::refresh_opendesign_account,
+                tool_commands::delete_opendesign_account,
+                tool_commands::start_zcode_login,
+                tool_commands::poll_zcode_login,
+                tool_commands::cancel_zcode_login,
+                tool_commands::switch_zcode_account,
+                tool_commands::refresh_zcode_account_quota,
+                tool_commands::delete_zcode_account,
+                tool_commands::start_workbuddy_login,
+                tool_commands::poll_workbuddy_login,
+                tool_commands::cancel_workbuddy_login,
+                tool_commands::switch_workbuddy_account,
+                tool_commands::refresh_workbuddy_account_quota,
+                tool_commands::claim_workbuddy_daily_credits,
+                tool_commands::delete_workbuddy_account,
+                tool_commands::list_codex_accounts,
+                tool_commands::capture_current_codex_account,
+                tool_commands::add_codex_account_via_oauth,
+                tool_commands::start_codex_login,
+                tool_commands::cancel_codex_login,
+                tool_commands::switch_codex_account,
+                tool_commands::refresh_codex_account_quota,
+                tool_commands::delete_codex_account,
+                tool_commands::open_folder,
+                tool_commands::list_app_library,
+                tool_commands::copy_app_library_entry,
+                tool_commands::remove_app_library_entry,
+                tool_commands::toggle_app_library_entry,
+                tool_commands::add_app_library_mcp,
+                tool_commands::open_tool_paths_config,
+                model_commands::get_models,
+                model_commands::auto_import,
+                model_commands::list_auto_import_accounts,
+                model_commands::create_config_backup,
+                model_commands::restore_config_backup,
+                model_commands::fetch_upstream_model_catalog,
+                model_commands::get_cached_upstream_model_catalog,
+                account_proxy_commands::list_proxy_accounts,
+                account_proxy_commands::get_account_proxy_models,
+                account_proxy_commands::get_account_speech_models,
+                minimax_account_commands::list_minimax_accounts,
+                minimax_account_commands::start_minimax_login,
+                minimax_account_commands::poll_minimax_login,
+                minimax_account_commands::cancel_minimax_login,
+                minimax_account_commands::delete_minimax_account,
+                minimax_account_commands::refresh_minimax_account,
+                minimax_account_commands::claim_minimax_daily_credits,
+                native_account_commands::switch_minimax_account,
+                native_account_commands::switch_qoder_account,
+                qoder_account_commands::list_qoder_accounts,
+                qoder_account_commands::start_qoder_login,
+                qoder_account_commands::poll_qoder_login,
+                qoder_account_commands::cancel_qoder_login,
+                qoder_account_commands::refresh_qoder_account_quota,
+                qoder_account_commands::claim_qoder_daily_credits,
+                qoder_account_commands::delete_qoder_account,
+                qwenwork_account_commands::list_qwenwork_accounts,
+                dumate_account_commands::list_dumate_accounts,
+                doubao_account_commands::list_doubao_accounts,
+                doubao_account_commands::start_doubao_login,
+                doubao_account_commands::poll_doubao_login,
+                doubao_account_commands::cancel_doubao_login,
+                doubao_account_commands::refresh_doubao_account_quota,
+                doubao_account_commands::claim_doubao_daily_credits,
+                doubao_account_commands::delete_doubao_account,
+                doubao_account_commands::switch_doubao_account,
+                dumate_account_commands::start_dumate_login,
+                dumate_account_commands::poll_dumate_login,
+                dumate_account_commands::cancel_dumate_login,
+                dumate_account_commands::refresh_dumate_account_quota,
+                dumate_account_commands::claim_dumate_daily_credits,
+                dumate_account_commands::delete_dumate_account,
+                dumate_account_commands::switch_dumate_account,
+                qwenwork_account_commands::start_qwenwork_login,
+                qwenwork_account_commands::poll_qwenwork_login,
+                qwenwork_account_commands::cancel_qwenwork_login,
+                qwenwork_account_commands::refresh_qwenwork_account_quota,
+                qwenwork_account_commands::delete_qwenwork_account,
+                qwenwork_account_commands::switch_qwenwork_account,
+                kilo_account_commands::list_kilo_accounts,
+                kilo_account_commands::start_kilo_login,
+                kilo_account_commands::poll_kilo_login,
+                kilo_account_commands::cancel_kilo_login,
+                kilo_account_commands::switch_kilo_account,
+                kilo_account_commands::refresh_kilo_account,
+                kilo_account_commands::delete_kilo_account,
+                kilo_account_commands::capture_kilo_account,
+                copilot_account_commands::list_copilot_accounts,
+                copilot_account_commands::import_copilot_accounts,
+                copilot_account_commands::start_copilot_login,
+                copilot_account_commands::poll_copilot_login,
+                copilot_account_commands::cancel_copilot_login,
+                copilot_account_commands::switch_copilot_account,
+                copilot_account_commands::refresh_copilot_account,
+                copilot_account_commands::delete_copilot_account,
+                model_commands::add_model,
+                model_commands::delete_model,
+                model_commands::update_model,
+                model_commands::reorder_models,
+                model_commands::ping_model,
+                model_commands::finish_connection_test_batch,
+                model_commands::is_key_destroyed,
+                model_commands::query_model_usage,
+                model_commands::save_volc_aksk,
+                model_commands::has_volc_aksk,
+                model_commands::clear_volc_aksk,
+                model_commands::get_volc_aksk,
+                model_commands::has_zenmux_usage_key,
+                model_commands::save_zenmux_usage_key,
+                model_commands::get_zhipu_team_access,
+                model_commands::save_zhipu_team_access,
+                smart_router_commands::get_smart_router_config,
+                smart_router_commands::refresh_smart_router_reference_prices,
+                smart_router_commands::get_smart_router_statistics,
+                smart_router_commands::get_smart_router_token_credits,
+                smart_router_commands::get_smart_router_statistics_catalog,
+                smart_router_commands::list_smart_routers,
+                smart_router_commands::get_smart_router_settings,
+                smart_router_commands::get_smart_router_available_port,
+                smart_router_commands::save_smart_router,
+                smart_router_commands::delete_smart_router,
+                smart_router_commands::set_smart_router_group_enabled,
+                smart_router_commands::set_smart_router_enabled,
+                smart_router_commands::set_smart_router_candidate_enabled,
+                smart_router_commands::get_smart_router_activity,
+                smart_router_commands::poll_smart_router_terminal,
+                smart_router_commands::stop_smart_router_terminal,
+                smart_router_commands::get_smart_router_candidates,
+                smart_router_commands::remove_smart_router_candidate,
+                smart_router_commands::set_smart_router_candidates,
+                smart_router_commands::replace_smart_router_candidate,
+                smart_router_commands::test_smart_router_candidate,
+                smart_router_commands::cancel_smart_router_probe,
+                process_commands::start_tool,
+                process_commands::get_cli_launch_settings,
+                process_commands::save_cli_launch_settings,
+                process_commands::get_cli_launch_options,
+                process_commands::start_llm_server,
+                process_commands::stop_llm_server,
+                process_commands::get_llm_server_info,
+                process_commands::get_llm_server_logs,
+                process_commands::get_llm_default_command,
+                process_commands::get_llm_custom_command,
+                process_commands::set_llm_custom_command,
+                process_commands::clear_llm_custom_command,
+                process_commands::download_update,
+                process_commands::is_update_downloaded,
+                process_commands::install_downloaded_update,
+                process_commands::get_models_dirs,
+                process_commands::get_download_dir,
+                process_commands::scan_gguf_files,
+                process_commands::scan_hf_models,
+                process_commands::add_models_dir,
+                process_commands::remove_models_dir,
+                process_commands::detect_gpu,
+                process_commands::get_gpu_info,
+                process_commands::set_download_dir,
+                process_commands::get_store_models,
+                process_commands::get_model_directory,
+                process_commands::get_free_model_directory,
+                process_commands::get_cached_free_model_directory,
+                process_commands::download_model,
+                process_commands::pause_download,
+                process_commands::cancel_download,
+                process_commands::get_system_info,
+                process_commands::get_local_engine_status,
+                process_commands::install_local_engine,
+                process_commands::list_engine_release_options,
+                settings_commands::get_settings,
+                settings_commands::save_settings,
+                settings_commands::sync_desktop_locale,
+                ssh_commands::ssh_test_connection,
+                ssh_commands::load_ssh_servers,
+                ssh_commands::save_ssh_server,
+                ssh_commands::remove_ssh_server,
+                secret_commands::decrypt_secret,
+                secret_commands::encrypt_secret,
+                agent_commands::agent_send_message,
+                agent_commands::agent_abort,
+                agent_commands::agent_reset,
+                agent_commands::agent_reset_conversation_context,
+                parasite_commands::parasite_list_installed,
+                parasite_commands::parasite_send_message,
+                parasite_commands::parasite_abort,
+                parasite_commands::parasite_reset,
+                bundled_commands::get_mother_hints,
+                bundled_commands::get_install_index,
+                ai_career_commands::ai_career_family_history,
+                ai_career_commands::ai_career_heatmap,
+                ai_career_commands::ai_career_token_bytes,
+                ai_career_commands::ai_career_daily_tokens,
+                ai_career_commands::reveal_ai_career_session_file,
+                pulse_commands::pulse_save,
+                pulse_commands::pulse_load_all,
+                settings_commands::set_avatar,
+                settings_commands::get_avatar,
+                commands::voice_input_commands::voice_input_state,
+                commands::voice_input_commands::voice_input_models,
+                commands::voice_input_commands::voice_input_add_api_source,
+                commands::voice_input_commands::voice_input_devices,
+                commands::usage_island_commands::usage_island_set_visible,
+                commands::usage_island_commands::usage_island_resize,
+                commands::usage_island_commands::usage_island_set_hit_area,
+                commands::usage_island_commands::usage_island_tooltip,
+                commands::usage_island_commands::usage_island_tooltip_state,
+                commands::usage_island_commands::usage_island_tooltip_ready,
+                commands::usage_island_commands::tray_usage_update,
+                commands::usage_island_commands::tray_usage_state,
+                commands::usage_island_commands::tray_usage_ready,
+                commands::voice_input_commands::voice_input_save,
+                commands::voice_input_commands::voice_input_start,
+                commands::voice_input_commands::voice_input_record,
+                commands::voice_input_commands::voice_input_stop,
+                commands::voice_input_commands::voice_input_cancel,
+                commands::voice_input_commands::voice_input_suspend,
+                commands::voice_input_commands::voice_input_island_ready,
+                commands::voice_input_commands::voice_input_replay,
+                commands::voice_input_commands::voice_input_show_main,
+                commands::voice_input_commands::voice_selection_open,
+                commands::voice_input_commands::voice_selection_ask,
+                commands::voice_input_commands::voice_selection_state,
+                commands::voice_input_commands::voice_selection_ready,
+                commands::voice_input_commands::voice_selection_translate,
+                commands::voice_input_commands::voice_selection_close,
+            ],
+        ))
         .build(context)
         .expect("error while building tauri application")
-        .run(|app_handle, event| {
-            match event {
-                tauri::RunEvent::WindowEvent {
-                    label,
-                    event: tauri::WindowEvent::CloseRequested { api, .. },
-                    ..
-                } if label == "main" => {
-                    // Check user settings for close behavior
-                    let settings = settings_commands::get_settings();
-                    let close_to_tray = settings.close_to_tray.unwrap_or(false);
-
-                    if close_to_tray {
-                        // Prevent the window from closing and hide it instead.
-                        // On macOS this also drops the dock icon (Accessory
-                        // policy) so the app lives only in the menu bar until
-                        // the user re-opens it from the tray.
-                        api.prevent_close();
-                        hide_main_window(app_handle);
-                    }
-                    // Otherwise, let it close normally
-                }
-                tauri::RunEvent::Exit => {
-                    // Clean up llama-server (our spawned local LLM). The
-                    // codex launcher we don't touch — if it's still running
-                    // when EchoBird exits, that's fine; the user keeps
-                    // working in Codex, and any new launcher we spawn next
-                    // session will share the same FIXED proxy port.
-                    kill_stale_llama_server();
-                    log::info!("[App] Exit: cleaned up llama-server");
-                }
-                _ => {}
-            }
-        });
+        .run(app_lifecycle::on_event);
 }
 
 #[cfg(test)]
@@ -1523,16 +1304,16 @@ mod window_state_tests {
     #[test]
     fn first_window_keeps_default_size_on_a_large_display() {
         let initial = initial_window_state(&area(3840, 2080), 2.0);
-        assert_eq!((initial.width, initial.height), (2800, 1800));
-        assert_eq!((initial.x, initial.y), (520, 140));
+        assert_eq!((initial.width, initial.height), (2300, 1580));
+        assert_eq!((initial.x, initial.y), (770, 250));
         assert!(!initial.maximized);
     }
 
     #[test]
     fn first_window_fits_a_laptop_with_system_scaling() {
         let initial = initial_window_state(&area(1920, 1032), 1.5);
-        assert_eq!((initial.width, initial.height), (1728, 928));
-        assert_eq!((initial.x, initial.y), (96, 52));
+        assert_eq!((initial.width, initial.height), (1725, 928));
+        assert_eq!((initial.x, initial.y), (97, 52));
     }
 
     #[test]

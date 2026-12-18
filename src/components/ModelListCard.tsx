@@ -1,11 +1,13 @@
+import { SmartRouterIcon } from './SmartRouterIcon';
 import type { ReactNode } from 'react';
-import { Box, Waypoints, RefreshCw, Server, SquarePen, Trash2 } from 'lucide-react';
+import { Box, RefreshCw, Server, SquarePen, Trash2 } from 'lucide-react';
 import type { ModelConfig } from '../api/types';
 import type { ModelUsageData } from '../api/tauri';
 import type { TKey } from '../i18n';
 import { getModelIcon } from './cards';
 import { ModelQuotaSummary } from './ModelQuotaSummary';
 import { isSmartRouterId } from '../utils/smartRouter';
+import { BrandRow } from './BrandRow';
 
 interface ModelListCardProps {
   model: ModelConfig;
@@ -15,8 +17,10 @@ interface ModelListCardProps {
   selectionDisabled?: boolean;
   selected?: boolean;
   disabled?: boolean;
+  compact?: boolean;
   subtitle?: string;
   badge?: ReactNode;
+  secondaryBadge?: ReactNode;
   usage?: ModelUsageData;
   refreshing?: boolean;
   onRefreshUsage?: (modelId: string) => void;
@@ -33,8 +37,10 @@ export function ModelListCard({
   selectionDisabled = false,
   selected = false,
   disabled = false,
+  compact = false,
   subtitle = model.modelId || '',
   badge,
+  secondaryBadge,
   usage,
   refreshing = false,
   onRefreshUsage,
@@ -46,13 +52,11 @@ export function ModelListCard({
   const isLocalModel = model.internalId === 'local-server' || isSmartRouter;
   const canManage = !isLocalModel && model.modelType !== 'DEMO';
   const iconSrc = isSmartRouter ? null : getModelIcon('', model.modelId || '');
-
   return (
-    <div
-      aria-disabled={disabled || undefined}
-      className={`relative overflow-hidden p-3 rounded-card transition-colors flex items-center gap-3 border border-transparent ${
-        disabled ? 'opacity-50' : ''
-      } ${selected ? 'bg-cyber-elevated/75' : 'bg-cyber-surface/60 hover:bg-cyber-elevated/70'}`}
+    <BrandRow
+      iconSrc={iconSrc}
+      disabled={disabled}
+      className={`${compact ? 'h-14 px-[11px] py-1' : 'p-[11px]'} rounded-card flex items-center gap-3 border-2 ${selected ? 'is-selected' : 'border-transparent'}`}
     >
       <button
         type="button"
@@ -67,26 +71,28 @@ export function ModelListCard({
           <img
             src={iconSrc}
             alt=""
-            className="w-6 h-6"
+            className={`brand-row-logo ${compact ? 'w-8 h-8' : 'w-6 h-6'} object-contain`}
             onError={(event) => {
               event.currentTarget.style.display = 'none';
             }}
           />
         ) : (
           <div
-            className={`w-6 h-6 flex items-center justify-center ${isLocalModel ? 'text-cyber-accent' : 'text-cyber-text'}`}
+            className={`${compact ? 'w-8 h-8' : 'w-6 h-6'} flex items-center justify-center ${isLocalModel ? 'text-cyber-accent' : 'text-cyber-text'}`}
           >
             {isSmartRouter ? (
-              <Waypoints size={22} />
+              <SmartRouterIcon name={model.routerIcon} size={compact ? 32 : 22} />
             ) : isLocalModel ? (
-              <Server size={22} />
+              <Server size={compact ? 32 : 22} />
             ) : (
-              <Box size={22} />
+              <Box size={compact ? 32 : 22} />
             )}
           </div>
         )}
       </div>
-      <div className="relative z-10 pointer-events-none flex-1 min-w-0 flex flex-col justify-center min-h-[2.5rem] py-0.5">
+      <div
+        className={`relative z-10 pointer-events-none flex-1 min-w-0 ${compact ? 'grid grid-cols-[minmax(0,1fr)] auto-rows-[16px] items-center' : 'flex flex-col justify-center min-h-[2.5rem] py-0.5'}`}
+      >
         <div className="flex items-center gap-2">
           <div className="text-sm font-bold truncate leading-none flex-1 min-w-0">
             {model.name || 'Untitled Model'}
@@ -94,8 +100,11 @@ export function ModelListCard({
           {!isLocalModel && usage && <ModelQuotaSummary usage={usage} t={t} />}
           {badge}
         </div>
-        <div className="flex items-center gap-2 mt-1 text-[10px] leading-tight">
-          <span className="flex-1 min-w-0 truncate text-cyber-text-secondary/70">{subtitle}</span>
+        <div
+          className={`flex items-center gap-2 ${compact ? 'h-[16px]' : 'mt-1'} text-[10px] leading-tight`}
+        >
+          <span className="flex-1 min-w-0 truncate text-cyber-text-secondary/90">{subtitle}</span>
+          {secondaryBadge}
           {!isLocalModel && (onRefreshUsage || (canManage && (onDeleteModel || onEditModel))) && (
             <div className="pointer-events-auto flex items-center gap-1 shrink-0">
               {onRefreshUsage && (
@@ -142,6 +151,6 @@ export function ModelListCard({
           )}
         </div>
       </div>
-    </div>
+    </BrandRow>
   );
 }

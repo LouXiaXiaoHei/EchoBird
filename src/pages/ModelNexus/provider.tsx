@@ -1,6 +1,5 @@
+import { useModelRepository } from '../../hooks/useModelRepository';
 import { isSmartRouterId } from '../../utils/smartRouter';
-// Model Nexus Page — Model cards, debug console, add/edit modal
-// Extracted from App.tsx with Provider pattern for shared state
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import { readText as readClipboardText } from '@tauri-apps/plugin-clipboard-manager';
@@ -10,7 +9,7 @@ import { useI18n } from '../../hooks/useI18n';
 import * as api from '../../api/tauri';
 import type { ModelConfig } from '../../api/types';
 import { ModelNexusContext } from './context';
-import type { NewModelForm } from './context';
+import type { NewModelForm, UsageRefreshOptions } from './context';
 import type { ModelUsageData } from '../../api/tauri';
 
 // ===== Provider =====
@@ -33,21 +32,21 @@ export const isVolcengineUrl = (baseUrl: string, anthropicUrl?: string | null) =
   }
 };
 
-const visibleModelNexusModels = (models: ModelConfig[]) =>
-  models.filter(
-    (model) => model.internalId !== 'local-server' && !isSmartRouterId(model.internalId)
-  );
+const visibleModelNexusModel = (model: ModelConfig) =>
+  model.internalId !== 'local-server' &&
+  !isSmartRouterId(model.internalId) &&
+  (!model.scope || model.scope === 'modelCenter');
+const visibleModelNexusModels = (models: ModelConfig[]) => models.filter(visibleModelNexusModel);
 
 export function ModelNexusProvider({ children }: { children: React.ReactNode }) {
   const { t } = useI18n();
   // Models state
-  const [userModels, setUserModels] = useState<ModelConfig[]>([]);
-  const [isLoadingModels, setIsLoadingModels] = useState(true);
-  const [selectedModel, setSelectedModel] = useState<string | null>('gpt4o');
+  const repository = useModelRepository(visibleModelNexusModel);
+  const { models: userModels, setModels: setUserModels } = repository;
+  const isLoadingModels = repository.loading;
   const [pingingModelIds, setPingingModelIds] = useState<Set<string>>(new Set());
 
-  // View mode state
-  const [viewMode, setViewMode] = useState<'config' | 'usage'>('config');
+  // Usage refresh state
   const [modelUsageData, setModelUsageData] = useState<Record<string, ModelUsageData>>({});
   const usageAccessRevision = useRef<Record<string, number>>({});
   const editingUsageModel = useRef<ModelConfig | null>(null);
@@ -94,14 +93,27 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     access: api.ZhipuTeamAccess | null;
   } | null>(null);
 
+  const [zenMuxUsageModal, setZenMuxUsageModal] = useState<{
+    modelId: string;
+    configured: boolean;
+  } | null>(null);
+
+  const openZenMuxUsageModal = async (modelId: string) => {
+    try {
+      const configured = await api.hasZenMuxUsageKey(modelId);
+      setZenMuxUsageModal({ modelId, configured });
+    } catch {
+      showToast('error', t('model.quota.accessFailed'));
+    }
+  };
+
   // Modal state
   const [showAddModelModal, setShowAddModelModal] = useState(false);
-  const [modelModalDestination, setModelModalDestination] = useState<'modelNexus' | 'freeRouter'>(
-    'modelNexus'
-  );
+  const [modelModalDestination, setModelModalDestination] = useState<
+    'modelNexus' | 'freeRouter' | 'voiceInput'
+  >('modelNexus');
   const [modelModalAnimatingOut, setModelModalAnimatingOut] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
-  const [showApiKey, setShowApiKey] = useState(false);
   const [keyDestroyed, setKeyDestroyed] = useState(false);
   const [newModelForm, setNewModelForm] = useState<NewModelForm>({
     name: '',
@@ -151,7 +163,7 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
       // Reload fresh model data from disk to get latest apiKey state
       let freshModel = model;
       try {
-        const freshModels = await api.getModels();
+        const freshModels = await repository.reload();
         const found = freshModels.find((m) => m.internalId === model.internalId);
         if (found) {
           freshModel = found;
@@ -180,51 +192,28 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
       });
       setShowAddModelModal(true);
     },
-    [setEditingModelId, setKeyDestroyed, setNewModelForm, setShowAddModelModal, setUserModels]
+    [
+      repository,
+      setEditingModelId,
+      setKeyDestroyed,
+      setNewModelForm,
+      setShowAddModelModal,
+      setUserModels,
+    ]
   );
 
   const handleCardDelete = useCallback(
     async (modelId: string) => {
-      await api.deleteModel(modelId);
-      invalidateModelUsage(modelId);
-      setUserModels((prev) => prev.filter((m) => m.internalId !== modelId));
-    },
-    [setUserModels, invalidateModelUsage]
-  );
-
-  // Test state
-  const [testInput, setTestInput] = useState('');
-  const [testOutput, setTestOutput] = useState<string[]>([]);
-  const [isTesting, setIsTesting] = useState(false);
-  const [arrowIndex, setArrowIndex] = useState(0);
-  const [modelLatencies, setModelLatencies] = useState<Record<string, number>>({});
-  const [modelTerminals, setModelTerminals] = useState<
-    Record<string, { input: string; output: string[] }>
-  >({});
-  const [testProtocol, setTestProtocol] = useState<'openai' | 'anthropic'>('openai');
-  const testInputRef = useRef<HTMLInputElement>(null!);
-  const [inputFocused, setInputFocused] = useState(false);
-  const [cursorPos, setCursorPos] = useState(0);
-
-  // Derived
-  const selectedModelData = userModels.find((m) => m.internalId === selectedModel);
-
-  // Load models from config
-  useEffect(() => {
-    const loadModels = async () => {
-      setIsLoadingModels(true);
-      if (api.getModels) {
-        try {
-          const models = await api.getModels();
-          setUserModels(visibleModelNexusModels(models));
-        } catch (error) {
-          console.error('Load models failed:', error);
-        }
+      try {
+        await api.deleteModel(modelId);
+        invalidateModelUsage(modelId);
+        setUserModels((prev) => prev.filter((m) => m.internalId !== modelId));
+      } catch (error) {
+        showToast('error', typeof error === 'string' ? error : String(error));
       }
-      setIsLoadingModels(false);
-    };
-    loadModels();
-  }, []);
+    },
+    [setUserModels, invalidateModelUsage, showToast]
+  );
 
   // Auto-fill Model ID and API Key for local models
   useEffect(() => {
@@ -232,6 +221,8 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     const hasLocalUrl = isLocal(newModelForm.baseUrl) || isLocal(newModelForm.anthropicUrl);
 
     if (hasLocalUrl) {
+      // Apply defaults only when an endpoint changes so either field can be cleared afterward.
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setNewModelForm((prev) => {
         const updates: { modelId?: string; apiKey?: string } = {};
         if (!prev.modelId) updates.modelId = 'local-model';
@@ -241,37 +232,9 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     }
   }, [newModelForm.baseUrl, newModelForm.anthropicUrl]);
 
-  // Marquee animation
-  useEffect(() => {
-    if (!isTesting) return;
-    const timer = setInterval(() => {
-      setArrowIndex((prev) => (prev + 1) % 4);
-    }, 200);
-    return () => clearInterval(timer);
-  }, [isTesting]);
+  const [isTesting, setIsTesting] = useState(false);
+  const [modelLatencies, setModelLatencies] = useState<Record<string, number>>({});
 
-  // Listen for model selection change - auto restore terminal history and focus
-  useEffect(() => {
-    if (selectedModel && modelTerminals[selectedModel]) {
-      const saved = modelTerminals[selectedModel];
-      setTestInput(saved?.input || '');
-      setTestOutput(saved?.output || []);
-    } else {
-      setTestInput('');
-      setTestOutput([]);
-    }
-    testInputRef.current?.focus();
-    // Restore terminal history only when the selected model changes; reading the
-    // latest modelTerminals here is intentional (no re-run on map updates).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedModel]);
-
-  // Listen for protocol change - focus input
-  useEffect(() => {
-    testInputRef.current?.focus();
-  }, [testProtocol]);
-
-  // ping --all
   const pingAllModels = async () => {
     if (isTesting) return;
     setIsTesting(true);
@@ -314,14 +277,14 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
   };
 
   // Refresh usage for all models
-  const refreshAllUsage = useCallback(async () => {
-    if (usageBatchPending.current) return;
+  const refreshAllUsageWithResult = useCallback(async () => {
+    if (usageBatchPending.current) return false;
     const models = userModels.filter(
       (model) =>
         usageRequests.current.get(model.internalId) !==
         (usageAccessRevision.current[model.internalId] ?? 0)
     );
-    if (!models.length) return;
+    if (!models.length) return userModels.length === 0;
     usageBatchPending.current = true;
     setIsRefreshingUsage(true);
     const revisions = models.map((model) => usageAccessRevision.current[model.internalId] ?? 0);
@@ -348,11 +311,15 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
         });
         return next;
       });
-      const failed = models.filter(
-        (model, i) =>
+      const failed = models.filter((model, i) => {
+        const result = results[i];
+        return (
           revisions[i] === (usageAccessRevision.current[model.internalId] ?? 0) &&
-          !(results[i].status === 'fulfilled' && results[i].value.success && results[i].value.data)
-      );
+          (result.status === 'rejected' ||
+            Boolean(result.value.error) ||
+            result.value.unsupported === true)
+        );
+      });
       // "This upstream has no usage API for this key" is not a failure the user
       // can act on; report it as information and keep the error toast for the
       // cases that carry a reason worth reading.
@@ -381,6 +348,7 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
             .join(', ')}${reason ? ` (${reason})` : ''}`
         );
       }
+      return failed.length === 0 && models.length === userModels.length;
     } finally {
       models.forEach((model, i) => {
         if (usageRequests.current.get(model.internalId) === revisions[i]) {
@@ -401,8 +369,23 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     }
   }, [userModels, showToast, t]);
 
+  const refreshAllUsage = useCallback(async () => {
+    await refreshAllUsageWithResult();
+  }, [refreshAllUsageWithResult]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const refresh = (event: Event) => {
+      const result = refreshAllUsageWithResult();
+      (event as CustomEvent<{ respond?: (result: Promise<boolean>) => void }>).detail?.respond?.(
+        result
+      );
+    };
+    window.addEventListener('echobird-refresh-model-usage', refresh);
+    return () => window.removeEventListener('echobird-refresh-model-usage', refresh);
+  }, [refreshAllUsageWithResult]);
+
   // Refresh usage for a single model
-  const refreshSingleUsage = async (modelId: string) => {
+  const refreshSingleUsage = async (modelId: string, options?: UsageRefreshOptions) => {
     const model = userModels.find((m) => m.internalId === modelId);
     if (!model) return;
 
@@ -430,10 +413,12 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
           return next;
         });
       } else if (result.error) {
-        showToast('error', result.error);
+        options?.onError?.(result.error);
+        if (!options?.silent) showToast('error', result.error);
       }
     } catch (error) {
-      if (revision === (usageAccessRevision.current[modelId] ?? 0)) {
+      options?.onError?.(error);
+      if (!options?.silent && revision === (usageAccessRevision.current[modelId] ?? 0)) {
         showToast('error', typeof error === 'string' ? error : t('error.requestFailed'));
       }
     } finally {
@@ -480,69 +465,14 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  // Model test function
-  const handleTestModel = async () => {
-    if (!testInput.trim() || !selectedModel || isTesting) return;
-
-    const prompt = testInput.trim();
-    setTestInput('');
-    setIsTesting(true);
-    testInputRef.current?.blur();
-
-    // Smart protocol selection
-    let effectiveProtocol = testProtocol;
-    if (selectedModelData) {
-      if (!selectedModelData.baseUrl && selectedModelData.anthropicUrl) {
-        effectiveProtocol = 'anthropic';
-      } else if (selectedModelData.baseUrl && !selectedModelData.anthropicUrl) {
-        effectiveProtocol = 'openai';
-      }
-    }
-
-    setTestOutput((prev) => [
-      ...prev,
-      `> ${prompt}`,
-      `Sending request via ${effectiveProtocol === 'openai' ? 'OpenAI' : 'Anthropic'}...`,
-    ]);
-
+  const saveZenMuxUsage = async (modelId: string, key: string | null) => {
     try {
-      if (!api.testModel) {
-        setTestOutput((prev) => [...prev, 'Test API not available']);
-        return;
-      }
-
-      const result = await api.testModel(selectedModel, prompt, effectiveProtocol);
-
-      if (result.success) {
-        setModelLatencies((prev) => ({ ...prev, [selectedModel]: result.latency }));
-        setTestOutput((prev) => [
-          ...prev,
-          `Response in ${result.latency}ms`,
-          result.response || 'No response',
-        ]);
-        // Reload model list to refresh test status
-        if (api.getModels) {
-          const updatedModels = await api.getModels();
-          setUserModels(visibleModelNexusModels(updatedModels));
-        }
-      } else {
-        // Sentinel -1 so the model card shows "Error" instead of the
-        // pre-test "未测试" placeholder — see pingAllModels for the
-        // same reasoning.
-        setModelLatencies((prev) => ({ ...prev, [selectedModel]: -1 }));
-        setTestOutput((prev) =>
-          [
-            ...prev,
-            result.error || 'Unknown error',
-            result.latency > 0 ? `(failed after ${result.latency}ms)` : '',
-          ].filter(Boolean)
-        );
-      }
-    } catch (error) {
-      setModelLatencies((prev) => ({ ...prev, [selectedModel]: -1 }));
-      setTestOutput((prev) => [...prev, String(error)]);
-    } finally {
-      setIsTesting(false);
+      await api.saveZenMuxUsageKey(modelId, key);
+      invalidateModelUsage(modelId);
+      setZenMuxUsageModal(null);
+      if (key) await refreshSingleUsage(modelId);
+    } catch {
+      showToast('error', t('model.quota.accessFailed'));
     }
   };
 
@@ -553,37 +483,15 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
         setUserModels,
         updateUserModel,
         isLoadingModels,
-        selectedModel,
-        setSelectedModel,
-        selectedModelData,
-        viewMode,
-        setViewMode,
         modelUsageData,
         isRefreshingUsage,
         refreshingUsageIds,
         setModelUsageData,
         volcAkSkMissingIds,
-        setVolcAkSkMissingIds,
-        volcAkSkModelId,
-        setVolcAkSkModelId,
         saveVolcAksk,
-        testInput,
-        setTestInput,
-        testOutput,
-        setTestOutput,
         isTesting,
-        arrowIndex,
-        testProtocol,
-        setTestProtocol,
         modelLatencies,
         pingingModelIds,
-        modelTerminals,
-        setModelTerminals,
-        testInputRef,
-        inputFocused,
-        setInputFocused,
-        cursorPos,
-        setCursorPos,
         showAddModelModal,
         setShowAddModelModal,
         modelModalDestination,
@@ -593,19 +501,17 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
         setEditingModelId,
         newModelForm,
         setNewModelForm,
-        showApiKey,
-        setShowApiKey,
         keyDestroyed,
         setKeyDestroyed,
         closeModelModal,
         pingAllModels,
         refreshAllUsage,
         refreshSingleUsage,
-        handleTestModel,
         handleCardEdit,
         handleCardDelete,
         openAkskModal,
         openZhipuTeamModal,
+        openZenMuxUsageModal,
       }}
     >
       {children}
@@ -615,6 +521,19 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
           onSave={(ak, sk) => saveVolcAksk(volcAkSkModelId, ak, sk)}
           initialAk={volcAkSkInitial?.access_key ?? ''}
           initialSk={volcAkSkInitial?.secret_key ?? ''}
+        />
+      )}
+      {zenMuxUsageModal && (
+        <UsageAccessModal
+          key={zenMuxUsageModal.modelId}
+          management
+          onClose={() => setZenMuxUsageModal(null)}
+          onSave={(key) => saveZenMuxUsage(zenMuxUsageModal.modelId, key)}
+          onRemove={
+            zenMuxUsageModal.configured
+              ? () => saveZenMuxUsage(zenMuxUsageModal.modelId, null)
+              : undefined
+          }
         />
       )}
       {zhipuTeamModal && (
@@ -645,34 +564,52 @@ export function ModelNexusProvider({ children }: { children: React.ReactNode }) 
 
 // ===== Main Content (model card grid) =====
 
-// Two-field usage access configuration, mounted fresh for each model.
+// Usage access configuration, mounted fresh for each model.
 function UsageAccessModal({
   onClose,
   onSave,
   initialAk = '',
   initialSk = '',
   team = false,
+  management = false,
+  onRemove,
 }: {
   onClose: () => void;
   onSave: (accessKey: string, secretKey: string) => Promise<void>;
   initialAk?: string;
   initialSk?: string;
   team?: boolean;
+  management?: boolean;
+  onRemove?: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [ak, setAk] = useState(initialAk);
   const [sk, setSk] = useState(initialSk);
   const [saving, setSaving] = useState(false);
-  const valid = team ? Boolean(ak.trim()) === Boolean(sk.trim()) : Boolean(ak.trim() && sk.trim());
+  const valid = team
+    ? Boolean(ak.trim()) === Boolean(sk.trim())
+    : Boolean(ak.trim() && (management || sk.trim()));
   const accessUrl = team
     ? 'https://open.bigmodel.cn'
-    : 'https://console.volcengine.com/iam/keymanage';
+    : management
+      ? 'https://zenmux.ai/docs/api/platform/payg-balance.html'
+      : 'https://console.volcengine.com/iam/keymanage';
 
   const handleSave = async () => {
     if (!valid || saving) return;
     setSaving(true);
     try {
       await onSave(ak.trim(), sk.trim());
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    if (!onRemove || saving) return;
+    setSaving(true);
+    try {
+      await onRemove();
     } finally {
       setSaving(false);
     }
@@ -705,7 +642,7 @@ function UsageAccessModal({
         if (e.key === 'Escape') onClose();
       }}
     >
-      <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+      <div className="absolute inset-0" onClick={onClose} />
       <div
         className="relative w-[450px] max-w-[90vw] border border-cyber-border/30 bg-cyber-surface shadow-2xl rounded-xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -714,11 +651,13 @@ function UsageAccessModal({
         <div className="px-6 pt-5 pb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="text-cyber-text font-mono text-sm opacity-60">&gt;_</span>
-            <span className="text-base font-bold text-cyber-text">{t('model.accessKey')}</span>
+            <span className="text-base font-bold text-cyber-text">
+              {t(management ? 'model.quota.managementKey' : 'model.accessKey')}
+            </span>
           </div>
           <button
             onClick={onClose}
-            className="text-cyber-text-secondary hover:text-cyber-text transition-colors"
+            className="text-cyber-text-secondary close-button transition-colors"
           >
             <X size={18} />
           </button>
@@ -730,12 +669,15 @@ function UsageAccessModal({
             )}
             <div>
               <label className="block text-xs text-cyber-text-secondary mb-1">
-                {team ? 'Organization ID' : t('model.akSkAccessKey')}
+                {team
+                  ? 'Organization ID'
+                  : t(management ? 'model.quota.managementKey' : 'model.akSkAccessKey')}
               </label>
               <div className="relative">
                 <input
-                  type="text"
-                  placeholder={team ? 'Organization ID' : 'AK...'}
+                  type={management ? 'password' : 'text'}
+                  placeholder={team ? 'Organization ID' : management ? '' : 'AK...'}
+                  aria-label={management ? t('model.quota.managementKey') : undefined}
                   value={ak}
                   onChange={(e) => setAk(e.target.value)}
                   autoFocus
@@ -744,21 +686,23 @@ function UsageAccessModal({
                 {pasteButton(setAk)}
               </div>
             </div>
-            <div>
-              <label className="block text-xs text-cyber-text-secondary mb-1">
-                {team ? 'Project ID' : t('model.akSkSecretKey')}
-              </label>
-              <div className="relative">
-                <input
-                  type="text"
-                  placeholder={team ? 'Project ID' : 'SK...'}
-                  value={sk}
-                  onChange={(e) => setSk(e.target.value)}
-                  className={inputClass}
-                />
-                {pasteButton(setSk)}
+            {!management && (
+              <div>
+                <label className="block text-xs text-cyber-text-secondary mb-1">
+                  {team ? 'Project ID' : t('model.akSkSecretKey')}
+                </label>
+                <div className="relative">
+                  <input
+                    type="text"
+                    placeholder={team ? 'Project ID' : 'SK...'}
+                    value={sk}
+                    onChange={(e) => setSk(e.target.value)}
+                    className={inputClass}
+                  />
+                  {pasteButton(setSk)}
+                </div>
               </div>
-            </div>
+            )}
           </div>
           <button
             type="button"
@@ -767,21 +711,34 @@ function UsageAccessModal({
           >
             {accessUrl}
           </button>
-          <div className="flex justify-end gap-3 pt-5">
+        </div>
+        <div className="flex border-t border-cyber-border">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 border-r border-cyber-border px-4 py-3 text-[14px] font-semibold text-cyber-text-secondary transition-all hover:bg-cyber-elevated hover:text-cyber-text"
+          >
+            {t('model.escCancel')}
+          </button>
+          {onRemove && (
             <button
-              className="text-xs font-mono text-cyber-text-secondary hover:text-cyber-text px-3 py-1"
-              onClick={onClose}
+              type="button"
+              onClick={handleRemove}
+              disabled={saving}
+              className="flex-1 border-r border-cyber-border px-4 py-3 text-[14px] font-semibold text-cyber-text-secondary enabled:hover:bg-cyber-elevated"
             >
-              [{t('btn.cancel')}]
+              {t('btn.delete')}
             </button>
-            <button
-              className="text-xs font-mono text-cyber-accent hover:opacity-80 px-3 py-1 disabled:opacity-40"
-              onClick={handleSave}
-              disabled={saving || !valid}
-            >
-              [{t('btn.save')}]
-            </button>
-          </div>
+          )}
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving || !valid}
+            aria-busy={saving || undefined}
+            className={`flex-1 px-4 py-3 text-[14px] font-semibold text-cyber-text transition-all enabled:hover:bg-cyber-text/10 ${!valid ? 'disabled:text-cyber-text-muted' : ''}`}
+          >
+            {t('model.enterSave')}
+          </button>
         </div>
       </div>
     </div>

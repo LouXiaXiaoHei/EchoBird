@@ -1,9 +1,16 @@
 // Tauri Commands for model operations �?exposed to frontend via invoke()
 
-use crate::models::model::{ModelConfig, PingResult, TestResult};
+use crate::models::model::{ModelConfig, ModelScope, PingResult};
 use crate::services::model_manager::{self, AddModelInput, UpdateModelInput};
 use crate::services::upstream_model_catalog::{self, CatalogInput, ModelCatalog};
 use crate::services::usage_providers::{self, UsageResult};
+
+#[tauri::command]
+pub async fn auto_import(
+    on_progress: tauri::ipc::Channel<crate::services::auto_import::Progress>,
+) -> Result<crate::services::auto_import::Progress, String> {
+    crate::services::auto_import::run(on_progress).await
+}
 
 #[tauri::command]
 pub async fn fetch_upstream_model_catalog(input: CatalogInput) -> Result<ModelCatalog, String> {
@@ -19,31 +26,37 @@ pub fn get_cached_upstream_model_catalog(
 
 /// Get all models (user + built-in + local)
 #[tauri::command]
-pub fn get_models() -> Vec<ModelConfig> {
-    model_manager::get_models()
+pub fn get_models() -> Result<Vec<ModelConfig>, String> {
+    model_manager::get_models_checked()
 }
 
 /// Add a new model
 #[tauri::command]
 pub async fn add_model(input: AddModelInput) -> Result<ModelConfig, String> {
+    if input.scope == ModelScope::VoiceInput {
+        return Err("voice.error.config".into());
+    }
     if let Some(source) = &input.account_source {
         crate::services::account_model_sources::validate_source(source).await?;
         if input
             .model_id
             .as_deref()
-            .map_or(true, |id| id.trim().is_empty())
+            .is_none_or(|id| id.trim().is_empty())
         {
             return Err("Model ID is required".into());
         }
     }
-    Ok(model_manager::add_model(input))
+    model_manager::add_model(input)
 }
 
 /// Delete a model by internal ID
 #[tauri::command]
-pub fn delete_model(internal_id: String) -> bool {
-    let deleted = model_manager::delete_model(&internal_id);
+pub fn delete_model(internal_id: String) -> Result<bool, String> {
+    let deleted = model_manager::delete_model(&internal_id)?;
     if deleted {
+        if let Err(error) = usage_providers::zenmux::save_access(&internal_id, None) {
+            log::warn!("Failed to clear deleted model's management access: {error}");
+        }
         if let Err(error) = usage_providers::zhipu_team::save_access(&internal_id, None) {
             log::warn!("Failed to clear deleted model's team access: {error}");
         }
@@ -53,7 +66,7 @@ pub fn delete_model(internal_id: String) -> bool {
             crate::services::smart_router::forget_candidate_memory(&internal_id);
         }
     }
-    deleted
+    Ok(deleted)
 }
 
 /// Update a model
@@ -89,7 +102,7 @@ fn validate_model_update(existing: &ModelConfig, updates: &UpdateModelInput) -> 
             .model_id
             .as_deref()
             .or(existing.model_id.as_deref())
-            .map_or(true, |id| id.trim().is_empty())
+            .is_none_or(|id| id.trim().is_empty())
     {
         return Err("Model ID is required".into());
     }
@@ -99,18 +112,8 @@ fn validate_model_update(existing: &ModelConfig, updates: &UpdateModelInput) -> 
 /// Persist a user-defined model display order (full visible list of
 /// internal_ids in the new order).
 #[tauri::command]
-pub fn reorder_models(ordered_ids: Vec<String>) -> bool {
+pub fn reorder_models(ordered_ids: Vec<String>) -> Result<bool, String> {
     model_manager::reorder_models(ordered_ids)
-}
-
-/// Test model with API request
-#[tauri::command]
-pub async fn test_model(
-    internal_id: String,
-    prompt: String,
-    protocol: String,
-) -> Result<TestResult, String> {
-    Ok(model_manager::test_model(&internal_id, &prompt, &protocol).await)
 }
 
 /// Ping model server
@@ -218,6 +221,29 @@ pub fn save_zhipu_team_access(
         return Err("Model not found".to_string());
     }
     usage_providers::zhipu_team::save_access(&internal_id, access)
+}
+
+#[tauri::command]
+pub fn has_zenmux_usage_key(internal_id: String) -> Result<bool, String> {
+    usage_providers::zenmux::has_access(&internal_id)
+}
+
+#[tauri::command]
+pub fn save_zenmux_usage_key(internal_id: String, key: Option<String>) -> Result<(), String> {
+    let models = model_manager::get_models();
+    let model = models
+        .iter()
+        .find(|model| model.internal_id == internal_id)
+        .ok_or("Model not found")?;
+    let base_url = if model.base_url.is_empty() {
+        model.anthropic_url.as_deref().unwrap_or("")
+    } else {
+        &model.base_url
+    };
+    if !usage_providers::zenmux::supports(base_url) {
+        return Err("Management access requires an official ZenMux endpoint".into());
+    }
+    usage_providers::zenmux::save_access(&internal_id, key.as_deref())
 }
 
 #[cfg(test)]
@@ -354,4 +380,37 @@ mod tests {
         )
         .is_ok());
     }
+}
+
+#[tauri::command]
+pub async fn list_auto_import_accounts(scope: String) -> Result<serde_json::Value, String> {
+    crate::services::auto_import::saved::list(&scope).await
+}
+
+#[tauri::command]
+pub async fn create_config_backup(
+    directory: String,
+    password: String,
+    ui_preferences: std::collections::BTreeMap<String, String>,
+) -> Result<crate::services::config_backup::Outcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::config_backup::backup(
+            std::path::Path::new(&directory),
+            &password,
+            ui_preferences,
+        )
+    })
+    .await
+    .map_err(|_| "backupError.write".to_owned())?
+}
+#[tauri::command]
+pub async fn restore_config_backup(
+    file_path: String,
+    password: String,
+) -> Result<crate::services::config_backup::Outcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::services::config_backup::restore(std::path::Path::new(&file_path), &password)
+    })
+    .await
+    .map_err(|_| "backupError.read".to_owned())?
 }

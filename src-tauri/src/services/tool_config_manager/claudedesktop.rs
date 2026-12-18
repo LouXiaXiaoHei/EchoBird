@@ -1,40 +1,23 @@
-//! Model configuration for claudedesktop.
-
-use super::{echobird_dir, read_json_file, write_json_file, ApplyResult, ModelInfo};
+//! Claude Desktop Code uses a local first-party identity and the shared model relay.
+use super::{echobird_dir, read_json_file, ApplyResult, ModelInfo};
+use crate::services::native_account_files::{self, Transaction};
+use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// ════════════════════════════════════════════════════════════════
-//  Claude Desktop — 3P provider profile writer.
-//
-// Claude Desktop has an officially-supported "third-party profile"
-// (3P) mechanism that's completely separate from Claude Code's
-// ~/.claude/settings.json. Setting `deploymentMode = "3p"` in
-// claude_desktop_config.json + writing a profile JSON to
-// Claude-3p/configLibrary/ tells Desktop to route /v1/messages
-// traffic to a custom inferenceGatewayBaseUrl instead of Anthropic.
-//
-// We only support providers that natively speak the Anthropic
-// Messages API (i.e. `model.anthropicUrl` is set in
-// modelDirectory.json — DeepSeek, GLM, Kimi, Qwen, MiniMax,
-// Xiaomi, WorldRouter, Anthropic itself). Non-Anthropic providers
-// would need a translation proxy, which we deliberately skip —
-// the AppManager UI filters out incompatible models via the
-// existing apiProtocol/anthropicUrl gate.
-// ════════════════════════════════════════════════════════════════
+mod egress;
 
 pub(super) const CLAUDE_DESKTOP_PROFILE_ID: &str = "7d8f4e2a-9c3b-4f1a-b0e5-1a2b3c4d5e6f";
+pub(crate) static SELECTION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const CLAUDE_DESKTOP_PROFILE_NAME: &str = "EchoBird";
-
-pub(super) struct ClaudeDesktopLayout {
+pub(crate) struct ClaudeDesktopLayout {
     cfg_official: PathBuf,
-    cfg_threep: PathBuf,
+    pub(crate) cfg_threep: PathBuf,
     pub(super) lib_dir: PathBuf,
 }
 
 #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-pub(super) fn resolve_claudedesktop_paths() -> Option<ClaudeDesktopLayout> {
+pub(crate) fn resolve_claudedesktop_paths() -> Option<ClaudeDesktopLayout> {
     #[cfg(any(target_os = "macos", windows))]
     let home = dirs::home_dir()?;
 
@@ -53,7 +36,7 @@ pub(super) fn resolve_claudedesktop_paths() -> Option<ClaudeDesktopLayout> {
     Some(claudedesktop_paths_at(&config_root))
 }
 
-fn claudedesktop_paths_at(config_root: &Path) -> ClaudeDesktopLayout {
+pub(crate) fn claudedesktop_paths_at(config_root: &Path) -> ClaudeDesktopLayout {
     let official_dir = config_root.join("Claude");
     let threep_dir = config_root.join("Claude-3p");
     ClaudeDesktopLayout {
@@ -64,695 +47,537 @@ fn claudedesktop_paths_at(config_root: &Path) -> ClaudeDesktopLayout {
 }
 
 #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-pub(super) fn resolve_claudedesktop_paths() -> Option<ClaudeDesktopLayout> {
+pub(crate) fn resolve_claudedesktop_paths() -> Option<ClaudeDesktopLayout> {
     None
 }
 
-fn read_config_object(path: &Path) -> Result<serde_json::Value, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(serde_json::json!({}));
+fn backup_library(paths: &ClaudeDesktopLayout) -> PathBuf {
+    paths
+        .lib_dir
+        .with_file_name("configLibrary.echobird-local-backup")
+}
+
+fn clear_empty_backup_conflict(live: &Path, backup: &Path, conflict: &str) -> Result<(), String> {
+    if !live.exists() {
+        return Ok(());
+    }
+
+    match fs::symlink_metadata(backup) {
+        Ok(metadata) if metadata.is_dir() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                    return Err(conflict.into());
+                }
+            }
+            // A non-recursive removal only succeeds for an empty directory.
+            fs::remove_dir(backup).map_err(|_| conflict.into())
         }
-        Err(error) => return Err(format!("Failed to read {}: {error}", path.display())),
-    };
-    let value: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|error| format!("Invalid JSON in {}: {error}", path.display()))?;
-    if !value.is_object() {
-        return Err(format!("Expected a JSON object in {}", path.display()));
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(conflict.into()),
     }
-    Ok(value)
 }
 
-#[cfg(test)]
-fn third_party_mode_at(paths: &ClaudeDesktopLayout) -> Result<bool, String> {
-    Ok(read_config_object(&paths.cfg_official)?["deploymentMode"] == "3p")
-}
-
-/// Change the deployment mode while preserving other native settings.
-fn set_claude_deployment_mode(path: &Path, mode: &str) -> Result<(), String> {
-    let mut cfg = read_config_object(path)?;
-    if let Some(obj) = cfg.as_object_mut() {
-        obj.insert(
-            "deploymentMode".to_string(),
-            serde_json::Value::String(mode.to_string()),
-        );
-    }
-    write_json_file(path, &cfg)
-}
-
-fn profile_meta(path: &Path, apply: bool) -> Result<serde_json::Value, String> {
-    let mut meta = read_config_object(path)?;
-    let entries = meta
-        .as_object_mut()
-        .expect("validated object")
-        .entry("entries")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .ok_or_else(|| format!("Invalid profile entries in {}", path.display()))?;
-    entries.retain(|entry| entry["id"] != CLAUDE_DESKTOP_PROFILE_ID);
-    if apply {
-        entries.push(serde_json::json!({
-            "id": CLAUDE_DESKTOP_PROFILE_ID,
-            "name": CLAUDE_DESKTOP_PROFILE_NAME,
-        }));
-        meta["appliedId"] = serde_json::json!(CLAUDE_DESKTOP_PROFILE_ID);
-    } else if meta["appliedId"] == CLAUDE_DESKTOP_PROFILE_ID {
-        meta.as_object_mut()
-            .expect("validated object")
-            .remove("appliedId");
-    }
-    Ok(meta)
-}
-
-fn desktop_model_id(real_id: &str) -> &str {
-    let id = real_id.trim();
-    let model = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
-    if ["claude", "opus", "sonnet", "fable", "haiku"]
-        .iter()
-        .any(|prefix| {
-            model == *prefix
-                || model
-                    .strip_prefix(*prefix)
-                    .and_then(|rest| rest.strip_prefix('-'))
-                    .is_some_and(|version| !version.is_empty())
-        })
-    {
-        id
-    } else {
-        "claude-opus"
-    }
+pub(crate) fn local_mode_enabled() -> bool {
+    read_json_file(&echobird_dir().join("claudedesktop.json"))
+        .is_some_and(|value| value["mode"] == "firstParty")
 }
 
 pub(super) fn apply_claudedesktop(model_info: &ModelInfo) -> ApplyResult {
-    let paths = match resolve_claudedesktop_paths() {
-        Some(p) => p,
-        None => {
-            return ApplyResult {
-                success: false,
-                message: "Cannot resolve the Claude Desktop configuration directory.".to_string(),
-            };
-        }
+    let Some(paths) = resolve_claudedesktop_paths() else {
+        return result(Err(
+            "Cannot resolve Claude Desktop configuration directory.".into(),
+        ));
     };
-
-    apply_claudedesktop_at(
+    result(apply_at(
         model_info,
         &paths,
         &echobird_dir().join("claudedesktop.json"),
+    ))
+}
+
+fn result(value: Result<(), String>) -> ApplyResult {
+    match value {
+        Ok(()) => ApplyResult {
+            success: true,
+            message: "Claude Desktop configured. Restart Claude Desktop to apply the selection."
+                .into(),
+        },
+        Err(message) => ApplyResult {
+            success: false,
+            message,
+        },
+    }
+}
+
+pub(super) fn model_parameters(info: &ModelInfo) -> Result<(&str, &str, &str), String> {
+    let base = info
+        .anthropic_url
+        .as_deref()
+        .or(info.base_url.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("Base URL is empty.")?;
+    let url = url::Url::parse(base).map_err(|_| "Invalid model endpoint.")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Invalid model endpoint.".into());
+    }
+    let key = info.api_key.as_deref().unwrap_or_default();
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    if key.is_empty() && !local {
+        return Err("API Key is empty.".into());
+    }
+    let model = info
+        .model
+        .as_deref()
+        .or(info.name.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("Select a model first.")?;
+    // Resolve a Smart Access catalog before publishing native configuration.
+    super::switching::models(info)?;
+    Ok((base, key, model))
+}
+
+fn apply_at(info: &ModelInfo, paths: &ClaudeDesktopLayout, relay: &Path) -> Result<(), String> {
+    let (base, key, model) = model_parameters(info)?;
+    let _lock = native_account_files::DirectoryLock::acquire(relay)?;
+    let mut official = native_account_files::object(&paths.cfg_official)?;
+    let mut threep = native_account_files::object(&paths.cfg_threep)?;
+    let egress = egress::retire(&paths.lib_dir)?;
+    let mut transaction = Transaction::guarded();
+    let backup = backup_library(paths);
+    clear_empty_backup_conflict(
+        &paths.lib_dir,
+        &backup,
+        "Claude Desktop has an unrecovered profile backup.",
+    )?;
+    official["deploymentMode"] = json!("1p");
+    threep["deploymentMode"] = json!("1p");
+    let config = json!({"mode":"firstParty", "baseUrl":base.trim_end_matches('/'),
+        "apiKey":if key.is_empty() { "local-no-auth" } else {key},
+        "actualModel":model,"modelName":info.name.as_deref().unwrap_or(model),
+        "relayMode":true,"oneMContext":info.one_m_context,"webSearch":info.web_search});
+    transaction.replace(&paths.cfg_official, &native_account_files::json(&official)?)?;
+    transaction.replace(&paths.cfg_threep, &native_account_files::json(&threep)?)?;
+    transaction.replace(relay, &native_account_files::json(&config)?)?;
+    // A gateway profile can force 3p even when deploymentMode is 1p. Retain
+    // the complete directory for restoring native profiles and unknown fields.
+    if paths.lib_dir.exists() {
+        fs::rename(&paths.lib_dir, &backup)
+            .map_err(|error| format!("Cannot preserve Claude profiles: {error}"))?;
+    }
+    transaction.commit();
+    if let Some(egress) = egress {
+        egress.commit();
+    }
+    Ok(())
+}
+
+pub(crate) fn relay_path() -> PathBuf {
+    echobird_dir().join("claudedesktop.json")
+}
+
+pub(crate) fn prepare_cowork_proxy(port: u16) -> Result<(), String> {
+    let paths = resolve_claudedesktop_paths().ok_or("Cannot resolve Claude Desktop profiles.")?;
+    let _lock = native_account_files::DirectoryLock::acquire(&relay_path())?;
+    egress::write_proxy(&paths.lib_dir, port)
+}
+
+pub(crate) fn clear_cowork_proxy() -> Result<(), String> {
+    let paths = resolve_claudedesktop_paths().ok_or("Cannot resolve Claude Desktop profiles.")?;
+    let _lock = native_account_files::DirectoryLock::acquire(&relay_path())?;
+    if let Some(egress) = egress::retire(&paths.lib_dir)? {
+        egress.commit();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn restore_at(paths: &ClaudeDesktopLayout, relay: &Path) -> Result<(), String> {
+    restore_with(paths, relay, |_| Ok(()))
+}
+
+pub(crate) fn restore_with<T>(
+    paths: &ClaudeDesktopLayout,
+    relay: &Path,
+    finish: impl FnOnce(&mut Transaction) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = native_account_files::DirectoryLock::acquire(relay)?;
+    let mut official = native_account_files::object(&paths.cfg_official)?;
+    let mut threep = native_account_files::object(&paths.cfg_threep)?;
+    let egress = egress::retire(&paths.lib_dir)?;
+    let mut transaction = Transaction::guarded();
+    let backup = backup_library(paths);
+    clear_empty_backup_conflict(
+        &paths.lib_dir,
+        &backup,
+        "Claude Desktop profiles changed while local mode was active.",
+    )?;
+    official["deploymentMode"] = json!("1p");
+    threep["deploymentMode"] = json!("1p");
+    transaction.replace(&paths.cfg_official, &native_account_files::json(&official)?)?;
+    transaction.replace(&paths.cfg_threep, &native_account_files::json(&threep)?)?;
+    // Retire EchoBird's legacy 3p profile during upgrade as well as restore.
+    let library = if backup.exists() {
+        &backup
+    } else {
+        &paths.lib_dir
+    };
+    let meta_path = library.join("_meta.json");
+    if meta_path.exists() {
+        let mut meta = native_account_files::object(&meta_path)?;
+        if let Some(entries) = meta.get_mut("entries") {
+            let entries = entries
+                .as_array_mut()
+                .ok_or("Invalid Claude profile entries.")?;
+            entries.retain(|entry| entry["id"] != CLAUDE_DESKTOP_PROFILE_ID);
+        }
+        if meta["appliedId"] == CLAUDE_DESKTOP_PROFILE_ID {
+            meta.as_object_mut().unwrap().remove("appliedId");
+        }
+        transaction.replace(&meta_path, &native_account_files::json(&meta)?)?;
+    }
+    transaction.remove(&library.join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json")))?;
+    transaction.remove(relay)?;
+    let moved_library = backup.exists();
+    if moved_library {
+        fs::rename(&backup, &paths.lib_dir)
+            .map_err(|error| format!("Cannot restore Claude profiles: {error}"))?;
+    }
+    match finish(&mut transaction) {
+        Ok(value) => {
+            transaction.commit();
+            if let Some(egress) = egress {
+                egress.commit();
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            // The transaction's recorded profile paths are in the backup.
+            if moved_library {
+                fs::rename(&paths.lib_dir, &backup).map_err(|rollback| {
+                    format!("{error}. Cannot roll back Claude profiles: {rollback}")
+                })?;
+            }
+            Err(error)
+        }
+    }
+}
+
+pub(super) fn read_for_import() -> Vec<ModelInfo> {
+    if let Some(models) = resolve_claudedesktop_paths()
+        .as_ref()
+        .and_then(read_native_gateway_models)
+    {
+        return models;
+    }
+    read_claudedesktop().into_iter().collect()
+}
+
+fn read_native_gateway_models(paths: &ClaudeDesktopLayout) -> Option<Vec<ModelInfo>> {
+    // Read the active gateway profile. A discovered model catalogue or a signed-in
+    // cloud gateway is not sufficient to reconstruct reusable API models.
+    let metadata = read_json_file(&paths.lib_dir.join("_meta.json"))?;
+    let id = metadata.get("appliedId")?.as_str()?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    let profile = read_json_file(&paths.lib_dir.join(format!("{id}.json")))?;
+    if profile["inferenceProvider"] != "gateway" {
+        return None;
+    }
+    let base = profile["inferenceGatewayBaseUrl"].as_str()?;
+    let key = profile["inferenceGatewayApiKey"].as_str()?;
+    let list = profile["inferenceModels"].as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|entry| {
+                let model = entry.as_str().or_else(|| entry["name"].as_str())?;
+                serde_json::from_value(json!({
+                    "model": model,
+                    "anthropicUrl": base.trim_end_matches('/').trim_end_matches("/v1"),
+                    "apiKey": key,
+                    "protocol": "anthropic"
+                }))
+                .ok()
+            })
+            .collect(),
     )
 }
 
-fn apply_claudedesktop_at(
-    model_info: &ModelInfo,
-    paths: &ClaudeDesktopLayout,
-    relay_path: &Path,
-) -> ApplyResult {
-    // The frontend's AppManagerProvider.applyModel collapses the chosen
-    // protocol's URL into `base_url` when sending to the backend (the
-    // long-standing claudecode convention — see line `const apiUrl =
-    // useAnthropicUrl ? model.anthropicUrl! : model.baseUrl`). For
-    // claudedesktop the picked model's Anthropic endpoint will arrive
-    // in `base_url` with `protocol == "anthropic"`. Accept either field
-    // so we work today and stay compatible if the frontend ever sends
-    // `anthropic_url` explicitly. The AppManager protocol filter is the
-    // real gate that ensures the URL is actually Anthropic-shaped.
-    let anthropic_url = model_info
-        .anthropic_url
-        .as_deref()
-        .or(model_info.base_url.as_deref())
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(|u| u.trim_end_matches('/').to_string());
-    let anthropic_url = match anthropic_url {
-        Some(u) => u,
-        None => {
-            return ApplyResult {
-                success: false,
-                message: "Base URL is empty. Pick a model first.".to_string(),
-            };
-        }
-    };
-
-    // Mirror the local-provider fallback in `apply_codex` (line 1153):
-    // local LLM proxies (llama.cpp / vllm / sglang under our unified
-    // proxy) don't require an API key, so an empty user-supplied key
-    // is legitimate when the upstream is loopback. Substitute a
-    // non-empty sentinel for Desktop's gateway authentication field.
-    let raw_api_key = model_info.api_key.as_deref().unwrap_or("");
-    let is_local_provider =
-        anthropic_url.contains("127.0.0.1") || anthropic_url.contains("localhost");
-    let api_key = if raw_api_key.is_empty() {
-        if is_local_provider {
-            "local-no-auth".to_string()
-        } else {
-            return ApplyResult {
-                success: false,
-                message: "API Key is empty, cannot apply Claude Desktop config.".to_string(),
-            };
-        }
-    } else {
-        raw_api_key.to_string()
-    };
-
-    let real_model_id = model_info
-        .model
-        .as_deref()
-        .or(model_info.name.as_deref())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("");
-
-    let profile_path = paths
-        .lib_dir
-        .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json"));
-    let mut profile = match read_config_object(&profile_path) {
-        Ok(profile) => profile,
-        Err(message) => {
-            return ApplyResult {
-                success: false,
-                message,
-            }
-        }
-    };
-    if let Some(enabled) = model_info.web_search {
-        let disabled = profile
-            .as_object_mut()
-            .unwrap()
-            .entry("disabledBuiltinTools")
-            .or_insert_with(|| serde_json::json!([]));
-        let Some(tools) = disabled
-            .as_array_mut()
-            .filter(|tools| tools.iter().all(serde_json::Value::is_string))
-        else {
-            return ApplyResult {
-                success: false,
-                message: "Claude Desktop's disabled tools setting is invalid. Nothing was changed."
-                    .into(),
-            };
-        };
-        tools.retain(|tool| tool != "WebSearch");
-        if !enabled {
-            tools.push(serde_json::json!("WebSearch"));
-        }
-    }
-
-    let meta_path = paths.lib_dir.join("_meta.json");
-    let meta = match profile_meta(&meta_path, true) {
-        Ok(meta) => meta,
-        Err(message) => {
-            return ApplyResult {
-                success: false,
-                message,
-            }
-        }
-    };
-    // Validate both files before changing either one.
-    for path in [&paths.cfg_official, &paths.cfg_threep] {
-        if let Err(message) = read_config_object(path) {
-            return ApplyResult {
-                success: false,
-                message,
-            };
-        }
-    }
-    if let Err(e) = set_claude_deployment_mode(&paths.cfg_official, "3p") {
-        return ApplyResult {
-            success: false,
-            message: format!("Failed to set Claude config to 3p mode: {}", e),
-        };
-    }
-    if let Err(e) = set_claude_deployment_mode(&paths.cfg_threep, "3p") {
-        return ApplyResult {
-            success: false,
-            message: format!("Failed to set Claude-3p config to 3p mode: {}", e),
-        };
-    }
-
-    let _ = fs::create_dir_all(&paths.lib_dir);
-
-    // Profile body — Desktop's gateway reads these on launch. The profile's
-    // display name is NOT a field of this object; it belongs in _meta.json
-    // entries[].name (Desktop's profile picker reads it from there).
-    //
-    // Populate the picker explicitly without requiring the upstream to
-    // implement Desktop's `/v1/models` discovery probe.
-    // `name` is sent directly upstream: retain Claude-like IDs, otherwise use
-    // the provider's Claude alias. Save the actual model independently.
-    let base_model_id = desktop_model_id(real_model_id);
-    let display_name = model_info
-        .name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(real_model_id);
-    // prefer1m selects the 1M variant without decorating the model ID.
-    // We deliberately do NOT set `anthropicFamilyTier` / `isFamilyDefault`.
-    // They were added to try to make the 1M variant the default, which turned
-    // out to be an unfixable Desktop-side bug. Worse, hardcoding a tier
-    // mislabels models: the name may be the real upstream id
-    // (e.g. a Sonnet model), so tagging it "opus" makes Desktop's opus alias
-    // resolve to a Sonnet model. The tier alias is optional — Desktop keeps the
-    // model usable without it.
-    let mut model_entry = serde_json::Map::new();
-    model_entry.insert(
-        "name".to_string(),
-        serde_json::Value::String(base_model_id.to_string()),
-    );
-    model_entry.insert(
-        "labelOverride".to_string(),
-        serde_json::Value::String(display_name.to_string()),
-    );
-    model_entry.insert("supports1m".to_string(), serde_json::Value::Bool(true));
-    model_entry.insert(
-        "prefer1m".to_string(),
-        serde_json::Value::Bool(model_info.one_m_context.unwrap_or(false)),
-    );
-    let model_entry = serde_json::Value::Object(model_entry);
-    let updates = serde_json::json!({
-        "disableDeploymentModeChooser": true,
-        "inferenceGatewayApiKey": api_key,
-        "inferenceGatewayAuthScheme": "bearer",
-        "inferenceGatewayBaseUrl": anthropic_url,
-        "inferenceModels": [model_entry],
-        "inferenceProvider": "gateway",
-        // Claude Desktop 3P mode derives the built-in web_fetch egress policy
-        // from this field. Without it, egress falls back to the gateway host
-        // only (127.0.0.1), so web_fetch can't reach external URLs. ["*"]
-        // lets web_fetch fetch any URL the user asks Claude to fetch.
-        "coworkEgressAllowedHosts": ["*"],
-    });
-    profile
-        .as_object_mut()
-        .unwrap()
-        .extend(updates.as_object().unwrap().clone());
-    if let Err(e) = write_json_file(&profile_path, &profile) {
-        return ApplyResult {
-            success: false,
-            message: format!("Failed to write Claude Desktop profile: {}", e),
-        };
-    }
-
-    // Meta — Desktop reads `appliedId` to know which profile is active,
-    // and `entries[]` to populate the in-app profile picker. Without the
-    // entries array the picker won't render our profile as named.
-    if let Err(message) = write_json_file(&meta_path, &meta) {
-        return ApplyResult {
-            success: false,
-            message,
-        };
-    }
-
-    // Preserve actual identity for configuration reads and official restore.
-    let relay = serde_json::json!({
-        "baseUrl": anthropic_url,
-        "apiKey": api_key,
-        "actualModel": real_model_id,
-        "modelName": model_info.name.as_deref().unwrap_or(real_model_id),
-        "relayMode": true,
-    });
-    if let Err(e) = write_json_file(relay_path, &relay) {
-        return ApplyResult {
-            success: false,
-            message: format!("Failed to write Claude Desktop relay file: {}", e),
-        };
-    }
-
-    ApplyResult {
-        success: true,
-        message:
-            "Claude Desktop configured. Please fully quit and reopen Claude Desktop for the change to take effect."
-                .to_string(),
-    }
-}
-
-pub(super) fn restore_claudedesktop_to_official() -> ApplyResult {
-    let paths = match resolve_claudedesktop_paths() {
-        Some(p) => p,
-        None => {
-            return ApplyResult {
-                success: true,
-                message: "Claude Desktop is not supported on this OS — nothing to restore."
-                    .to_string(),
-            };
-        }
-    };
-
-    restore_claudedesktop_at(&paths, &echobird_dir().join("claudedesktop.json"))
-}
-
-fn restore_claudedesktop_at(paths: &ClaudeDesktopLayout, relay_path: &Path) -> ApplyResult {
-    match restore_claudedesktop_files(paths, relay_path) {
-        Ok(()) => ApplyResult {
-            success: true,
-            message: "Claude Desktop restored to official provider. Please fully quit and reopen Claude Desktop.".into(),
-        },
-        Err(message) => ApplyResult { success: false, message },
-    }
-}
-
-fn remove_config_file(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Failed to remove {}: {error}", path.display())),
-    }
-}
-
-fn restore_claudedesktop_files(
-    paths: &ClaudeDesktopLayout,
-    relay_path: &Path,
-) -> Result<(), String> {
-    let meta_path = paths.lib_dir.join("_meta.json");
-    let meta = profile_meta(&meta_path, false)?;
-    for path in [&paths.cfg_official, &paths.cfg_threep] {
-        read_config_object(path)?;
-    }
-    // Keep the working profile and relay if either native config cannot be updated.
-    set_claude_deployment_mode(&paths.cfg_official, "1p")?;
-    set_claude_deployment_mode(&paths.cfg_threep, "1p")?;
-
-    if meta.as_object().is_some_and(|obj| obj.len() == 1)
-        && meta["entries"].as_array().is_some_and(Vec::is_empty)
-    {
-        remove_config_file(&meta_path)?;
-    } else {
-        write_json_file(&meta_path, &meta)?;
-    }
-
-    let profile_path = paths
-        .lib_dir
-        .join(format!("{}.json", CLAUDE_DESKTOP_PROFILE_ID));
-    remove_config_file(&profile_path)?;
-
-    // Drop the relay file so anthropic_proxy stops accepting requests
-    // for the previously-applied provider. (The proxy keeps running and
-    // returns 503 on a missing relay — graceful no-op for any stale
-    // request still in flight.)
-    remove_config_file(relay_path)
-}
-
 pub(super) fn read_claudedesktop() -> Option<ModelInfo> {
-    // Saved state retains the actual model even when Desktop uses an alias.
-    let relay_path = echobird_dir().join("claudedesktop.json");
-    let relay = read_json_file(&relay_path)?;
-
-    let anthropic_url = relay
-        .get("baseUrl")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let api_key = relay
-        .get("apiKey")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
+    let relay = read_json_file(&echobird_dir().join("claudedesktop.json"))?;
     Some(ModelInfo {
-        name: relay
-            .get("modelName")
-            .and_then(|v| v.as_str())
-            .map(String::from),
-        model: relay
-            .get("actualModel")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        name: relay["modelName"].as_str().map(String::from),
+        model: relay["actualModel"].as_str().map(String::from),
         base_url: None,
-        api_key,
-        anthropic_url: Some(anthropic_url),
-        protocol: Some("anthropic".to_string()),
+        api_key: relay["apiKey"].as_str().map(String::from),
+        anthropic_url: relay["baseUrl"].as_str().map(String::from),
+        protocol: Some("anthropic".into()),
         display_model: None,
         relay_mode: None,
-        web_search: None,
+        web_search: relay["webSearch"].as_bool(),
         image_input: None,
-        one_m_context: None,
+        one_m_context: relay["oneMContext"].as_bool(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::smart_router::catalog::with_test_models;
+    use crate::services::tool_config_manager::switching::{test_info, TestDir};
 
     #[test]
-    fn rejects_damaged_configs_before_applying_or_removing_proxy_files() {
-        let dir = std::env::temp_dir().join(format!("claude-damaged-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir);
-        let relay = dir.join("relay.json");
-        let profile = paths
-            .lib_dir
-            .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json"));
-        let info: ModelInfo = serde_json::from_value(serde_json::json!({
-            "model": "test", "baseUrl": "https://example.test", "apiKey": "fixture"
-        }))
-        .unwrap();
-        write_json_file(
-            &paths.cfg_official,
-            &serde_json::json!({"deploymentMode":"3p", "mcpServers":{"keep":{}}}),
+    fn imports_explicit_models_from_only_the_applied_gateway_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = claudedesktop_paths_at(root.path());
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(
+            paths.lib_dir.join("_meta.json"),
+            br#"{"appliedId":"active"}"#,
         )
         .unwrap();
-        write_json_file(&paths.cfg_threep, &serde_json::json!({})).unwrap();
-        write_json_file(&relay, &serde_json::json!({"keep":true})).unwrap();
-        write_json_file(&profile, &serde_json::json!({"keep":true})).unwrap();
-        let original = fs::read(&paths.cfg_official).unwrap();
-        for damaged in ["{broken", "[]", "null"] {
-            fs::write(&paths.cfg_threep, damaged).unwrap();
-            assert!(!apply_claudedesktop_at(&info, &paths, &relay).success);
-            assert!(!restore_claudedesktop_at(&paths, &relay).success);
-            assert_eq!(fs::read_to_string(&paths.cfg_threep).unwrap(), damaged);
-            assert_eq!(fs::read(&paths.cfg_official).unwrap(), original);
-            assert!(relay.exists());
-            assert!(profile.exists());
-        }
-        // A directory at the file path produces a portable I/O failure, even as root.
-        fs::remove_file(&paths.cfg_threep).unwrap();
-        fs::create_dir(&paths.cfg_threep).unwrap();
-        assert!(!restore_claudedesktop_at(&paths, &relay).success);
-        assert!(relay.exists());
-        fs::remove_dir_all(dir).unwrap();
+        let active = paths.lib_dir.join("active.json");
+        let original = br#"{"inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://relay.example/v1","inferenceGatewayApiKey":"fixture","inferenceModels":["model-one",{"name":"model-two"}]}"#;
+        fs::write(&active, original).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"unused").unwrap();
+        let models = read_native_gateway_models(&paths).unwrap();
+        assert_eq!(
+            models
+                .iter()
+                .filter_map(|model| model.model.as_deref())
+                .collect::<Vec<_>>(),
+            ["model-one", "model-two"]
+        );
+        assert!(models
+            .iter()
+            .all(|model| model.anthropic_url.as_deref() == Some("https://relay.example")));
+        assert_eq!(fs::read(&active).unwrap(), original);
     }
 
-    #[test]
-    fn keeps_other_profiles_and_reports_cleanup_failures() {
-        let dir = std::env::temp_dir().join(format!("claude-profiles-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir);
-        let relay = dir.join("relay.json");
-        let meta_path = paths.lib_dir.join("_meta.json");
-        let original = serde_json::json!({"appliedId":"other", "entries":[{"id":"other","name":"Other"}],"unknown":42});
-        write_json_file(&meta_path, &original).unwrap();
-        let info: ModelInfo = serde_json::from_value(serde_json::json!({
-            "model":"test", "baseUrl":"https://example.test", "apiKey":"fixture"
-        }))
-        .unwrap();
-        assert!(apply_claudedesktop_at(&info, &paths, &relay).success);
-        assert_eq!(
-            read_json_file(&meta_path).unwrap()["entries"]
-                .as_array()
+    #[tokio::test]
+    #[ignore = "explicitly stops an installed, running Claude Desktop without configuration writes"]
+    async fn running_client_is_stopped_before_local_identity_switch() {
+        assert!(
+            crate::services::process_manager::desktop_tool_is_running("claudedesktop")
+                .await
                 .unwrap()
-                .len(),
-            2
         );
-        assert!(restore_claudedesktop_at(&paths, &relay).success);
-        let meta = read_json_file(&meta_path).unwrap();
-        assert_eq!(meta["entries"], original["entries"]);
-        assert_eq!(meta["unknown"], 42);
-        assert!(meta.get("appliedId").is_none());
-
-        // A failed relay deletion must be visible rather than claiming success.
-        fs::create_dir(&relay).unwrap();
-        assert!(!restore_claudedesktop_at(&paths, &relay).success);
-        fs::remove_dir_all(dir).unwrap();
+        let relay = echobird_dir().join("claudedesktop.json");
+        let before = fs::metadata(&relay)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        crate::services::process_manager::stop_desktop_for_account("claudedesktop")
+            .await
+            .unwrap();
+        let after = fs::metadata(&relay)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        assert_eq!(before, after);
+        assert!(
+            !crate::services::process_manager::desktop_tool_is_running("claudedesktop")
+                .await
+                .unwrap()
+        );
     }
-    use serde_json::json;
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_resolves_desktop_config_in_xdg_directory() {
-        let root = dirs::config_dir().unwrap();
-        let paths =
-            resolve_claudedesktop_paths().expect("Linux must support Desktop model switching");
+    fn model_validation_rejects_invalid_input_before_switch_preparation() {
+        let mut info = test_info();
+        info.base_url = Some("file:///fixture".into());
+        assert!(model_parameters(&info).is_err());
+        info.base_url = Some("https://fixture.invalid".into());
+        info.api_key = None;
+        assert!(model_parameters(&info).is_err());
+        info.base_url = Some("http://127.0.0.1:53683/v1".into());
+        assert!(model_parameters(&info).is_ok());
+        info.model = Some(String::new());
+        assert!(model_parameters(&info).is_err());
+    }
+
+    #[test]
+    fn applies_first_party_and_preserves_profiles_across_repeated_switches() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"original-profile").unwrap();
+        let relay = root.path().join("state/relay.json");
+        let mut info = test_info();
+        info.base_url = Some("https://example.com/anthropic".into());
+        info.model = Some("custom-model".into());
+        apply_at(&info, &paths, &relay).unwrap();
+        apply_at(&info, &paths, &relay).unwrap();
         assert_eq!(
-            paths.cfg_official,
-            root.join("Claude/claude_desktop_config.json")
+            native_account_files::object(&paths.cfg_official).unwrap()["deploymentMode"],
+            "1p"
         );
         assert_eq!(
-            paths.cfg_threep,
-            root.join("Claude-3p/claude_desktop_config.json")
+            native_account_files::object(&relay).unwrap()["actualModel"],
+            "custom-model"
         );
-        assert_eq!(paths.lib_dir, root.join("Claude-3p/configLibrary"));
+        assert!(!paths.lib_dir.exists());
+        restore_at(&paths, &relay).unwrap();
+        assert_eq!(
+            fs::read(paths.lib_dir.join("other.json")).unwrap(),
+            b"original-profile"
+        );
+        assert!(!relay.exists());
     }
 
     #[test]
-    fn desktop_direct_models_automatically_choose_client_id_and_keep_real_identity() {
-        let dir = std::env::temp_dir().join(format!("desktop-direct-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir);
-        let relay_path = dir.join("saved.json");
-        for (model, expected) in [
-            ("claude-opus-5-5", "claude-opus-5-5"),
-            ("anthropic/claude-sonnet-5", "anthropic/claude-sonnet-5"),
-            ("vendor/Haiku-5", "vendor/Haiku-5"),
-            ("  vendor/Claude-opus-5-5  ", "vendor/Claude-opus-5-5"),
-            ("OPUS-5.5", "OPUS-5.5"),
-            ("fable-5-1", "fable-5-1"),
-            ("sonnet", "sonnet"),
-            ("deepseek-flash", "claude-opus"),
-            ("vendor/mimo-pro", "claude-opus"),
-            ("my-claude-model", "claude-opus"),
-            ("opuslike-model", "claude-opus"),
-            ("sonnet-", "claude-opus"),
-        ] {
-            for legacy_mode in [None, Some(false), Some(true)] {
-                for one_m in [false, true] {
-                    let info: ModelInfo = serde_json::from_value(json!({
-                        "name": "Actual model display name",
-                        "model": model,
-                        "baseUrl": "https://upstream.example/anthropic",
-                        "apiKey": "fixture-key",
-                        "relayMode": legacy_mode,
-                        "oneMContext": one_m
-                    }))
-                    .unwrap();
-                    let result = apply_claudedesktop_at(&info, &paths, &relay_path);
-                    assert!(result.success, "{}", result.message);
-                    let profile = read_json_file(
-                        &paths
-                            .lib_dir
-                            .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json")),
-                    )
-                    .unwrap();
-                    assert_eq!(
-                        profile["inferenceGatewayBaseUrl"],
-                        "https://upstream.example/anthropic"
-                    );
-                    assert_eq!(profile["inferenceGatewayApiKey"], "fixture-key");
-                    assert_eq!(profile["inferenceModels"][0]["name"], expected);
-                    assert_eq!(
-                        profile["inferenceModels"][0]["labelOverride"],
-                        "Actual model display name"
-                    );
-                    assert_eq!(profile["inferenceModels"][0]["prefer1m"], one_m);
-                    let saved = read_json_file(&relay_path).unwrap();
-                    assert_eq!(saved["actualModel"], model);
-                    assert_eq!(saved["relayMode"], true);
-                }
-            }
-        }
-        fs::remove_dir_all(dir).unwrap();
+    fn retiring_local_mode_restores_the_previous_library_and_rolls_back_on_account_failure() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let relay = root.path().join("state/relay.json");
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"original profile").unwrap();
+        with_test_models(|| apply_at(&test_info(), &paths, &relay)).unwrap();
+        egress::write_proxy(&paths.lib_dir, 35801).unwrap();
+        let before = fs::read(paths.lib_dir.join("_meta.json")).unwrap();
+
+        let failed = restore_with(&paths, &relay, |_| Err::<(), _>("failed auth".into()));
+        assert_eq!(failed.unwrap_err(), "failed auth");
+        assert_eq!(fs::read(paths.lib_dir.join("_meta.json")).unwrap(), before);
+        assert_eq!(
+            fs::read(backup_library(&paths).join("other.json")).unwrap(),
+            b"original profile"
+        );
+        assert!(relay.exists());
+
+        with_test_models(|| apply_at(&test_info(), &paths, &relay)).unwrap();
+        assert!(!paths.lib_dir.exists());
+        egress::write_proxy(&paths.lib_dir, 35802).unwrap();
+        restore_at(&paths, &relay).unwrap();
+        assert_eq!(
+            fs::read(paths.lib_dir.join("other.json")).unwrap(),
+            b"original profile"
+        );
+        assert_eq!(fs::read_dir(&paths.lib_dir).unwrap().count(), 1);
+        assert!(!backup_library(&paths).exists());
     }
 
     #[test]
-    fn desktop_web_search_switch_preserves_other_profile_fields_and_tools() {
-        let dir = std::env::temp_dir().join(format!("desktop-search-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir);
-        let relay = dir.join("saved.json");
-        let profile = paths
-            .lib_dir
-            .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json"));
-        write_json_file(
-            &profile,
-            &json!({"disabledBuiltinTools":["Bash","WebSearch"],"custom":{"keep":true}}),
-        )
-        .unwrap();
-        for enabled in [false, false, true, false, true] {
-            let info: ModelInfo = serde_json::from_value(json!({
-                "model":"claude-opus-5-5","baseUrl":"https://provider.example", "apiKey":"fixture", "webSearch":enabled
-            })).unwrap();
-            assert!(apply_claudedesktop_at(&info, &paths, &relay).success);
-            let saved = read_json_file(&profile).unwrap();
-            assert_eq!(saved["custom"], json!({"keep":true}));
-            assert_eq!(
-                saved["disabledBuiltinTools"],
-                if enabled {
-                    json!(["Bash"])
-                } else {
-                    json!(["Bash", "WebSearch"])
-                }
-            );
-        }
-        fs::remove_dir_all(dir).unwrap();
+    fn switches_with_an_empty_conflicting_backup_and_preserves_live_profiles() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let relay = root.path().join("state/relay.json");
+        let backup = backup_library(&paths);
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"live-profile").unwrap();
+        fs::create_dir(&backup).unwrap();
+
+        with_test_models(|| apply_at(&test_info(), &paths, &relay)).unwrap();
+
+        assert!(!paths.lib_dir.exists());
+        assert_eq!(
+            fs::read(backup.join("other.json")).unwrap(),
+            b"live-profile"
+        );
+        assert!(relay.is_file());
+
+        restore_at(&paths, &relay).unwrap();
+        assert_eq!(
+            fs::read(paths.lib_dir.join("other.json")).unwrap(),
+            b"live-profile"
+        );
+        assert!(!backup.exists());
     }
 
     #[test]
-    fn desktop_invalid_tool_policy_does_not_partially_enable_third_party_mode() {
-        let dir =
-            std::env::temp_dir().join(format!("desktop-search-invalid-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir);
-        let relay = dir.join("saved.json");
-        let profile = paths
-            .lib_dir
-            .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json"));
-        let original = json!({"disabledBuiltinTools":"user-config"});
-        write_json_file(&profile, &original).unwrap();
-        let info: ModelInfo = serde_json::from_value(json!({
-            "model":"claude-opus-5-5","baseUrl":"https://provider.example", "apiKey":"fixture", "webSearch":false
-        })).unwrap();
-        assert!(!apply_claudedesktop_at(&info, &paths, &relay).success);
-        assert_eq!(read_json_file(&profile).unwrap(), original);
+    fn restores_official_with_an_empty_conflicting_backup() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let relay = root.path().join("relay.json");
+        let backup = backup_library(&paths);
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"live-profile").unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(&relay, br#"{"mode":"firstParty"}"#).unwrap();
+
+        restore_at(&paths, &relay).unwrap();
+
+        assert!(!relay.exists());
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read(paths.lib_dir.join("other.json")).unwrap(),
+            b"live-profile"
+        );
+    }
+
+    #[test]
+    fn preserves_both_libraries_when_a_conflicting_backup_contains_files() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let relay = root.path().join("relay.json");
+        let backup = backup_library(&paths);
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::write(paths.lib_dir.join("other.json"), b"live-profile").unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join(".hidden"), b"backup-profile").unwrap();
+
+        assert_eq!(
+            with_test_models(|| apply_at(&test_info(), &paths, &relay)).unwrap_err(),
+            "Claude Desktop has an unrecovered profile backup."
+        );
+        assert_eq!(
+            restore_at(&paths, &relay).unwrap_err(),
+            "Claude Desktop profiles changed while local mode was active."
+        );
+        assert_eq!(
+            fs::read(paths.lib_dir.join("other.json")).unwrap(),
+            b"live-profile"
+        );
+        assert_eq!(fs::read(backup.join(".hidden")).unwrap(), b"backup-profile");
+        assert!(!relay.exists());
         assert!(!paths.cfg_official.exists());
         assert!(!paths.cfg_threep.exists());
-        assert!(!relay.exists());
-        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_a_conflicting_backup_link_to_an_empty_directory() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let backup = backup_library(&paths);
+        let target = root.path().join("empty");
+        fs::create_dir_all(&paths.lib_dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &backup).unwrap();
+
+        assert!(clear_empty_backup_conflict(&paths.lib_dir, &backup, "conflict").is_err());
+
+        assert_eq!(fs::read_link(backup).unwrap(), target);
+        assert!(target.is_dir());
     }
 
     #[test]
-    fn switches_desktop_models_and_restores_official_without_changing_cli_or_user_settings() {
-        let dir =
-            std::env::temp_dir().join(format!("echobird-claude-desktop-{}", uuid::Uuid::new_v4()));
-        let paths = claudedesktop_paths_at(&dir.join(".config"));
-        let relay_path = dir.join(".echobird/claudedesktop.json");
-        let cli_path = dir.join(".claude/settings.json");
-        let cli_config = json!({"env":{"ANTHROPIC_MODEL":"cli-model"}});
-        write_json_file(&cli_path, &cli_config).unwrap();
-        let settings = json!({"mcpServers":{"demo":{"command":"demo"}},"theme":"dark"});
-        for path in [&paths.cfg_official, &paths.cfg_threep] {
-            write_json_file(path, &settings).unwrap();
-        }
-        assert!(!third_party_mode_at(&paths).unwrap());
-        let profile_path = paths
-            .lib_dir
-            .join(format!("{CLAUDE_DESKTOP_PROFILE_ID}.json"));
-        for relay_mode in [false, true] {
-            let model = if relay_mode {
-                "second-model"
-            } else {
-                "first-model"
-            };
-            let info: ModelInfo = serde_json::from_value(json!({
-                "model": model,
-                "baseUrl": "https://example.test/anthropic",
-                "apiKey": "test-key",
-                "relayMode": relay_mode,
-                "oneMContext": relay_mode
-            }))
-            .unwrap();
-            let result = apply_claudedesktop_at(&info, &paths, &relay_path);
-            assert!(result.success, "{}", result.message);
-            assert!(third_party_mode_at(&paths).unwrap());
-            let profile = read_json_file(&profile_path).unwrap();
-            assert_eq!(profile["inferenceModels"][0]["labelOverride"], model);
-            assert_eq!(profile["inferenceModels"][0]["prefer1m"], relay_mode);
-            assert_eq!(profile["inferenceModels"][0]["name"], "claude-opus");
-            assert_eq!(
-                profile["inferenceGatewayBaseUrl"],
-                "https://example.test/anthropic"
-            );
-            assert_eq!(read_json_file(&relay_path).unwrap()["actualModel"], model);
-            assert_eq!(
-                read_json_file(&paths.lib_dir.join("_meta.json")).unwrap()["appliedId"],
-                CLAUDE_DESKTOP_PROFILE_ID
-            );
-            for path in [&paths.cfg_official, &paths.cfg_threep] {
-                assert_eq!(read_json_file(path).unwrap()["deploymentMode"], "3p");
-            }
-        }
-        assert!(restore_claudedesktop_at(&paths, &relay_path).success);
-        assert!(!third_party_mode_at(&paths).unwrap());
-        assert!(!profile_path.exists());
-        assert!(!paths.lib_dir.join("_meta.json").exists());
-        assert!(!relay_path.exists());
-        for path in [&paths.cfg_official, &paths.cfg_threep] {
-            let config = read_json_file(path).unwrap();
-            assert_eq!(config["deploymentMode"], "1p");
-            assert_eq!(config["mcpServers"], settings["mcpServers"]);
-            assert_eq!(config["theme"], settings["theme"]);
-        }
-        assert_eq!(read_json_file(&cli_path).unwrap(), cli_config);
-        fs::remove_dir_all(dir).unwrap();
+    fn invalid_native_config_does_not_change_other_files() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        fs::create_dir_all(paths.cfg_threep.parent().unwrap()).unwrap();
+        fs::write(&paths.cfg_threep, b"broken").unwrap();
+        let relay = root.path().join("relay.json");
+        assert!(apply_at(&test_info(), &paths, &relay).is_err());
+        assert!(!paths.cfg_official.exists());
+        assert!(!relay.exists());
+    }
+
+    #[test]
+    fn rejects_invalid_upstream_without_publishing_configuration() {
+        let root = TestDir::new();
+        let paths = claudedesktop_paths_at(root.path());
+        let relay = root.path().join("relay.json");
+        let mut info = test_info();
+        info.base_url = Some("file:///tmp/model".into());
+        assert!(apply_at(&info, &paths, &relay).is_err());
+        assert!(!relay.exists());
     }
 }

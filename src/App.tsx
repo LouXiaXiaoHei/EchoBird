@@ -1,3 +1,5 @@
+import { useUsageIslandStore } from './stores/usageIslandStore';
+import { initializeMergedPageFeatures } from './stores/mergedPagesMigration';
 // App.tsx — Tauri application shell (lightweight router)
 // Layout matches the original v1.1.0 structure exactly.
 // Pages extracted to src/pages/ with Provider pattern.
@@ -5,19 +7,20 @@
 
 import { lazy, useState, useEffect } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
-import { fetchVersionManifest } from './config/release';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { listen } from '@tauri-apps/api/event';
 import { IS_MACOS } from './utils/platform';
 import { Sidebar, PageType, ToastProvider, ConfirmDialogProvider } from './components';
 import { isNewerVersion } from './utils/version';
+import { fetchLatestManifest } from './services/updateManifest';
 import { DownloadProvider } from './components/DownloadContext';
 import { DownloadBar } from './components/DownloadBar';
 import { TitleBar } from './components/TitleBar';
 import { AppBackground } from './components/AppBackground';
 import { OnFirstVisit } from './components/OnFirstVisit';
+import { ResizablePanels } from './components/ResizablePanels';
 import { useModelNexus } from './pages/ModelNexus/context';
-import { getSettings, hideMainWindow } from './api/tauri';
+import { getSettings } from './api/tauri';
 
 import { useI18n } from './hooks/useI18n';
 import { useAutoClaimRewards } from './hooks/useAutoClaimRewards';
@@ -25,15 +28,40 @@ import { useAutoClaimRewards } from './hooks/useAutoClaimRewards';
 // Zustand stores
 import { useToolsStore } from './stores/toolsStore';
 import { useNavigationStore } from './stores/navigationStore';
+import { optionalPagesFromSettings } from './stores/optionalPages';
+const PetsMain = lazy(() =>
+  import('./pages/Pets/Pets').then((module) => ({ default: module.PetsMain }))
+);
+const PetsPanel = lazy(() =>
+  import('./pages/Pets/Pets').then((module) => ({ default: module.PetsPanel }))
+);
+import {
+  RouterStatisticsProvider,
+  RouterStatisticsPanel,
+  RouterStatisticsMain,
+} from './pages/RouterStatistics';
 
 // Shared providers remain mounted; display modules load on first use.
 import { ModelNexusProvider } from './pages/ModelNexus/provider';
 import { AppManagerProvider } from './pages/AppManager/AppManagerProvider';
+import { UsageIslandHost } from './pages/UsageIsland/UsageIslandHost';
 import { LocalServerProvider } from './pages/LocalServer/provider';
 import { MotherAgentProvider } from './pages/MotherAgent/MotherAgentProvider';
 import { AiPulseProvider } from './pages/AiPulse/provider';
 import { FreeModelsProvider, useFreeModels } from './pages/FreeModels/provider';
-import { useMyProjectsStore } from './stores/myProjectsStore';
+import { VoiceInputProvider } from './pages/VoiceInput/provider';
+const UsageIslandMain = lazy(() =>
+  import('./pages/UsageIsland/UsageIsland').then((module) => ({ default: module.UsageIslandMain }))
+);
+const UsageIslandPanel = lazy(() =>
+  import('./pages/UsageIsland/UsageIsland').then((module) => ({ default: module.UsageIslandPanel }))
+);
+const VoiceInputMain = lazy(() =>
+  import('./pages/VoiceInput/VoiceInput').then((module) => ({ default: module.VoiceInputMain }))
+);
+const VoiceInputPanel = lazy(() =>
+  import('./pages/VoiceInput/VoiceInput').then((module) => ({ default: module.VoiceInputPanel }))
+);
 const ModelNexusTitleActions = lazy(() =>
   import('./pages/ModelNexus/ModelNexus').then((module) => ({
     default: module.ModelNexusTitleActions,
@@ -93,18 +121,6 @@ const MotherAgentPanel = lazy(() =>
   import('./pages/MotherAgent/MotherAgentPanel').then((module) => ({
     default: module.MotherAgentPanel,
   }))
-);
-const FeedbackMain = lazy(() =>
-  import('./pages/Feedback').then((module) => ({ default: module.FeedbackMain }))
-);
-const MyProjectsMain = lazy(() =>
-  import('./pages/MyProjects').then((module) => ({ default: module.MyProjectsMain }))
-);
-const MyProjectsPanel = lazy(() =>
-  import('./pages/MyProjects').then((module) => ({ default: module.MyProjectsPanel }))
-);
-const MyProjectsBottom = lazy(() =>
-  import('./pages/MyProjects').then((module) => ({ default: module.MyProjectsBottom }))
 );
 const AiCareerMain = lazy(() =>
   import('./pages/AiCareer').then((module) => ({ default: module.AiCareerMain }))
@@ -180,7 +196,7 @@ function SidebarConnected({ onSettingsClick }: { onSettingsClick: () => void }) 
       activePage={activePage}
       onPageChange={setActivePage}
       agentRunning={agentRunning}
-      hasSmartRouterModels={routers.length > 0}
+      smartRouterGroups={routers}
       smartRouterEnabled={routerEnabled}
       smartRouterTogglePending={routerTogglePending}
       onSmartRouterChange={(enabled) => void setRouterEnabled(enabled)}
@@ -200,20 +216,43 @@ function AppContent() {
   const { t, locale, setLocale } = useI18n();
   const [showSettings, setShowSettings] = useState(false);
   const [showChangelog, setShowChangelog] = useState(false);
+  const [showVoiceGuideOnClose, setShowVoiceGuideOnClose] = useState(false);
 
   // Stores — selector form so App.tsx (the root of the entire tree) only
   // re-renders when activePage flips, not on every motherNewMessage tick.
   const activePage = useNavigationStore((s) => s.activePage);
-  const setActivePage = useNavigationStore((s) => s.setActivePage);
   const setUpdateAvailable = useNavigationStore((s) => s.setUpdateAvailable);
   const scanTools = useToolsStore((s) => s.scanTools);
-  // When a user project is selected on "我的AI项目", the right panel +
-  // bottom bar swap to MyProjectsPanel / MyProjectsBottom (their state is
-  // mutually exclusive with AppManager.selectedTool; see myProjects'
-  // handleSelect). Read from the store at the root level so the swap is a
-  // single conditional render rather than per-component CSS toggles.
-  const selectedUserProjectId = useMyProjectsStore((s) => s.selectedUserProjectId);
-  const useMyProjectsPanel = activePage === 'myProjects' && !!selectedUserProjectId;
+  const featuresReady = useNavigationStore(
+    (state) => state.developerModeReady && state.developerMode
+  );
+  const appsTab = useNavigationStore((state) => state.appsTab);
+  const smartAccessTab = useNavigationStore((state) => state.smartAccessTab);
+  const optionalPages = useNavigationStore((state) => state.optionalPages);
+  const optionalPagesReady = useNavigationStore((state) => state.optionalPagesReady);
+  const enabledPages = optionalPagesReady
+    ? optionalPages
+    : { aiNews: false, aiCareer: false, localLlm: false };
+
+  useEffect(() => {
+    let active = true;
+    let stopMigration: (() => void) | undefined;
+    const islandAtRead = useUsageIslandStore.getState();
+    void getSettings()
+      .then((settings) => {
+        if (!active) return;
+        stopMigration = initializeMergedPageFeatures(settings, islandAtRead);
+        if (!useNavigationStore.getState().optionalPagesReady)
+          useNavigationStore.getState().setOptionalPages(optionalPagesFromSettings(settings));
+      })
+      .catch(() => {
+        if (active) stopMigration = initializeMergedPageFeatures(null, islandAtRead);
+      });
+    return () => {
+      active = false;
+      stopMigration?.();
+    };
+  }, []);
 
   // ── Post-mount work — the window is already shown (main.tsx fires
   // appReady after first paint). Scan installed tools and check for app
@@ -239,6 +278,7 @@ function AppContent() {
           // indistinguishable — showing the notes once on either is the robust
           // choice. Only a downgrade (seen is newer) is skipped.
           if (!seen || isNewerVersion(appVersion, seen)) {
+            setShowVoiceGuideOnClose(true);
             setShowChangelog(true);
           }
           if (seen !== appVersion) {
@@ -248,11 +288,13 @@ function AppContent() {
           /* localStorage unavailable — skip the auto-open */
         }
       }
-      // Returns null when every source is unreachable — stay quiet, as offline
-      // users expect. See config/release.ts for the source order.
-      const manifest = await fetchVersionManifest();
-      if (manifest?.version && appVersion && isNewerVersion(manifest.version, appVersion)) {
-        setUpdateAvailable(manifest.version);
+      try {
+        const data = await fetchLatestManifest();
+        if (data && appVersion && isNewerVersion(data.version, appVersion)) {
+          setUpdateAvailable(data.version);
+        }
+      } catch {
+        /* network error — ignore silently */
       }
     };
     preload();
@@ -281,50 +323,16 @@ function AppContent() {
     };
   }, []);
 
-  // Wire the macOS app-menu items to the same actions as the in-window buttons:
-  // Settings (⌘,) opens the Settings dialog, Feedback opens the Feedback page.
-  // The Rust menu handler emits these events; on Windows/Linux there is no app
-  // menu, so they simply never fire.
+  // The macOS Settings menu item (⌘,) opens the same dialog as the sidebar.
   useEffect(() => {
-    const unlistens: Array<() => void> = [];
-    listen('menu-open-settings', () => setShowSettings(true)).then((u) => unlistens.push(u));
-    listen('menu-open-feedback', () => setActivePage('feedback')).then((u) => unlistens.push(u));
-    return () => unlistens.forEach((u) => u());
-  }, [setActivePage]);
-
-  // Intercept window close to support "minimize to tray" behavior
-  useEffect(() => {
-    const win = getCurrentWindow();
-    const setupCloseHandler = async () => {
-      const unlisten = await win.onCloseRequested(async (event) => {
-        // Check user settings
-        const settings = await getSettings();
-        const closeToTray = settings.closeToTray ?? false;
-
-        if (closeToTray) {
-          // Prevent default close and hide window instead
-          event.preventDefault();
-          await hideMainWindow();
-        }
-        // Otherwise let the window close normally
-      });
-
-      return unlisten;
-    };
-
-    let unlistenFn: (() => void) | null = null;
-    setupCloseHandler()
-      .then((fn) => {
-        unlistenFn = fn;
-      })
-      .catch((err) => {
-        console.error('[App] Failed to setup close handler:', err);
-      });
-
+    let disposed = false;
+    const unlisten = listen('menu-open-settings', () => {
+      if (!disposed) setShowSettings(true);
+    });
+    void unlisten.catch(console.error);
     return () => {
-      if (unlistenFn) {
-        unlistenFn();
-      }
+      disposed = true;
+      void unlisten.then((stop) => stop()).catch(() => {});
     };
   }, []);
 
@@ -342,6 +350,14 @@ function AppContent() {
   }, [activePage]);
 
   const is = (p: PageType) => activePage === p;
+  const appsToolsActive =
+    is('apps') && (appsTab === 'desktop' || appsTab === 'install' || appsTab === 'all');
+  const routerActive = is('freeModels') && smartAccessTab === 'configuration';
+  const feature = (tab: 'pets' | 'usageIsland' | 'statistics') =>
+    featuresReady &&
+    (tab === 'statistics'
+      ? is('freeModels') && smartAccessTab === 'statistics'
+      : is('apps') && appsTab === tab);
 
   return (
     <ToastProvider>
@@ -352,239 +368,283 @@ function AppContent() {
             <MotherAgentProvider>
               <ModelNexusProvider>
                 <AppManagerProvider>
-                  <LocalServerProvider>
-                    <div
-                      className={`relative isolate flex flex-col h-screen w-full bg-cyber-bg overflow-hidden ${isMaximized || IS_MACOS ? '' : 'rounded-xl'}`}
-                    >
-                      <AppBackground />
-                      {/* Title bar */}
-                      <TitleBar
-                        onSettingsClick={() => setShowSettings(true)}
-                        onFeedbackClick={() => setActivePage('feedback')}
-                        onChangelogClick={() => setShowChangelog(true)}
-                      />
-                      <div className="flex flex-1 overflow-hidden text-cyber-text font-sans p-4 gap-0 relative isolate">
-                        {/* Sidebar */}
-                        <SidebarConnected onSettingsClick={() => setShowSettings(true)} />
+                  <LocalServerProvider enabled={enabledPages.localLlm}>
+                    <VoiceInputProvider>
+                      <UsageIslandHost />
+                      <div
+                        className={`app-window-shell relative isolate flex flex-col h-screen w-full bg-cyber-bg overflow-hidden ${isMaximized || IS_MACOS ? '' : 'rounded-xl'}`}
+                      >
+                        <AppBackground />
+                        {/* Title bar */}
+                        <TitleBar />
+                        <div className="flex flex-1 overflow-hidden text-cyber-text font-sans p-4 gap-0 relative isolate">
+                          {/* Sidebar */}
+                          <SidebarConnected onSettingsClick={() => setShowSettings(true)} />
 
-                        {/* Main content wrapper — transparent against page bg, Claude-style */}
-                        <div className="flex-1 flex flex-col overflow-hidden">
-                          {/* Main + Right panel row */}
-                          <div className="flex-1 flex gap-3 overflow-hidden">
-                            <main className="flex-1 flex flex-col overflow-hidden">
-                              <section className="flex-1 flex flex-col overflow-hidden pr-2">
-                                {/* Shared page title bar — fixed-height row so the title sits at the same baseline whether the page has tall action buttons or none */}
-                                <div className="page-title-bar mb-5 flex-shrink-0 flex items-center gap-3 h-10">
-                                  <div className="flex items-baseline gap-3 flex-1 min-w-0">
-                                    <h2 className="cjk-title flex-shrink-0">
-                                      {is('models') && t('page.modelNexus')}
-                                      {is('accounts') && t('page.accountCenter')}
-                                      {is('freeModels') && t('page.freeModels')}
+                          {/* Align 2.5rem page/panel headers with the 1.75rem sidebar brand row. */}
+                          <div
+                            className={`min-w-0 flex-1 flex flex-col -mt-1.5 ${appsToolsActive ? 'overflow-visible' : 'overflow-hidden'}`}
+                          >
+                            {/* Main + Right panel row */}
+                            <RouterStatisticsProvider>
+                              <ResizablePanels>
+                                <main className="min-w-0 flex-1 flex flex-col overflow-hidden">
+                                  <section className="flex-1 flex flex-col overflow-hidden">
+                                    {/* Shared page title bar — fixed-height row so the title sits at the same baseline whether the page has tall action buttons or none */}
+                                    <div className="page-title-bar mb-3 flex-shrink-0 flex items-center gap-3 h-10">
+                                      <div className="flex items-baseline gap-3 flex-1 min-w-0">
+                                        <h2 className="cjk-title flex-shrink-0">
+                                          {is('models') && t('page.modelNexus')}
+                                          {is('accounts') && t('page.accountCenter')}
+                                          {is('freeModels') && t('page.freeModels')}
 
-                                      {is('apps') && t('page.appManager')}
-                                      {is('myProjects') && t('page.myProjects')}
-                                      {is('aiCareer') && t('page.aiCareer')}
-                                      {is('aiNews') && t('page.aiNews')}
-                                      {is('localLlm') && t('page.localServer')}
-                                      {is('mother') && t('page.motherAgent')}
-                                      {is('feedback') && t('page.feedback')}
-                                    </h2>
-                                    <div className="page-kicker truncate" aria-hidden="true">
-                                      {is('models') && 'MODELS'}
-                                      {is('accounts') && 'ACCOUNTS'}
-                                      {is('freeModels') &&
-                                        (locale.startsWith('zh') ? 'ACCESS' : 'ROUTER')}
-                                      {is('apps') && 'DESKTOP'}
-                                      {is('myProjects') && 'VIBE CODING'}
-                                      {is('aiCareer') && 'CAREER'}
-                                      {is('aiNews') && 'NEWS'}
-                                      {is('localLlm') && 'RUNTIME'}
-                                      {is('mother') && 'AGENT'}
-                                      {is('feedback') && 'SUPPORT'}
+                                          {is('apps') && t('page.appManager')}
+                                          {is('aiCareer') && t('page.aiCareer')}
+                                          {is('voice') && t('voice.input')}
+                                          {is('aiNews') && t('page.aiNews')}
+                                          {is('localLlm') && t('page.localServer')}
+                                          {is('mother') && t('page.motherAgent')}
+                                        </h2>
+                                        <div className="page-kicker truncate" aria-hidden="true">
+                                          {is('models') && 'MODELS'}
+                                          {is('accounts') && 'ACCOUNTS'}
+                                          {is('freeModels') &&
+                                            (locale.startsWith('zh') ? 'ACCESS' : 'ROUTER')}
+                                          {is('apps') && 'DESKTOP'}
+                                          {is('aiCareer') && 'CAREER'}
+                                          {is('voice') && 'VOICE'}
+                                          {is('aiNews') && 'NEWS'}
+                                          {is('localLlm') && 'RUNTIME'}
+                                          {is('mother') && 'AGENT'}
+                                        </div>
+                                      </div>
+                                      {/* Title actions — always mounted but hidden */}
+                                      <span className={page(is('models'))}>
+                                        <OnFirstVisit active={is('models')}>
+                                          <ModelNexusTitleActions />
+                                        </OnFirstVisit>
+                                      </span>
+                                      <span className={page(is('accounts'))}>
+                                        <OnFirstVisit active={is('accounts')}>
+                                          <AccountCenterTitleActions />
+                                        </OnFirstVisit>
+                                      </span>
+                                      <span className={page(is('freeModels'))}>
+                                        <OnFirstVisit active={is('freeModels')}>
+                                          <FreeModelsTitleActions />
+                                        </OnFirstVisit>
+                                      </span>
+                                      {enabledPages.aiCareer && (
+                                        <span className={page(is('aiCareer'))}>
+                                          <OnFirstVisit active={is('aiCareer')}>
+                                            <AiCareerTitleActions />
+                                          </OnFirstVisit>
+                                        </span>
+                                      )}
+                                      {enabledPages.aiNews && (
+                                        <span className={page(is('aiNews'))}>
+                                          <OnFirstVisit active={is('aiNews')}>
+                                            <AiPulseTitleActions />
+                                          </OnFirstVisit>
+                                        </span>
+                                      )}
+                                      <span className={page(is('apps'))}>
+                                        <OnFirstVisit active={is('apps')}>
+                                          <AppManagerTitleActions />
+                                        </OnFirstVisit>
+                                      </span>
                                     </div>
+
+                                    {/* Page content — always mounted, CSS hidden */}
+                                    <div className={pageScroll(is('models'))}>
+                                      <OnFirstVisit active={is('models')}>
+                                        <ModelNexusMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    <div
+                                      className={
+                                        is('accounts')
+                                          ? 'flex-1 overflow-y-auto overflow-x-hidden cursor-default'
+                                          : 'hidden'
+                                      }
+                                    >
+                                      <OnFirstVisit active={is('accounts')}>
+                                        <AccountCenterMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    <div
+                                      data-router-center
+                                      className={routerActive ? 'flex-1 overflow-y-auto' : 'hidden'}
+                                    >
+                                      <OnFirstVisit active={routerActive}>
+                                        <FreeModelsMain />
+                                      </OnFirstVisit>
+                                    </div>
+
+                                    <div className={pageBlock(appsToolsActive)}>
+                                      <OnFirstVisit active={appsToolsActive}>
+                                        <AppManagerMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    {feature('pets') && (
+                                      <div className={pageBlock(true)}>
+                                        <OnFirstVisit active>
+                                          <PetsMain />
+                                        </OnFirstVisit>
+                                      </div>
+                                    )}
+                                    <div className={pageBlock(feature('statistics'))}>
+                                      <OnFirstVisit active={feature('statistics')}>
+                                        <RouterStatisticsMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    <div className={pageBlock(feature('usageIsland'))}>
+                                      <OnFirstVisit active={feature('usageIsland')}>
+                                        <UsageIslandMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    {enabledPages.localLlm && (
+                                      <div className={pageBlock(is('localLlm'))}>
+                                        <OnFirstVisit active={is('localLlm')}>
+                                          <LocalServerMain />
+                                        </OnFirstVisit>
+                                      </div>
+                                    )}
+                                    {enabledPages.aiCareer && (
+                                      <div className={pageBlock(is('aiCareer'))}>
+                                        <OnFirstVisit active={is('aiCareer')}>
+                                          <AiCareerMain />
+                                        </OnFirstVisit>
+                                      </div>
+                                    )}
+                                    <div className={pageBlock(is('voice'))}>
+                                      <OnFirstVisit active={is('voice')}>
+                                        <VoiceInputMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                    {enabledPages.aiNews && (
+                                      <div className={pageBlock(is('aiNews'))}>
+                                        <OnFirstVisit active={is('aiNews')}>
+                                          <AiNewsMain />
+                                        </OnFirstVisit>
+                                      </div>
+                                    )}
+                                    {/* MotherAgent: always mounted, hidden via CSS to preserve chat state */}
+                                    <div
+                                      className={`flex-1 flex flex-col overflow-hidden ${is('mother') ? '' : 'hidden'}`}
+                                    >
+                                      <OnFirstVisit active={is('mother')}>
+                                        <MotherAgentMain />
+                                      </OnFirstVisit>
+                                    </div>
+                                  </section>
+                                </main>
+
+                                <aside className="flex flex-col">
+                                  {feature('pets') && (
+                                    <div className={page(true)}>
+                                      <OnFirstVisit active>
+                                        <PetsPanel />
+                                      </OnFirstVisit>
+                                    </div>
+                                  )}
+                                  <div className={page(feature('statistics'))}>
+                                    <OnFirstVisit active={feature('statistics')}>
+                                      <RouterStatisticsPanel />
+                                    </OnFirstVisit>
                                   </div>
-                                  {/* Title actions — always mounted but hidden */}
-                                  <span className={page(is('models'))}>
+                                  <div className={page(feature('usageIsland'))}>
+                                    <OnFirstVisit active={feature('usageIsland')}>
+                                      <UsageIslandPanel />
+                                    </OnFirstVisit>
+                                  </div>
+                                  <div className={page(is('voice'))}>
+                                    <OnFirstVisit active={is('voice')}>
+                                      <VoiceInputPanel />
+                                    </OnFirstVisit>
+                                  </div>
+                                  <div className={page(is('models'))}>
                                     <OnFirstVisit active={is('models')}>
-                                      <ModelNexusTitleActions />
+                                      <ModelNexusPanel />
                                     </OnFirstVisit>
-                                  </span>
-                                  <span className={page(is('accounts'))}>
+                                  </div>
+                                  <div className={page(is('accounts'))}>
                                     <OnFirstVisit active={is('accounts')}>
-                                      <AccountCenterTitleActions />
+                                      <AccountCenterPanel />
                                     </OnFirstVisit>
-                                  </span>
-                                  <span className={page(is('freeModels'))}>
-                                    <OnFirstVisit active={is('freeModels')}>
-                                      <FreeModelsTitleActions />
+                                  </div>
+                                  <div className={page(routerActive)}>
+                                    <OnFirstVisit active={routerActive}>
+                                      <FreeModelsPanel />
                                     </OnFirstVisit>
-                                  </span>
-                                  <span className={page(is('aiCareer'))}>
-                                    <OnFirstVisit active={is('aiCareer')}>
-                                      <AiCareerTitleActions />
+                                  </div>
+
+                                  <div className={page(appsToolsActive)}>
+                                    <OnFirstVisit active={appsToolsActive}>
+                                      <AppManagerPanel />
                                     </OnFirstVisit>
-                                  </span>
-                                  <span className={page(is('aiNews'))}>
-                                    <OnFirstVisit active={is('aiNews')}>
-                                      <AiPulseTitleActions />
+                                  </div>
+                                  {enabledPages.localLlm && (
+                                    <div className={page(is('localLlm'))}>
+                                      <OnFirstVisit active={is('localLlm')}>
+                                        <LocalServerPanel />
+                                      </OnFirstVisit>
+                                    </div>
+                                  )}
+                                  {enabledPages.aiCareer && (
+                                    <div className={page(is('aiCareer'))}>
+                                      <OnFirstVisit active={is('aiCareer')}>
+                                        <AiCareerFamilyPanel />
+                                      </OnFirstVisit>
+                                    </div>
+                                  )}
+                                  {enabledPages.aiNews && (
+                                    <div className={page(is('aiNews'))}>
+                                      <OnFirstVisit active={is('aiNews')}>
+                                        <AiPulsePanel />
+                                      </OnFirstVisit>
+                                    </div>
+                                  )}
+                                  {/* MotherAgent panel: always mounted, hidden via CSS */}
+                                  <div className={!is('mother') ? 'hidden' : 'contents'}>
+                                    <OnFirstVisit active={is('mother')}>
+                                      <MotherAgentPanel />
                                     </OnFirstVisit>
-                                  </span>
-                                  <span className={page(is('apps'))}>
-                                    <OnFirstVisit active={is('apps') || is('myProjects')}>
-                                      <AppManagerTitleActions />
-                                    </OnFirstVisit>
-                                  </span>
-                                </div>
+                                  </div>
+                                </aside>
+                              </ResizablePanels>
+                            </RouterStatisticsProvider>
 
-                                {/* Page content — always mounted, CSS hidden */}
-                                <div className={pageScroll(is('models'))}>
-                                  <OnFirstVisit active={is('models')}>
-                                    <ModelNexusMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div
-                                  className={
-                                    is('accounts')
-                                      ? 'flex-1 overflow-y-auto overflow-x-hidden cursor-default'
-                                      : 'hidden'
-                                  }
-                                >
-                                  <OnFirstVisit active={is('accounts')}>
-                                    <AccountCenterMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div
-                                  className={is('freeModels') ? 'flex-1 overflow-y-auto' : 'hidden'}
-                                >
-                                  <OnFirstVisit active={is('freeModels')}>
-                                    <FreeModelsMain />
-                                  </OnFirstVisit>
-                                </div>
-
-                                <div className={pageBlock(is('apps'))}>
-                                  <OnFirstVisit active={is('apps') || is('myProjects')}>
-                                    <AppManagerMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div className={pageBlock(is('myProjects'))}>
-                                  <OnFirstVisit active={is('myProjects')}>
-                                    <MyProjectsMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div className={pageBlock(is('localLlm'))}>
-                                  <OnFirstVisit active={is('localLlm')}>
-                                    <LocalServerMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div className={pageBlock(is('aiCareer'))}>
-                                  <OnFirstVisit active={is('aiCareer')}>
-                                    <AiCareerMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div className={pageBlock(is('aiNews'))}>
-                                  <OnFirstVisit active={is('aiNews')}>
-                                    <AiNewsMain />
-                                  </OnFirstVisit>
-                                </div>
-                                {/* MotherAgent: always mounted, hidden via CSS to preserve chat state */}
-                                <div
-                                  className={`flex-1 flex flex-col overflow-hidden ${is('mother') ? '' : 'hidden'}`}
-                                >
-                                  <OnFirstVisit active={is('mother')}>
-                                    <MotherAgentMain />
-                                  </OnFirstVisit>
-                                </div>
-                                <div className={pageScroll(is('feedback'))}>
-                                  <OnFirstVisit active={is('feedback')}>
-                                    <FeedbackMain />
-                                  </OnFirstVisit>
-                                </div>
-                              </section>
-                            </main>
-
-                            <aside className="w-80 flex flex-col">
-                              <div className={page(is('models'))}>
-                                <OnFirstVisit active={is('models')}>
-                                  <ModelNexusPanel />
-                                </OnFirstVisit>
-                              </div>
-                              <div className={page(is('accounts'))}>
-                                <OnFirstVisit active={is('accounts')}>
-                                  <AccountCenterPanel />
-                                </OnFirstVisit>
-                              </div>
-                              <div className={page(is('freeModels'))}>
-                                <OnFirstVisit active={is('freeModels')}>
-                                  <FreeModelsPanel />
-                                </OnFirstVisit>
-                              </div>
-
-                              <div className={page(is('apps') || is('myProjects'))}>
-                                {useMyProjectsPanel ? (
-                                  <OnFirstVisit active={is('myProjects')}>
-                                    <MyProjectsPanel />
-                                  </OnFirstVisit>
-                                ) : (
-                                  <OnFirstVisit active={is('apps') || is('myProjects')}>
-                                    <AppManagerPanel />
-                                  </OnFirstVisit>
-                                )}
-                              </div>
-                              <div className={page(is('localLlm'))}>
-                                <OnFirstVisit active={is('localLlm')}>
-                                  <LocalServerPanel />
-                                </OnFirstVisit>
-                              </div>
-                              <div className={page(is('aiCareer'))}>
-                                <OnFirstVisit active={is('aiCareer')}>
-                                  <AiCareerFamilyPanel />
-                                </OnFirstVisit>
-                              </div>
-                              <div className={page(is('aiNews'))}>
-                                <OnFirstVisit active={is('aiNews')}>
-                                  <AiPulsePanel />
-                                </OnFirstVisit>
-                              </div>
-                              {/* MotherAgent panel: always mounted, hidden via CSS */}
-                              <div className={!is('mother') ? 'hidden' : 'contents'}>
-                                <OnFirstVisit active={is('mother')}>
-                                  <MotherAgentPanel />
-                                </OnFirstVisit>
-                              </div>
-                            </aside>
-                          </div>
-
-                          {/* Bottom bars — always mounted, CSS hidden */}
-                          <div className={page(is('apps') || is('myProjects'))}>
-                            {useMyProjectsPanel ? (
-                              <OnFirstVisit active={is('myProjects')}>
-                                <MyProjectsBottom />
-                              </OnFirstVisit>
-                            ) : (
-                              <OnFirstVisit active={is('apps') || is('myProjects')}>
+                            {/* Bottom bars — always mounted, CSS hidden */}
+                            <div className={page(appsToolsActive)}>
+                              <OnFirstVisit active={appsToolsActive}>
                                 <AppManagerBottom />
                               </OnFirstVisit>
+                            </div>
+                            {enabledPages.localLlm && (
+                              <div className={page(is('localLlm'))}>
+                                <OnFirstVisit active={is('localLlm')}>
+                                  <LocalServerBottom />
+                                </OnFirstVisit>
+                              </div>
                             )}
-                          </div>
-                          <div className={page(is('localLlm'))}>
-                            <OnFirstVisit active={is('localLlm')}>
-                              <LocalServerBottom />
-                            </OnFirstVisit>
-                          </div>
 
-                          {/* Download bar */}
-                          <div className="flex-shrink-0 pt-2">
-                            <DownloadBar />
+                            {/* Download bar */}
+                            <div
+                              className={`flex-shrink-0 pt-2 ${feature('pets') ? 'empty:hidden' : ''}`}
+                            >
+                              <DownloadBar />
+                            </div>
                           </div>
                         </div>
                       </div>
-                    </div>
 
-                    {/* Modals */}
-                    <ModelDialogs />
-                    <OnFirstVisit active={is('apps') || is('myProjects')}>
-                      <AppManagerErrorModal />
-                    </OnFirstVisit>
+                      {/* Modals */}
+                      <ModelDialogs />
+                      <OnFirstVisit active={appsToolsActive}>
+                        <AppManagerErrorModal />
+                      </OnFirstVisit>
+                    </VoiceInputProvider>
                   </LocalServerProvider>
                 </AppManagerProvider>
               </ModelNexusProvider>
@@ -593,8 +653,12 @@ function AppContent() {
             {/* Settings dialog */}
             <OnFirstVisit active={showSettings}>
               <SettingsDialog
-                isOpen={showSettings}
+                isOpen={showSettings && !showChangelog}
                 onClose={() => setShowSettings(false)}
+                onOpenChangelog={() => {
+                  setShowVoiceGuideOnClose(false);
+                  setShowChangelog(true);
+                }}
                 locale={locale}
                 onLocaleChange={setLocale}
               />
@@ -602,7 +666,11 @@ function AppContent() {
 
             {/* Changelog dialog */}
             <OnFirstVisit active={showChangelog}>
-              <ChangelogDialog isOpen={showChangelog} onClose={() => setShowChangelog(false)} />
+              <ChangelogDialog
+                isOpen={showChangelog}
+                showVoiceGuideOnClose={showVoiceGuideOnClose}
+                onClose={() => setShowChangelog(false)}
+              />
             </OnFirstVisit>
           </DownloadProvider>
         </ConfirmDialogProvider>
@@ -613,8 +681,9 @@ function AppContent() {
 
 function App() {
   const activePage = useNavigationStore((s) => s.activePage);
+  const newsEnabled = useNavigationStore((s) => s.optionalPagesReady && s.optionalPages.aiNews);
   return (
-    <AiPulseProvider active={activePage === 'aiNews'}>
+    <AiPulseProvider enabled={newsEnabled} active={activePage === 'aiNews'}>
       <AppContent />
     </AiPulseProvider>
   );

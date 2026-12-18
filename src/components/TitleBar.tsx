@@ -1,30 +1,42 @@
 // Custom frameless window title bar
 import React, { useState, useEffect } from 'react';
-import { Settings, Minus, Maximize2, Minimize2, X } from 'lucide-react';
+import { Minus, Maximize2, Minimize2, X, PanelLeft, ArrowLeft, ArrowRight } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { getSettings, hideMainWindow, saveSettings } from '../api/tauri';
 import { CloseWindowDialog } from './CloseWindowDialog';
 import { useI18n } from '../hooks/useI18n';
 import { IS_MACOS } from '../utils/platform';
+import { useSidebarStore } from '../stores/sidebarStore';
+import { useNavigationStore } from '../stores/navigationStore';
 
-interface TitleBarProps {
-  onSettingsClick?: () => void;
-  onFeedbackClick?: () => void;
-  onChangelogClick?: () => void;
-}
+const navigationButtonClass =
+  'h-full w-8 flex items-center justify-center rounded text-cyber-text-secondary enabled:hover:bg-cyber-elevated/50 enabled:hover:text-cyber-text disabled:text-cyber-text-muted disabled:opacity-40 transition-colors';
 
-export const TitleBar: React.FC<TitleBarProps> = ({
-  onSettingsClick,
-  onFeedbackClick,
-  onChangelogClick,
-}) => {
+export const TitleBar: React.FC = () => {
   const { t } = useI18n();
+  const collapsed = useSidebarStore((state) => state.collapsed);
+  const setCollapsed = useSidebarStore((state) => state.setCollapsed);
+  const canGoBack = useNavigationStore((state) => state.backHistory.length > 0);
+  const canGoForward = useNavigationStore((state) => state.forwardHistory.length > 0);
+  const goBack = useNavigationStore((state) => state.goBack);
+  const goForward = useNavigationStore((state) => state.goForward);
   const handleMinimize = () => getCurrentWindow().minimize();
   // One-click hide to tray. Reuses the same native hide command as
   // the X-button's "tray" choice in handleClose, so tray-restore is identical.
   const handleMinimizeToTray = () => hideMainWindow();
   const [isMaximized, setIsMaximized] = useState(false);
   const [showCloseDialog, setShowCloseDialog] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = getCurrentWindow().listen('main-window-close-requested', () => {
+      if (active) setShowCloseDialog(true);
+    });
+    return () => {
+      active = false;
+      unlisten.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
 
   useEffect(() => {
     // Sync initial state and listen for resize/maximize events
@@ -95,7 +107,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     // silently cancels "always ask".
     if (!settings.closeWindowBehaviorSet) {
       await saveSettings({
-        ...settings,
         closeToTray: choice === 'tray',
         closeWindowBehaviorSet: true,
       });
@@ -112,7 +123,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   return (
     <>
       <div
-        className="h-8 flex items-center justify-end select-none flex-shrink-0 cursor-default"
+        className="app-titlebar h-10 flex items-center justify-between select-none flex-shrink-0 cursor-default"
         onMouseDown={(e) => {
           // Use startDragging for Linux (WebkitAppRegion doesn't work on Linux GTK)
           // Also works cross-platform as a reliable fallback
@@ -124,59 +135,82 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           }
         }}
       >
-        {/* Window controls */}
         <div
-          className="flex items-center h-full"
+          className={`${IS_MACOS ? 'ml-20' : 'ml-2'} flex h-full items-center gap-0.5`}
           style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
         >
           <button
-            onClick={onChangelogClick}
-            className="h-full px-3 flex items-center justify-center text-[12px] font-mono text-cyber-text-secondary hover:bg-cyber-text/20 hover:text-cyber-text transition-colors"
+            type="button"
+            aria-label={t('nav.back')}
+            disabled={!canGoBack}
+            onClick={goBack}
+            className={navigationButtonClass}
           >
-            {t('nav.changelog')}
+            <ArrowLeft size={16} strokeWidth={1.75} />
           </button>
           <button
-            onClick={onFeedbackClick}
-            className="h-full px-3 flex items-center justify-center text-[12px] font-mono text-cyber-text-secondary hover:bg-cyber-text/20 hover:text-cyber-text transition-colors"
+            type="button"
+            aria-label={t('nav.forward')}
+            disabled={!canGoForward}
+            onClick={goForward}
+            className={navigationButtonClass}
           >
-            {t('nav.feedback')}
+            <ArrowRight size={16} strokeWidth={1.75} />
           </button>
           <button
-            onClick={onSettingsClick}
-            aria-label={t('settings.title')}
-            className="h-full px-4 flex items-center justify-center text-cyber-text-secondary hover:bg-cyber-text/20 hover:text-cyber-text transition-colors"
+            type="button"
+            aria-label={t(collapsed ? 'nav.expandSidebar' : 'nav.collapseSidebar')}
+            aria-controls="app-sidebar"
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed(!collapsed)}
+            className={navigationButtonClass}
           >
-            <Settings size={13} />
+            <PanelLeft size={16} strokeWidth={1.75} />
           </button>
+        </div>
+        {/* Window controls */}
+        <div
+          className="app-titlebar-actions flex items-center h-full"
+          style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}
+        >
           <button
             onClick={handleMinimizeToTray}
             aria-label={t('settings.closeToTray')}
             className="h-full px-4 flex items-center justify-center hover:bg-cyber-text/20 transition-colors"
           >
-            <img src="/brand/bird.png" alt="" draggable={false} className="h-4 w-4 select-none" />
+            <img
+              src="/brand/bird.png"
+              alt=""
+              draggable={false}
+              className="h-[18px] w-[18px] select-none"
+            />
           </button>
           {/* Window controls — Windows/Linux only. macOS uses native traffic
               lights on the left (titleBarStyle: Overlay), so we omit our custom
-              minimize/maximize/close here and keep just Feedback + Settings. */}
+              minimize/maximize/close here and keep the remaining header actions. */}
           {!IS_MACOS && (
             <>
               <button
                 onClick={handleMinimize}
                 className="h-full px-4 flex items-center justify-center text-cyber-text-secondary hover:bg-cyber-text/20 hover:text-cyber-text transition-colors"
               >
-                <Minus size={14} />
+                <Minus size={16} strokeWidth={1.75} />
               </button>
               <button
                 onClick={handleMaximize}
                 className="h-full px-4 flex items-center justify-center text-cyber-text-secondary hover:bg-cyber-text/20 hover:text-cyber-text transition-colors"
               >
-                {isMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                {isMaximized ? (
+                  <Minimize2 size={15} strokeWidth={1.75} />
+                ) : (
+                  <Maximize2 size={15} strokeWidth={1.75} />
+                )}
               </button>
               <button
                 onClick={handleClose}
                 className="h-full px-4 flex items-center justify-center text-cyber-text-secondary hover:bg-red-500/20 hover:text-red-400 transition-colors"
               >
-                <X size={14} />
+                <X size={16} strokeWidth={1.75} />
               </button>
             </>
           )}

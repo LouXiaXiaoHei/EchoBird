@@ -2,25 +2,28 @@ import { Gift } from 'lucide-react';
 import { useI18n } from '../../hooks/useI18n';
 import { useAppManager } from './context';
 import {
+  AccountSection,
   AccountSectionButton,
   AccountSectionRewardButton,
   AccountSectionRow,
 } from './AccountSectionPrimitives';
 import { QuotaCountdown } from './QuotaCountdown';
+import { QuotaPercent } from './QuotaPercent';
+import { quotaTextClass } from '../../utils/quotaColors';
 import { doubaoRemainingPercent } from './doubaoAccountDisplay';
 
 export function DoubaoAccountSection() {
-  const { doubaoAccounts: group, selectedTool, isLaunching } = useAppManager();
+  const { doubaoAccounts: group, selectedTool, isLaunching, setApplyError } = useAppManager();
   const { t, locale } = useI18n();
   return (
-    <section>
+    <AccountSection>
       <AccountSectionButton
         iconSrc={`/icons/tools/${selectedTool}.png`}
         busy={group.busy}
-        disabled={isLaunching}
         remainingSeconds={group.remainingSeconds}
-        onClick={() => void group.add()}
-        onCancel={group.cancelLogin}
+        idleLabel="plugins.category.account"
+        onClick={() => void group.add().catch((error) => setApplyError(String(error)))}
+        onCancel={() => group.cancelLogin()}
       />
       <div className="space-y-2">
         {group.accounts.map((account) => (
@@ -59,10 +62,11 @@ export function DoubaoAccountSection() {
                 {account.quota?.windows.map((window, index) => {
                   const percent = doubaoRemainingPercent(window);
                   return (
-                    <span key={index} className="flex flex-shrink-0 items-center gap-1">
-                      <span>
-                        {window.unlimited ? '∞' : percent == null ? '—' : `${Math.round(percent)}%`}
-                      </span>
+                    <span
+                      key={index}
+                      className={`flex flex-shrink-0 items-center gap-1 ${quotaTextClass(window.unlimited ? null : percent)}`}
+                    >
+                      {window.unlimited ? <span>∞</span> : <QuotaPercent percent={percent} />}
                       <QuotaCountdown resetAt={window.resetAt} compact small />
                     </span>
                   );
@@ -102,6 +106,6 @@ export function DoubaoAccountSection() {
           />
         ))}
       </div>
-    </section>
+    </AccountSection>
   );
 }

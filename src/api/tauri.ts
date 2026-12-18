@@ -8,6 +8,7 @@
 import { invoke } from '@tauri-apps/api/core';
 export { switchDevinAccount } from './devin';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open as openShell } from '@tauri-apps/plugin-shell';
 import type { DetectedTool, ApplyModelInput, AppSettings } from './types';
 
 // ─── Re-export domain modules ───
@@ -30,11 +31,44 @@ export * from './bundled';
 export * from './aiCareer';
 export * from './freeModels';
 export * from './smartRouter';
+export * from './routerStatistics';
 
 // ─── Tool APIs ───
 
 export async function scanTools(): Promise<DetectedTool[]> {
   return invoke('scan_tools');
+}
+
+export async function listSystemApplications(
+  forceRefresh = false
+): Promise<{ id: string; name: string; path: string; createdAt?: number | null }[]> {
+  return invoke('list_system_applications', { forceRefresh });
+}
+
+export async function getSystemApplicationIcon(id: string): Promise<string | null> {
+  return invoke('get_system_application_icon', { id });
+}
+
+export interface SystemApplicationDetails {
+  path: string | null;
+  directory: string | null;
+  version: string | null;
+  fileSize: number | null;
+  modifiedAt: number | null;
+  launchTarget: string;
+  configPaths?: string[];
+}
+
+export async function getToolConfigurationPaths(toolId: string): Promise<string[]> {
+  return invoke('get_tool_configuration_paths', { toolId });
+}
+
+export async function getSystemApplicationDetails(id: string): Promise<SystemApplicationDetails> {
+  return invoke('get_system_application_details', { id });
+}
+
+export async function launchSystemApplication(id: string): Promise<void> {
+  return invoke('launch_system_application', { id });
 }
 
 export async function applyModelToTool(
@@ -63,10 +97,6 @@ export interface CodexAccount {
 
 export async function listCodexAccounts(): Promise<CodexAccount[]> {
   return invoke('list_codex_accounts');
-}
-
-export async function captureCurrentCodexAccount(): Promise<CodexAccount> {
-  return invoke('capture_current_codex_account');
 }
 
 export function startCodexLogin(): Promise<string> {
@@ -106,7 +136,7 @@ export async function startTool(
   toolId: string,
   startCommand?: string,
   cwd?: string
-): Promise<void> {
+): Promise<'partial' | 'deferred' | null | void> {
   return invoke('start_tool', {
     toolId,
     startCommand: startCommand || null,
@@ -114,22 +144,52 @@ export async function startTool(
   });
 }
 
-// ─── In-app self-update (Windows): download installer, launch it, exit ───
+export interface CliLaunchSettings {
+  preset: string;
+  directoryMode: 'ask' | 'fixed';
+  directory: string;
+  terminal: string;
+}
+
+export interface CliLaunchOptions {
+  terminals: string[];
+  presets: Record<string, { id: string; command: string }[]>;
+  coffeeTools: string[];
+}
+
+export async function getCliLaunchSettings(): Promise<Record<string, CliLaunchSettings>> {
+  return invoke('get_cli_launch_settings');
+}
+
+export async function saveCliLaunchSettings(
+  settings: Record<string, CliLaunchSettings>
+): Promise<void> {
+  return invoke('save_cli_launch_settings', { settings });
+}
+
+export async function getCliLaunchOptions(): Promise<CliLaunchOptions> {
+  return invoke('get_cli_launch_options');
+}
+
+// ─── Self-update downloads and platform-specific completion ───
 
 export interface SelfUpdateProgress {
-  status: 'speed_test' | 'downloading' | 'launching' | 'error';
+  status: 'speed_test' | 'downloading' | 'launching' | 'downloaded' | 'error';
   percent: number;
 }
 
-/// Windows-only. Downloads the installer from GitHub releases, launches its
-/// wizard, then exits so the installer can replace our files.
-/// Rejects on non-Windows or download failure — the caller falls back to
-/// opening the download page in the browser.
-export async function downloadAndInstallUpdate(version: string): Promise<void> {
-  return invoke('download_and_install_update', { version });
+export async function downloadUpdate(version: string): Promise<boolean> {
+  return invoke('download_update', { version });
 }
 
-/// Subscribe to self-update progress while downloadAndInstallUpdate runs.
+export async function isUpdateDownloaded(version: string): Promise<boolean> {
+  return invoke('is_update_downloaded', { version });
+}
+
+export async function installDownloadedUpdate(version: string): Promise<boolean> {
+  return invoke('install_downloaded_update', { version });
+}
+
 export function onSelfUpdateProgress(
   callback: (data: SelfUpdateProgress) => void
 ): Promise<UnlistenFn> {
@@ -141,8 +201,7 @@ export function onSelfUpdateProgress(
 // ─── Shell APIs (uses Tauri shell plugin) ───
 
 export async function openExternal(url: string): Promise<void> {
-  const { open } = await import('@tauri-apps/plugin-shell');
-  await open(url);
+  await openShell(url);
 }
 
 export async function openFolder(path: string): Promise<void> {
@@ -163,24 +222,12 @@ export async function getSettings(): Promise<AppSettings> {
   return invoke('get_settings');
 }
 
+export function syncDesktopLocale(locale: string): Promise<void> {
+  return invoke('sync_desktop_locale', { locale });
+}
+
 export async function saveSettings(settings: AppSettings): Promise<void> {
   return invoke('save_settings', { settings });
-}
-
-// ─── My Projects registry (persisted to ~/.echobird/projects.json via Rust) ───
-
-/// Read the user-authored AI-project registry. The front-end (myProjectsStore)
-/// owns the MyProject shape; Rust persists the array verbatim. Returns [] when
-/// the file is missing.
-export async function getMyProjects(): Promise<unknown[]> {
-  const arr = await invoke<unknown>('get_my_projects');
-  if (!Array.isArray(arr)) throw new Error('PROJECTS_INVALID_DATA');
-  return arr;
-}
-
-/// Persist the full project registry (sent on every CRUD op).
-export async function saveMyProjects(projects: unknown[]): Promise<void> {
-  return invoke('save_my_projects', { projects });
 }
 
 // ─── App Lifecycle APIs ───
@@ -191,64 +238,6 @@ export async function appReady(): Promise<void> {
 
 export async function hideMainWindow(): Promise<void> {
   return invoke('hide_main_window');
-}
-
-/// Read the last `lines` lines from EchoBird's backend log file — used
-/// by the "问题反馈 / Feedback" page's copy-to-clipboard button so users
-/// can paste recent logs into a GitHub issue.
-export async function readLogTail(lines: number): Promise<string> {
-  return invoke<string>('read_log_tail', { lines });
-}
-
-// ─── Misc APIs ───
-
-export async function launchGame(
-  toolId: string,
-  launchFile: string,
-  modelConfig?: {
-    baseUrl?: string;
-    anthropicUrl?: string;
-    apiKey?: string;
-    model?: string;
-    name?: string;
-    protocol?: string;
-  }
-): Promise<{ success: boolean; message?: string }> {
-  return invoke('launch_game', { toolId, launchFile, modelConfig: modelConfig || null });
-}
-
-/// Copy a built-in tool's reference files (paths.json, models.json,
-/// game.html, <id>.svg, README.txt) to ~/.echobird/<id>/ for the "我的AI
-/// 项目" page. Idempotent — files the user already has are left alone.
-/// Returns the absolute destination directory path.
-export async function seedBuiltinToUserDir(toolId: string): Promise<string> {
-  return invoke<string>('seed_builtin_to_user_dir', { toolId });
-}
-
-/// Apply a model config to a user-authored project's models.json mapping.
-/// Reads the project's models.json, gets its write map + configFile, and
-/// writes the ModelInfo fields into the target config file. Silent on
-/// every failure — these are user projects, not our problem to babysit.
-/// Caller is expected to NOT show error UI; await + ignore the Promise.
-export interface UserProjectModelInfo {
-  name?: string;
-  model?: string;
-  baseUrl?: string;
-  apiKey?: string;
-  anthropicUrl?: string;
-}
-export async function applyUserProjectModel(
-  modelsJsonPath: string,
-  modelInfo: UserProjectModelInfo
-): Promise<void> {
-  return invoke('apply_user_project_model', { modelsJsonPath, modelInfo });
-}
-
-/// Launch a user-authored project via the OS default handler. HTML →
-/// system browser; .exe / .bat / .cli → whatever extension association the
-/// user has. Silent on failure.
-export async function launchUserProject(launcherPath: string): Promise<void> {
-  return invoke('launch_user_project', { launcherPath });
 }
 
 // ─── Window APIs (Tauri built-in) ───
@@ -290,6 +279,10 @@ export async function switchClaudeCodeAccount(accountId: string): Promise<Claude
 export async function refreshClaudeCodeAccountQuota(accountId: string): Promise<ClaudeCodeAccount> {
   return invoke('refresh_claude_code_account_quota', { accountId });
 }
+
+export async function warmUpClaudeCodeAccount(accountId: string): Promise<ClaudeCodeAccount> {
+  return invoke('warm_up_claude_code_account', { accountId });
+}
 export async function deleteClaudeCodeAccount(accountId: string): Promise<void> {
   return invoke('delete_claude_code_account', { accountId });
 }
@@ -303,26 +296,43 @@ export interface ClaudeDesktopLoginPoll {
   awaitingClientExit: boolean;
   expiresAt: number | null;
 }
+// The plugin reports the shared "close the client" error; Claude Desktop must be
+// quit from its tray because closing the window only hides it.
+function withClaudeDesktopQuitError<T>(result: Promise<T>): Promise<T> {
+  return result.catch((error: unknown) => {
+    const raw = error instanceof Error ? error.message : String(error);
+    throw raw.split('|', 1)[0] === 'accountError.closeClient'
+      ? new Error('accountError.quitClaudeDesktop')
+      : error;
+  });
+}
 export function listClaudeDesktopAccounts(): Promise<ClaudeCodeAccount[]> {
   return invoke('list_claude_desktop_accounts');
 }
 export function startClaudeDesktopLogin(): Promise<ClaudeDesktopLogin> {
-  return invoke('start_claude_desktop_login');
+  return withClaudeDesktopQuitError(invoke('start_claude_desktop_login'));
+}
+export function resetClaudeDesktopLogin(): Promise<void> {
+  return withClaudeDesktopQuitError(invoke('reset_claude_desktop_login'));
 }
 export function pollClaudeDesktopLogin(loginId: string): Promise<ClaudeDesktopLoginPoll> {
-  return invoke('poll_claude_desktop_login', { loginId });
+  return withClaudeDesktopQuitError(invoke('poll_claude_desktop_login', { loginId }));
 }
 export function cancelClaudeDesktopLogin(loginId: string): Promise<void> {
   return invoke('cancel_claude_desktop_login', { loginId });
 }
 export function switchClaudeDesktopAccount(accountId: string): Promise<ClaudeCodeAccount> {
-  return invoke('switch_claude_desktop_account', { accountId });
+  return withClaudeDesktopQuitError(invoke('switch_claude_desktop_account', { accountId }));
 }
 export function refreshClaudeDesktopAccount(accountId: string): Promise<ClaudeCodeAccount> {
-  return invoke('refresh_claude_desktop_account', { accountId });
+  return withClaudeDesktopQuitError(invoke('refresh_claude_desktop_account', { accountId }));
+}
+
+export function warmUpClaudeDesktopAccount(accountId: string): Promise<ClaudeCodeAccount> {
+  return withClaudeDesktopQuitError(invoke('warm_up_claude_desktop_account', { accountId }));
 }
 export function deleteClaudeDesktopAccount(accountId: string): Promise<void> {
-  return invoke('delete_claude_desktop_account', { accountId });
+  return withClaudeDesktopQuitError(invoke('delete_claude_desktop_account', { accountId }));
 }
 
 export type ZCodeProvider = 'bigmodel' | 'zai';
@@ -513,6 +523,7 @@ export interface WorkBuddyAccount {
   plan: string | null;
   remaining: number | null;
   total: number | null;
+  enterpriseUsage?: { used: number; unlimited: boolean };
   baseRemaining?: number | null;
   baseTotal?: number | null;
   baseResetAt?: number | null;
@@ -606,6 +617,7 @@ export interface GrokAccount {
   id: string;
   email: string;
   plan: string | null;
+  quota?: { remainingPercent: number; resetAt?: number | null };
   active: boolean;
 }
 export interface GrokLogin {
@@ -795,24 +807,41 @@ export interface CursorLogin {
   verificationUri: string;
   expiresAt: number;
 }
-export function listCursorAccounts(): Promise<CursorAccount[]> {
-  return invoke('list_cursor_accounts');
+export type CursorTool = 'cursor' | 'cursorcli';
+export function listCursorAccounts(tool?: CursorTool): Promise<CursorAccount[]> {
+  return invoke('list_cursor_accounts', tool ? { tool } : undefined);
 }
-export function startCursorLogin(): Promise<CursorLogin> {
-  return invoke('start_cursor_login');
+export function startCursorLogin(tool?: CursorTool): Promise<CursorLogin> {
+  return invoke('start_cursor_login', tool ? { tool } : undefined);
 }
-export function pollCursorLogin(loginId: string): Promise<CursorAccount | null> {
-  return invoke('poll_cursor_login', { loginId });
+export function pollCursorLogin(loginId: string, tool?: CursorTool): Promise<CursorAccount | null> {
+  return invoke('poll_cursor_login', { loginId, ...(tool ? { tool } : {}) });
 }
 export function cancelCursorLogin(loginId: string): Promise<void> {
   return invoke('cancel_cursor_login', { loginId });
 }
-export function switchCursorAccount(accountId: string): Promise<CursorAccount> {
-  return invoke('switch_cursor_account', { accountId });
+export function switchCursorAccount(accountId: string, tool?: CursorTool): Promise<CursorAccount> {
+  return invoke('switch_cursor_account', { accountId, ...(tool ? { tool } : {}) });
 }
 export function deleteCursorAccount(accountId: string): Promise<void> {
   return invoke('delete_cursor_account', { accountId });
 }
-export function refreshCursorAccount(accountId: string): Promise<CursorUsage> {
-  return invoke('refresh_cursor_account', { accountId });
+export function refreshCursorAccount(accountId: string, tool?: CursorTool): Promise<CursorUsage> {
+  return invoke('refresh_cursor_account', { accountId, ...(tool ? { tool } : {}) });
+}
+
+export function launchGame(
+  toolId: string,
+  launchFile: string,
+  modelConfig?: {
+    baseUrl?: string;
+    anthropicUrl?: string;
+    apiKey?: string;
+    model?: string;
+    name?: string;
+    protocol?: string;
+    locale?: string;
+  }
+): Promise<{ success: boolean; message?: string }> {
+  return invoke('launch_game', { toolId, launchFile, modelConfig: modelConfig ?? null });
 }

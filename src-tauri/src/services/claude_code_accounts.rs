@@ -9,7 +9,70 @@ use std::{
 
 const LOGIN_REQUIRED: &str = "accountError.loginRequired";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const LOCK_STALE: Duration = Duration::from_secs(60);
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+const WARM_UP_CONFIRMATIONS: usize = 3;
+const WARM_UP_PAUSE: Duration = Duration::from_secs(2);
 pub(super) static ACCOUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The directory locks Claude Code holds while it rotates tokens. Refresh tokens
+/// are single use, so the client and EchoBird must never rotate at the same time.
+struct RefreshLocks(Vec<PathBuf>);
+
+impl RefreshLocks {
+    async fn acquire() -> Result<Self, String> {
+        Self::acquire_in(&config_dir()?).await
+    }
+
+    async fn acquire_in(dir: &Path) -> Result<Self, String> {
+        let mut locks = Self(vec![]);
+        if !dir.is_dir() {
+            return Ok(locks);
+        }
+        let mut shared = fs::canonicalize(dir)
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .into_os_string();
+        shared.push(".lock");
+        for path in [dir.join(".oauth_refresh.lock"), PathBuf::from(shared)] {
+            acquire_directory(&path).await?;
+            locks.0.push(path);
+        }
+        Ok(locks)
+    }
+}
+
+impl Drop for RefreshLocks {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
+async fn acquire_directory(path: &Path) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    loop {
+        match fs::create_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(format!("accountError.read|{error}"));
+            }
+            Err(_) => {}
+        }
+        let abandoned = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > LOCK_STALE);
+        if abandoned {
+            let _ = fs::remove_dir(path);
+        } else if started.elapsed() >= LOCK_WAIT {
+            return Err("accountError.unavailable".into());
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +113,7 @@ fn home() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "accountError.home".to_string())
 }
 
-fn config_path() -> Result<PathBuf, String> {
+pub(crate) fn config_path() -> Result<PathBuf, String> {
     let dir = config_dir()?;
     if dir.join(".config.json").exists() {
         return Ok(dir.join(".config.json"));
@@ -189,8 +252,8 @@ fn snapshot(credentials: &Value, config: &Value) -> Result<SavedAccount, String>
         .to_ascii_lowercase();
     let normalized_plan = plan.map(str::to_ascii_lowercase);
     let plan = match normalized_plan.as_deref() {
-        Some("max") if tier.contains("20x") => Some("Max 20x".to_string()),
-        Some("max") if tier.contains("5x") => Some("Max 5x".to_string()),
+        Some("ultra") => Some("Ultra".to_string()),
+        Some("max") if tier.contains("20x") || tier.contains("ultra") => Some("Ultra".to_string()),
         Some(value) => Some(
             value
                 .split_whitespace()
@@ -287,7 +350,7 @@ fn list_saved_at(dir: &Path, active: Option<&str>) -> Result<Vec<ClaudeCodeAccou
         let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if path.extension().map_or(true, |s| s != "json") {
+        if path.extension().is_none_or(|s| s != "json") {
             continue;
         }
         let mut account = load(dir, id)?.summary;
@@ -304,7 +367,7 @@ pub(crate) async fn list_saved_accounts() -> Result<Vec<ClaudeCodeAccount>, Stri
 }
 
 pub(crate) async fn proxy_credentials(id: &str, force_refresh: bool) -> Result<Value, String> {
-    proxy_credentials_at(&store()?, id, force_refresh, TOKEN_URL).await
+    proxy_credentials_with_rejection_at(&store()?, id, force_refresh, TOKEN_URL, None, true).await
 }
 
 pub(crate) async fn proxy_credentials_after_rejection(
@@ -312,16 +375,31 @@ pub(crate) async fn proxy_credentials_after_rejection(
     rejected_credentials: &Value,
 ) -> Result<Value, String> {
     let rejected_token = text(rejected_credentials, "accessToken").ok_or(LOGIN_REQUIRED)?;
-    proxy_credentials_with_rejection_at(&store()?, id, true, TOKEN_URL, Some(rejected_token)).await
+    proxy_credentials_with_rejection_at(&store()?, id, true, TOKEN_URL, Some(rejected_token), true)
+        .await
 }
 
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    let saved: SavedAccount =
+        serde_json::from_value(value.clone()).map_err(|_| "backupError.format")?;
+    let parsed = snapshot(
+        &json!({"claudeAiOauth":saved.oauth}),
+        &json!({"oauthAccount":saved.identity}),
+    )?;
+    if parsed.summary.id != saved.summary.id {
+        return Err("backupError.format".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 async fn proxy_credentials_at(
     dir: &Path,
     id: &str,
     force_refresh: bool,
     token_url: &str,
 ) -> Result<Value, String> {
-    proxy_credentials_with_rejection_at(dir, id, force_refresh, token_url, None).await
+    proxy_credentials_with_rejection_at(dir, id, force_refresh, token_url, None, false).await
 }
 
 async fn proxy_credentials_with_rejection_at(
@@ -330,8 +408,11 @@ async fn proxy_credentials_with_rejection_at(
     force_refresh: bool,
     token_url: &str,
     rejected_token: Option<&str>,
+    follow_native: bool,
 ) -> Result<Value, String> {
     let _guard = ACCOUNT_LOCK.lock().await;
+    // The signed-in account's newest token lives with the client.
+    let active = follow_native && sync_current(dir)?.is_some_and(|a| a.summary.id == id);
     let mut account = load(dir, id)?;
     if force_refresh
         && (rejected_token.is_none() || rejected_token == text(&account.oauth, "accessToken"))
@@ -339,7 +420,7 @@ async fn proxy_credentials_with_rejection_at(
             .as_i64()
             .is_some_and(|t| t <= chrono::Utc::now().timestamp_millis() + 60_000)
     {
-        renew_at(dir, &mut account, false, token_url).await?;
+        renew_at(dir, &mut account, active, token_url).await?;
     }
     Ok(
         json!({"accessToken": text(&account.oauth, "accessToken").ok_or(LOGIN_REQUIRED)?, "accountId":id, "oauth": account.oauth, "identity": account.identity}),
@@ -357,6 +438,72 @@ pub(super) fn save_login(credentials: &Value, config: &Value) -> Result<ClaudeCo
     Ok(account.summary)
 }
 
+pub(crate) async fn import_snapshot(credentials: &Value, config: &Value) -> Result<bool, String> {
+    let _guard = ACCOUNT_LOCK.lock().await;
+    import_snapshot_at(credentials, config, &store()?)
+}
+
+fn import_snapshot_at(credentials: &Value, config: &Value, dir: &Path) -> Result<bool, String> {
+    let account = snapshot(credentials, config)?;
+    if list_saved_at(dir, None)?.iter().any(|saved| {
+        saved.id == account.summary.id || saved.email.eq_ignore_ascii_case(&account.summary.email)
+    }) {
+        return Ok(false);
+    }
+    let temporary = dir.join(format!(".import-{}.json", uuid::Uuid::new_v4()));
+    write_json(&temporary, &account)?;
+    let result = fs::hard_link(&temporary, account_path(dir, &account.summary.id)?);
+    let _ = fs::remove_file(&temporary);
+    match result {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(_) => return Err("accountError.write".into()),
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_id_or_email_never_replaces_saved_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let credentials = json!({"claudeAiOauth":{"accessToken":"fixture-first"}});
+        let profile = |id: &str, email: &str| json!({"oauthAccount":{"accountUuid":id,"emailAddress":email,"organizationUuid":"fixture-org"}});
+        assert!(import_snapshot_at(
+            &credentials,
+            &profile("first", "a@example.test"),
+            root.path()
+        )
+        .unwrap());
+        let id = snapshot(&credentials, &profile("first", "a@example.test"))
+            .unwrap()
+            .summary
+            .id;
+        let path = account_path(root.path(), &id).unwrap();
+        let before = fs::read(&path).unwrap();
+        let changed = json!({"claudeAiOauth":{"accessToken":"fixture-changed"}});
+        assert!(!import_snapshot_at(
+            &changed,
+            &profile("first", "different@example.test"),
+            root.path()
+        )
+        .unwrap());
+        assert!(
+            !import_snapshot_at(&changed, &profile("other", "A@example.test"), root.path())
+                .unwrap()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(import_snapshot_at(
+            &credentials,
+            &profile("second", "b@example.test"),
+            root.path()
+        )
+        .unwrap());
+    }
+}
+
 fn merge_oauth(target: &mut Value, key: &str, value: &Value) -> Result<(), String> {
     target
         .as_object_mut()
@@ -367,6 +514,7 @@ fn merge_oauth(target: &mut Value, key: &str, value: &Value) -> Result<(), Strin
 
 pub async fn switch(id: &str) -> Result<ClaudeCodeAccount, String> {
     let _guard = ACCOUNT_LOCK.lock().await;
+    let _locks = RefreshLocks::acquire().await?;
     let dir = store()?;
     sync_current(&dir)?;
     let mut account = load(&dir, id)?;
@@ -458,6 +606,21 @@ async fn renew_at(
     update_native: bool,
     token_url: &str,
 ) -> Result<(), String> {
+    let _locks = if update_native {
+        Some(RefreshLocks::acquire().await?)
+    } else {
+        None
+    };
+    if update_native {
+        // The client may have rotated while waiting; spending the old token would revoke it.
+        if let Some(live) = sync_current(dir)?.filter(|live| live.summary.id == account.summary.id)
+        {
+            if text(&live.oauth, "accessToken") != text(&account.oauth, "accessToken") {
+                account.oauth = live.oauth;
+                return Ok(());
+            }
+        }
+    }
     let original_oauth = account.oauth.clone();
     let refresh_token = text(&account.oauth, "refreshToken").ok_or(LOGIN_REQUIRED)?;
     let old_token = text(&account.oauth, "accessToken")
@@ -511,7 +674,7 @@ pub async fn refresh(id: &str) -> Result<ClaudeCodeAccount, String> {
     let mut response =
         request_quota(text(&account.oauth, "accessToken").ok_or(LOGIN_REQUIRED)?).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        renew(&dir, &mut account, true).await?;
+        renew(&dir, &mut account, active).await?;
         response =
             request_quota(text(&account.oauth, "accessToken").ok_or(LOGIN_REQUIRED)?).await?;
     }
@@ -535,6 +698,55 @@ pub async fn refresh(id: &str) -> Result<ClaudeCodeAccount, String> {
     Ok(account.summary)
 }
 
+fn window_running(account: &ClaudeCodeAccount) -> bool {
+    account
+        .five_hour
+        .as_ref()
+        .and_then(|window| window.reset_at)
+        .is_some_and(|reset_at| reset_at > chrono::Utc::now().timestamp())
+}
+
+/// Shared by Claude Code and Claude Desktop accounts: both draw on one subscription.
+pub(super) async fn warm_up_with<R, RF, S, SF>(
+    refresh: R,
+    send: S,
+    pause: Duration,
+) -> Result<ClaudeCodeAccount, String>
+where
+    R: Fn() -> RF,
+    RF: std::future::Future<Output = Result<ClaudeCodeAccount, String>>,
+    S: FnOnce() -> SF,
+    SF: std::future::Future<Output = Result<(), String>>,
+{
+    // A running window keeps its end time, so a message would only spend quota.
+    let mut latest = refresh().await;
+    if latest.as_ref().is_ok_and(window_running) {
+        return latest;
+    }
+    send().await?;
+    // Usage can lag behind the message that started the window.
+    for _ in 0..WARM_UP_CONFIRMATIONS {
+        tokio::time::sleep(pause).await;
+        latest = refresh().await.or(latest);
+        if latest.as_ref().is_ok_and(window_running) {
+            break;
+        }
+    }
+    latest
+}
+
+pub async fn warm_up(id: &str, executable: &str) -> Result<ClaudeCodeAccount, String> {
+    warm_up_with(
+        || refresh(id),
+        || async {
+            let credentials = proxy_credentials(id, false).await?;
+            super::account_proxy::warm_up_claude(&credentials, executable).await
+        },
+        WARM_UP_PAUSE,
+    )
+    .await
+}
+
 pub async fn delete(id: &str) -> Result<(), String> {
     let _guard = ACCOUNT_LOCK.lock().await;
     let path = account_path(&store()?, id)?;
@@ -544,9 +756,118 @@ pub async fn delete(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) async fn import_native() -> Result<Option<bool>, String> {
+    if !config_path()?.exists() {
+        return Ok(None);
+    }
+    let account = current()?;
+    import_snapshot(
+        &json!({"claudeAiOauth":account.oauth}),
+        &json!({"oauthAccount":account.identity}),
+    )
+    .await
+    .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn warm_up_fixture(reset_at: Option<i64>) -> ClaudeCodeAccount {
+        ClaudeCodeAccount {
+            id: "fixture".into(),
+            email: "fixture@example.test".into(),
+            plan: Some("Max".into()),
+            five_hour: Some(ClaudeCodeQuota {
+                remaining_percent: 100,
+                reset_at,
+            }),
+            seven_day: None,
+            active: false,
+        }
+    }
+
+    /// Runs a warm-up against scripted usage reads; returns the outcome, the
+    /// number of reads and whether a message was sent.
+    async fn warm_up_run(
+        reads: Vec<Result<ClaudeCodeAccount, String>>,
+        send: Result<(), String>,
+    ) -> (Result<ClaudeCodeAccount, String>, usize, bool) {
+        let reads = std::sync::Mutex::new(reads);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        let result = warm_up_with(
+            || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let next = reads.lock().unwrap().remove(0);
+                async move { next }
+            },
+            || {
+                sent.store(true, std::sync::atomic::Ordering::SeqCst);
+                async move { send }
+            },
+            Duration::ZERO,
+        )
+        .await;
+        (result, count.into_inner(), sent.into_inner())
+    }
+
+    #[tokio::test]
+    async fn warming_a_running_window_sends_nothing() {
+        let running = chrono::Utc::now().timestamp() + 3600;
+        let (result, reads, sent) =
+            warm_up_run(vec![Ok(warm_up_fixture(Some(running)))], Ok(())).await;
+        assert_eq!(result.unwrap().five_hour.unwrap().reset_at, Some(running));
+        assert_eq!(reads, 1);
+        assert!(!sent);
+    }
+
+    #[tokio::test]
+    async fn warming_an_idle_account_waits_for_the_window_to_appear() {
+        let started = chrono::Utc::now().timestamp() + 18_000;
+        let (result, reads, sent) = warm_up_run(
+            vec![
+                Ok(warm_up_fixture(None)),
+                Ok(warm_up_fixture(None)),
+                Ok(warm_up_fixture(Some(started))),
+            ],
+            Ok(()),
+        )
+        .await;
+        assert_eq!(result.unwrap().five_hour.unwrap().reset_at, Some(started));
+        assert_eq!(reads, 3);
+        assert!(sent);
+    }
+
+    #[tokio::test]
+    async fn a_finished_window_counts_as_idle() {
+        let ended = chrono::Utc::now().timestamp() - 60;
+        let (_, _, sent) = warm_up_run(
+            vec![
+                Ok(warm_up_fixture(Some(ended))),
+                Ok(warm_up_fixture(None)),
+                Ok(warm_up_fixture(None)),
+                Ok(warm_up_fixture(None)),
+            ],
+            Ok(()),
+        )
+        .await;
+        assert!(sent);
+    }
+
+    #[tokio::test]
+    async fn unreadable_usage_still_warms_and_a_failed_message_is_reported() {
+        let error = || Err::<ClaudeCodeAccount, _>("accountError.rateLimited|HTTP 429".to_string());
+        let started = chrono::Utc::now().timestamp() + 18_000;
+        let (result, _, sent) =
+            warm_up_run(vec![error(), Ok(warm_up_fixture(Some(started)))], Ok(())).await;
+        assert!(sent);
+        assert!(result.is_ok());
+        let (result, reads, _) =
+            warm_up_run(vec![error()], Err("accountError.failed".into())).await;
+        assert_eq!(result.err().unwrap(), "accountError.failed");
+        assert_eq!(reads, 1);
+    }
 
     #[tokio::test]
     async fn proxy_reads_only_saved_credentials_and_serializes_own_store_rotation() {
@@ -678,6 +999,7 @@ mod tests {
                 true,
                 &url,
                 Some(rejected_token),
+                false,
             )
             .await
             .unwrap();
@@ -711,7 +1033,8 @@ mod tests {
             &account.summary.id,
             true,
             &url,
-            Some("saved-token")
+            Some("saved-token"),
+            false,
         )
         .await
         .is_err());
@@ -728,6 +1051,7 @@ mod tests {
             true,
             &url,
             Some("saved-token"),
+            false,
         )
         .await
         .unwrap();
@@ -790,6 +1114,127 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn refresh_locks_wait_for_the_client_and_take_over_only_when_abandoned() {
+        let dir = std::env::temp_dir().join(format!("echobird-lock-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let held = dir.join(".oauth_refresh.lock");
+        fs::create_dir(&held).unwrap();
+        let release = held.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            fs::remove_dir(release).unwrap();
+        });
+        let started = std::time::Instant::now();
+        let locks = RefreshLocks::acquire_in(&dir).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(held.is_dir());
+        drop(locks);
+        assert!(!held.exists());
+
+        fs::create_dir(&held).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(120);
+        #[cfg(windows)]
+        let directory = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x0200_0000)
+                .open(&held)
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        let directory = fs::File::open(&held).unwrap();
+        directory.set_modified(old).unwrap();
+        drop(directory);
+        drop(RefreshLocks::acquire_in(&dir).await.unwrap());
+        assert!(!held.exists());
+
+        let missing = dir.join("missing");
+        assert!(RefreshLocks::acquire_in(&missing)
+            .await
+            .unwrap()
+            .0
+            .is_empty());
+    }
+
+    // macOS keeps these credentials in the login keychain, which a test must not touch.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn signed_in_account_shares_one_token_with_the_client() {
+        use axum::{http::StatusCode, routing::any, Json, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let root = std::env::temp_dir().join(format!("echobird-claude-{}", uuid::Uuid::new_v4()));
+        let config = root.join("config");
+        let dir = root.join("saved");
+        fs::create_dir_all(&config).unwrap();
+        std::env::set_var("CLAUDE_CONFIG_DIR", &config);
+        let identity = json!({"emailAddress":"active@example.test"});
+        fs::write(
+            config.join(".claude.json"),
+            json!({"oauthAccount":identity}).to_string(),
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let credentials = |access: &str, refresh: &str, expires: i64| {
+            fs::write(
+                config.join(".credentials.json"),
+                json!({"claudeAiOauth":{"accessToken":access,"refreshToken":refresh,"expiresAt":expires}})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        credentials("old-access", "old-refresh", now + 3_600_000);
+        let saved = current().unwrap();
+        save(&dir, &saved).unwrap();
+        let id = saved.summary.id.clone();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let app = Router::new().fallback(any(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+            async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600})),
+                )
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // A token the client already rotated is used as is, never spent again.
+        credentials("cli-access", "cli-refresh", now + 7_200_000);
+        let secret = proxy_credentials_with_rejection_at(&dir, &id, false, &url, None, true)
+            .await
+            .unwrap();
+        assert_eq!(secret["accessToken"], "cli-access");
+        assert_eq!(
+            load(&dir, &id).unwrap().oauth["refreshToken"],
+            "cli-refresh"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // EchoBird's own rotation reaches the client, so its copy stays valid.
+        let secret = proxy_credentials_with_rejection_at(&dir, &id, true, &url, None, true)
+            .await
+            .unwrap();
+        assert_eq!(secret["accessToken"], "new-access");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let native: Value =
+            serde_json::from_slice(&fs::read(config.join(".credentials.json")).unwrap()).unwrap();
+        assert_eq!(native["claudeAiOauth"]["refreshToken"], "new-refresh");
+        assert!(!config.join(".oauth_refresh.lock").exists());
+
+        server.abort();
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn usage_denial_and_transient_failures_keep_their_status() {
         for (status, expected) in [
@@ -809,8 +1254,10 @@ mod tests {
     #[test]
     fn recognizes_max_tiers_without_guessing_an_unknown_tier() {
         for (plan, tier, expected) in [
-            ("max", "default_claude_max_5x", "Max 5x"),
-            ("Max", "default_claude_max_20x", "Max 20x"),
+            ("max", "default_claude_max_5x", "Max"),
+            ("Max", "default_claude_max_20x", "Ultra"),
+            ("max", "default_claude_ultra", "Ultra"),
+            ("ultra", "", "Ultra"),
             ("MAX", "", "Max"),
             ("pro", "", "Pro"),
             ("free", "", "Free"),

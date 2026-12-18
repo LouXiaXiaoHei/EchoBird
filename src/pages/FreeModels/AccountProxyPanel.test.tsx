@@ -1,3 +1,4 @@
+import { enableAccountPlugins } from '../../test/accountPlugins';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -13,7 +14,6 @@ const { context, confirm } = vi.hoisted(() => ({
     setNewModelForm: vi.fn(),
     setEditingModelId: vi.fn(),
     setKeyDestroyed: vi.fn(),
-    setShowApiKey: vi.fn(),
     setModelModalDestination: vi.fn(),
     setShowAddModelModal: vi.fn(),
   },
@@ -40,7 +40,7 @@ function accounts(provider: AccountProvider, count: number): api.ProxyAccount[] 
 }
 async function open() {
   await act(async () => {
-    renderer = create(<AccountProxyPanel acknowledged onAcknowledgedChange={vi.fn()} />);
+    renderer = create(<AccountProxyPanel />);
   });
 }
 async function navigate(page: 'accounts' | 'freeModels') {
@@ -59,6 +59,7 @@ function count(provider: AccountProvider) {
     .children.join('');
 }
 beforeEach(async () => {
+  enableAccountPlugins();
   locale = 'zh-Hans';
   await loadLocale(locale);
   useNavigationStore.setState({ activePage: 'freeModels' });
@@ -84,25 +85,11 @@ it('updates zero, singular, plural and unknown account counts across all languag
   ] as const) {
     locale = language;
     await loadLocale(locale);
-    await act(async () =>
-      renderer.update(<AccountProxyPanel acknowledged onAcknowledgedChange={vi.fn()} />)
-    );
+    await act(async () => renderer.update(<AccountProxyPanel />));
     expect([count('claudeCode'), count('kilo'), count('codex'), count('copilot')]).toEqual([
       ...expected,
       '—',
     ]);
-    for (const provider of api.accountProxyProviders) {
-      const labels = row(provider.id)
-        .findAllByType('span')
-        .filter((span) => span.children.includes(translate('accountProxy.highRisk', language)));
-      expect(labels).toHaveLength(
-        ['antigravity', 'claudeCode', 'qoder', 'qoderCn', 'doubaowork', 'dola'].includes(
-          provider.id
-        )
-          ? 1
-          : 0
-      );
-    }
   }
   expect(api.listProxyAccounts).toHaveBeenCalledTimes(reads);
   expect(api.getAccountProxyModels).not.toHaveBeenCalled();
@@ -134,6 +121,22 @@ it('counts saved accounts independently, including zero, without reading model c
   expect(context.setModelModalDestination).toHaveBeenCalledWith('freeRouter');
   expect(context.setShowAddModelModal).toHaveBeenCalledWith(true);
   expect(api.listProxyAccounts).toHaveBeenCalledTimes(api.accountProxyProviders.length);
+});
+
+it('shows the unavailable label before the Doubao Work count in Smart Routes only', async () => {
+  await open();
+  const doubao = row('doubaowork');
+  const notes = doubao
+    .findAllByType('span')
+    .filter((span) => String(span.props.className).split(' ').includes('brand-deck-note'));
+  expect(notes.map((note) => note.children.join(''))).toEqual(['无法接入', '1 个账号']);
+  expect(doubao.props['aria-describedby']).toBe(notes[0].props.id);
+  expect(row('dumate').props['aria-describedby']).toBeUndefined();
+  expect(row('dola').props['aria-describedby']).toBeUndefined();
+
+  await act(async () => renderer.update(<AccountProxyPanel voice />));
+  expect(row('doubaowork').props['aria-describedby']).toBeUndefined();
+  expect(JSON.stringify(renderer.toJSON())).not.toContain('无法接入');
 });
 
 it('offers DuMate saved accounts as a router source without starting login or reading models on entry', async () => {
@@ -324,4 +327,109 @@ it('ignores an earlier directory after leaving the page and does not load while 
   expect(count('codex')).toBe('1 个账号');
   expect(api.getAccountProxyModels).not.toHaveBeenCalled();
   expect(context.setShowAddModelModal).not.toHaveBeenCalled();
+});
+
+it('reuses the speech-capable provider rows and supplied counts without a second directory read', async () => {
+  useNavigationStore.setState({ activePage: 'voice' });
+  const saved = [
+    ...accounts('workBuddy', 1),
+    ...accounts('claudeCode', 2),
+    ...accounts('minimax', 3),
+  ];
+  await act(async () => {
+    renderer = create(<AccountProxyPanel voice accounts={saved} />);
+  });
+  const names = renderer.root
+    .findAllByType('button')
+    .filter((button) => button.props['aria-label']?.includes(': '))
+    .map((button) => button.findAllByType('span')[0].children.join(''));
+  expect(names).toEqual([
+    'MiniMax',
+    'Claude Code',
+    'WorkBuddy',
+    'ChatGPT / Codex',
+    'WorkBuddy AI',
+    'DuMate',
+    '豆包工作',
+    'Antigravity',
+    'Trae',
+    'Trae CN',
+    'Qoder',
+    'Qoder CN',
+    'Kilo',
+    'CodeArts',
+    'Devin',
+    'Cursor',
+    'Grok Bot',
+    '千问办公',
+    'QwenWork',
+  ]);
+  expect(count('workBuddy')).toBe('1 个账号');
+  expect(count('workBuddyAi')).toBe('0 个账号');
+  expect(count('claudeCode')).toBe('2 个账号');
+  expect(count('minimax')).toBe('3 个账号');
+  expect(renderer.root.findAllByType('div')[0].props.className).toBe('brand-deck');
+  expect(api.listProxyAccounts).not.toHaveBeenCalled();
+  expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  act(() => row('minimax').props.onClick());
+  expect(context.setNewModelForm).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ accountSource: { provider: 'minimax', accountId: '' } })
+  );
+  expect(context.setModelModalDestination).toHaveBeenCalledWith('voiceInput');
+});
+
+it('keeps speech source actions disabled while pending and enables them afterward', async () => {
+  useNavigationStore.setState({ activePage: 'voice' });
+  await act(async () => {
+    renderer = create(<AccountProxyPanel voice disabled accounts={[]} />);
+  });
+  expect(row('workBuddyAi').props.disabled).toBe(true);
+  act(() => row('workBuddyAi').props.onClick());
+  expect(context.setShowAddModelModal).not.toHaveBeenCalled();
+  await act(async () => {
+    renderer.update(<AccountProxyPanel voice accounts={[]} />);
+  });
+  expect(row('workBuddyAi').props.disabled).toBe(false);
+  act(() => row('workBuddyAi').props.onClick());
+  expect(context.setShowAddModelModal).toHaveBeenCalledOnce();
+  expect(api.listProxyAccounts).not.toHaveBeenCalled();
+});
+
+it('shows unknown speech counts until supplied results establish zero or a saved count', async () => {
+  useNavigationStore.setState({ activePage: 'voice' });
+  const pending = {};
+  const saved = accounts('workBuddy', 1);
+  await act(async () => {
+    renderer = create(<AccountProxyPanel voice accounts={saved} accountCounts={pending} />);
+  });
+  expect(count('workBuddy')).toBe('—');
+  expect(count('claudeCode')).toBe('—');
+  expect(count('codex')).toBe('—');
+  await act(async () => {
+    renderer.update(
+      <AccountProxyPanel voice accounts={saved} accountCounts={{ workBuddy: 1, codex: 0 }} />
+    );
+  });
+  expect(count('workBuddy')).toBe('1 个账号');
+  expect(count('codex')).toBe('0 个账号');
+  expect(count('claudeCode')).toBe('—');
+  expect(pending).toEqual({});
+  expect(api.listProxyAccounts).not.toHaveBeenCalled();
+  expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  expect(context.setNewModelForm).not.toHaveBeenCalled();
+});
+
+it('only infers known speech counts when account rows were explicitly supplied', async () => {
+  useNavigationStore.setState({ activePage: 'voice' });
+  await act(async () => {
+    renderer = create(<AccountProxyPanel voice />);
+  });
+  expect(count('workBuddy')).toBe('—');
+  await act(async () => renderer.update(<AccountProxyPanel voice accounts={[]} />));
+  expect(count('workBuddy')).toBe('0 个账号');
+  expect(api.listProxyAccounts).not.toHaveBeenCalled();
+  expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
 });

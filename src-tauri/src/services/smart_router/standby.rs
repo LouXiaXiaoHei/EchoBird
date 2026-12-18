@@ -364,7 +364,7 @@ fn invalidate_matching(path: Option<&Path>) {
                 let Some(standby) = entry.upgrade() else {
                     return false;
                 };
-                if path.map_or(true, |path| path == key) {
+                if path.is_none_or(|path| path == key) {
                     standbys.push(standby);
                 }
                 true
@@ -385,7 +385,7 @@ mod tests {
     fn candidates() -> Vec<Candidate> {
         (1..=4)
             .map(|index| Candidate {
-                anthropic_base: None,
+                anthropic_url: None,
                 internal_id: index.to_string(),
                 model_id: format!("model-{index}"),
                 base_url: "http://127.0.0.1:1/v1".into(),

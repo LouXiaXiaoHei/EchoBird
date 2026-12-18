@@ -1,17 +1,21 @@
+import { usePluginsStore } from '../../test/accountPlugins';
+import { enableAccountPlugins } from '../../test/accountPlugins';
 import React, { useLayoutEffect } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { beforeEach, afterEach, expect, it, vi } from 'vitest';
 import * as api from '../../api/tauri';
 import * as kimiApi from '../../api/kimiAccounts';
+import * as codeArtsApi from '../../api/codeArtsAccounts';
 import { useToolsStore } from '../../stores/toolsStore';
 import { useNavigationStore } from '../../stores/navigationStore';
+import { useUsageIslandStore } from '../../stores/usageIslandStore';
 import { useAccountPrivacyStore } from '../../stores/accountPrivacyStore';
 import { AppManagerProvider } from '../../pages/AppManager/AppManagerProvider';
 import { useAppManager } from '../../pages/AppManager/context';
 import { AppManagerErrorModal, AppManagerPanel, CodexAccountSection } from './AppManagerComponents';
 import { AccountSectionButton, AccountSectionRow } from './AccountSectionPrimitives';
-import { DirectoryRow } from '../../components/DirectoryRow';
+import { BrandDeckCard } from '../../components/BrandDeckCard';
 import {
   AccountCenterMain,
   AccountCenterPanel,
@@ -23,6 +27,12 @@ import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import { TraeAccountSection } from './TraeAccountSection';
 
 vi.hoisted(() => vi.stubGlobal('__APP_EDITION__', 'full'));
+const batchToast = vi.hoisted(() => vi.fn());
+vi.mock('../../components/Toast', () => ({ useOptionalToast: () => batchToast }));
+vi.mock('../../api/codeArtsAccounts', async (original) => ({
+  ...(await original<typeof import('../../api/codeArtsAccounts')>()),
+  listCodeArtsAccounts: vi.fn(),
+}));
 vi.mock('../../api/kimiAccounts', () => ({
   listKimiAccounts: vi.fn(),
   startKimiLogin: vi.fn(),
@@ -37,6 +47,8 @@ vi.mock('../../hooks/useI18n', () => {
     'accountCenter.batchAuthFailed': 'Authorization failed: {n}',
     'accountCenter.batchRefreshFailed': 'Refresh failed: {n}',
     'accountCenter.batchClaimFailed': 'Claim failed: {n}',
+    'accountCenter.batchRefreshSummary': 'Refreshed {success} accounts; {failed} failed',
+    'accountCenter.batchWarmUpSummary': 'Warmed {success} accounts; {failed} failed',
   };
   const t = (k: string) => summaries[k] ?? k;
   return { useI18n: () => ({ t, locale: 'en' }) };
@@ -61,6 +73,12 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
 }));
 vi.mock('../../api/tauri', () => {
   const names = [
+    'getCliLaunchSettings',
+    'listDuMateAccounts',
+    'listDoubaoAccounts',
+    'startDoubaoLogin',
+    'pollDoubaoLogin',
+    'cancelDoubaoLogin',
     'listOpenDesignAccounts',
     'startOpenDesignLogin',
     'pollOpenDesignLogin',
@@ -133,6 +151,7 @@ vi.mock('../../api/tauri', () => {
     'pollWorkBuddyLogin',
     'refreshWorkBuddyAccountQuota',
     'claimWorkBuddyDailyCredits',
+    'warmUpClaudeCodeAccount',
     'switchWorkBuddyAccount',
     'listDeepSeekAccounts',
     'deleteDeepSeekAccount',
@@ -149,6 +168,7 @@ vi.mock('../../api/tauri', () => {
     'switchGrokAccount',
     'deleteGrokAccount',
     'startClaudeDesktopLogin',
+    'resetClaudeDesktopLogin',
     'cancelClaudeDesktopLogin',
     'pollClaudeDesktopLogin',
     'refreshClaudeDesktopAccount',
@@ -191,6 +211,8 @@ vi.mock('../../api/tauri', () => {
     'startTool',
     'openExternal',
     'restoreToolToOfficial',
+    'getSettings',
+    'saveSettings',
   ];
   return {
     ...Object.fromEntries(names.map((n) => [n, vi.fn()])),
@@ -300,7 +322,7 @@ it.each(['kimicode', 'kimidesktop'] as const)(
     await mount(tool, false);
     expect(kimiApi.listKimiAccounts).not.toHaveBeenCalled();
     act(() => renderer.unmount());
-    await mount(tool);
+    await mount(tool as Tool);
     expect(kimiApi.listKimiAccounts).toHaveBeenCalledOnce();
     for (const [name, action] of Object.entries(kimiApi))
       if (name !== 'listKimiAccounts' && vi.isMockFunction(action))
@@ -592,7 +614,7 @@ it('Open Design: the actual panel keeps accounts and the official model section 
   });
   const markup = JSON.stringify(renderer.toJSON());
   expect(markup).toContain('/icons/tools/opendesign.png');
-  expect(markup).toContain('agent.modelSwitch');
+  expect(markup).not.toContain('agent.modelSwitch');
   expect(markup).toContain('Open Design Official');
   expect(api.applyModelToTool).not.toHaveBeenCalled();
   expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
@@ -796,8 +818,11 @@ beforeEach(() => {
   vi.mocked(api.startCodexLogin).mockResolvedValue('fixture-login');
   vi.mocked(api.restoreToolToOfficial).mockResolvedValue({ success: true, message: '' });
   vi.mocked(api.startTool).mockResolvedValue(undefined);
+  vi.mocked(api.getSettings).mockResolvedValue({ developerMode: false, locale: 'en' });
+  vi.mocked(api.saveSettings).mockResolvedValue(undefined);
   vi.mocked(folderPicker).mockResolvedValue('E:/fixture-project');
-  useNavigationStore.getState().setActivePage('apps');
+  useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  enableAccountPlugins();
 });
 
 async function showAccountCenter(tools: Tool[]) {
@@ -831,7 +856,8 @@ function mockAccountOrderStorage(raw?: string) {
     getItem: vi.fn((key: string) => values.get(key) ?? null),
     setItem: (key: string, value: string) => {
       if (key === 'echobird_account_card_order') setItem(key, value);
-      else cacheWrites(key, value);
+      else if (key === 'echobird_account_card_cache') cacheWrites(key, value);
+      else values.set(key, value);
     },
   };
   vi.stubGlobal('localStorage', storage);
@@ -934,7 +960,7 @@ it.each(['kilo', 'copilot'] as const)(
     });
     const identity = family === 'kilo' ? kiloFixture.email : copilotFixture.login;
     const radio = renderer.root.findByProps({ role: 'radio' });
-    expect(radio.props.className).toContain('h-12');
+    expect(radio.props.className).toContain('h-14');
     const preventDefault = vi.fn();
     act(() =>
       radio.props.onKeyDown({ key: 'Enter', target: {}, currentTarget: radio, preventDefault })
@@ -1028,13 +1054,20 @@ it('Copilot CLI and Desktop load their own saved selection during passive tool s
   expect(api.startTool).not.toHaveBeenCalled();
 });
 
-it.each(clientCases)('$tool: an uninstalled tool never loads account data', async (client) => {
-  await mount(client.tool, false);
-  expect(api[client.list]).not.toHaveBeenCalled();
-  act(() => useNavigationStore.getState().setActivePage('accounts'));
-  await tick();
-  expect(api[client.list]).not.toHaveBeenCalled();
-});
+it.each(clientCases)(
+  '$tool: an uninstalled tool loads saved accounts only on Account Management',
+  async (client) => {
+    await mount(client.tool, false);
+    expect(api[client.list]).not.toHaveBeenCalled();
+    act(() => useNavigationStore.getState().setActivePage('accounts'));
+    await tick();
+    // Saved EchoBird accounts stay manageable; nothing logs in, refreshes or applies.
+    expect(api[client.list]).toHaveBeenCalled();
+    expect(api[client.apply]).not.toHaveBeenCalled();
+    expect(api[client.refresh]).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+  }
+);
 
 it.each(clientCases)(
   '$tool: positive control applies the account before native launch',
@@ -1224,7 +1257,10 @@ async function mountAccountCenter(tools: Tool[]) {
 
 function expectPassiveAccountNavigation() {
   for (const [key, action] of Object.entries(api))
-    if (/^(start|refresh|switch|delete|claim|restore|apply)/.test(key) && vi.isMockFunction(action))
+    if (
+      /^(start|reset|refresh|switch|delete|claim|restore|apply)/.test(key) &&
+      vi.isMockFunction(action)
+    )
       expect(action, key).not.toHaveBeenCalled();
   expect(folderPicker).not.toHaveBeenCalled();
   expect(shellOpen).not.toHaveBeenCalled();
@@ -1232,12 +1268,212 @@ function expectPassiveAccountNavigation() {
   expect(applyErrorEvents.filter(Boolean)).toEqual([]);
 }
 
+it('Account Center: cached apps wait for current detection before loading accounts', async () => {
+  useToolsStore.setState({
+    detectedTools: ['codex', 'workbuddy'].map((id) => ({
+      id,
+      name: id,
+      category: 'Desktop',
+      installed: true,
+    })),
+    usingCachedTools: true,
+    hasScanned: false,
+  });
+  useNavigationStore.getState().setActivePage('accounts');
+  await act(async () => {
+    renderer = create(
+      <AppManagerProvider>
+        <Harness center />
+      </AppManagerProvider>
+    );
+  });
+  await tick();
+  expect(api.listCodexAccounts).not.toHaveBeenCalled();
+  expect(api.listWorkBuddyAccounts).not.toHaveBeenCalled();
+  act(() =>
+    useToolsStore.getState().setDetectedTools([
+      { id: 'codex', name: 'Codex', category: 'Desktop', installed: false },
+      { id: 'workbuddy', name: 'WorkBuddy', category: 'Desktop', installed: true },
+    ])
+  );
+  await tick();
+  // Saved accounts load for an uninstalled client too; its backend skips client files.
+  expect(api.listCodexAccounts).toHaveBeenCalledTimes(1);
+  expect(api.listWorkBuddyAccounts).toHaveBeenCalledWith('workbuddy');
+  expectPassiveAccountNavigation();
+});
+
+it('Usage Island: only its developer tab loads saved accounts, without querying quota', async () => {
+  useToolsStore
+    .getState()
+    .setDetectedTools([{ id: 'codex', name: 'Codex', category: 'Desktop', installed: true }]);
+  useNavigationStore.getState().setDeveloperMode(true);
+  useNavigationStore.getState().setActivePage('developer');
+  useNavigationStore.getState().setDeveloperTab('statistics');
+  await act(async () => {
+    renderer = create(
+      <AppManagerProvider>
+        <Harness center />
+      </AppManagerProvider>
+    );
+  });
+  await tick();
+  expect(api.listCodexAccounts).not.toHaveBeenCalled();
+  act(() => useNavigationStore.getState().setDeveloperTab('usageIsland'));
+  await tick();
+  expect(api.listCodexAccounts).toHaveBeenCalledTimes(1);
+  expectPassiveAccountNavigation();
+});
+
+it('Usage Island: the open window loads saved accounts on other pages without querying quota', async () => {
+  useToolsStore
+    .getState()
+    .setDetectedTools([{ id: 'codex', name: 'Codex', category: 'Desktop', installed: true }]);
+  useNavigationStore.getState().setDeveloperMode(true);
+  useNavigationStore.getState().setActivePage('apps');
+  useUsageIslandStore.setState({ enabled: true, sources: ['model:m'] });
+  await act(async () => {
+    renderer = create(
+      <AppManagerProvider>
+        <Harness center />
+      </AppManagerProvider>
+    );
+  });
+  await tick();
+  expect(api.listCodexAccounts).toHaveBeenCalledTimes(1);
+  expectPassiveAccountNavigation();
+  useUsageIslandStore.setState({ enabled: false, sources: [] });
+});
+
+it('Usage Island: the open window keeps background groups through page and tool changes', async () => {
+  useToolsStore.getState().setDetectedTools(
+    ['codex', 'cursor', 'kilo'].map((id) => ({
+      id,
+      name: id,
+      category: 'Desktop',
+      installed: true,
+    }))
+  );
+  useNavigationStore.getState().setDeveloperMode(true);
+  useNavigationStore.getState().setActivePage('apps');
+  useUsageIslandStore.setState({ enabled: true, sources: ['model:m'] });
+  try {
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    act(() => state.setSelectedTool('cursor'));
+    await tick();
+    const loads = () => vi.mocked(api.listCodexAccounts).mock.calls.length;
+    const loaded = loads();
+    expect(loaded).toBeGreaterThan(0);
+    act(() => state.setSelectedTool('kilo'));
+    await tick();
+    expect(loads()).toBe(loaded);
+    // Leaving the app page is still a new visit; moving among other pages is not.
+    act(() => useNavigationStore.getState().setActivePage('models'));
+    await tick();
+    expect(loads()).toBe(loaded + 1);
+    act(() => useNavigationStore.getState().setActivePage('aiNews'));
+    await tick();
+    act(() => useNavigationStore.getState().setActivePage('voice'));
+    await tick();
+    expect(loads()).toBe(loaded + 1);
+    expectPassiveAccountNavigation();
+  } finally {
+    useUsageIslandStore.setState({ enabled: false, sources: [] });
+  }
+});
+
+it('Usage Island: tool pages keep their own Antigravity target while the window is open', async () => {
+  vi.mocked(api.startAntigravityLogin).mockResolvedValue({
+    loginId: 'login-1',
+    verificationUri: 'https://example.test',
+    expiresAt: Date.now() / 1000 + 60,
+    pollIntervalSeconds: 1,
+  } as never);
+  vi.mocked(api.pollAntigravityLogin).mockImplementation(() => new Promise<never>(() => {}));
+  useToolsStore.getState().setDetectedTools(
+    ['antigravity', 'antigravitydesktop'].map((id) => ({
+      id,
+      name: id,
+      category: 'CLI Code',
+      noModelConfig: true,
+      installed: true,
+    }))
+  );
+  useNavigationStore.getState().setDeveloperMode(true);
+  useNavigationStore.getState().setActivePage('apps');
+  useUsageIslandStore.setState({ enabled: true, sources: ['model:m'] });
+  try {
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    act(() => state.setSelectedTool('antigravity'));
+    await tick();
+    await act(async () => void state.antigravityAccounts.add());
+    await tick();
+    expect(api.startAntigravityLogin).toHaveBeenCalledTimes(1);
+    expect(api.cancelAntigravityLogin).not.toHaveBeenCalled();
+    // The desktop app is a different target, so its page ends the CLI page's login.
+    act(() => state.setSelectedTool('antigravitydesktop'));
+    await tick();
+    expect(api.cancelAntigravityLogin).toHaveBeenCalledExactlyOnceWith('login-1');
+  } finally {
+    useUsageIslandStore.setState({ enabled: false, sources: [] });
+  }
+});
+
+it('Smart Access: cached apps wait for current detection before loading native accounts', async () => {
+  vi.mocked(api.listDuMateAccounts).mockResolvedValue([]);
+  vi.mocked(api.listDoubaoAccounts).mockResolvedValue([]);
+  vi.mocked(codeArtsApi.listCodeArtsAccounts).mockResolvedValue([]);
+  const tools = ['dumate', 'doubaowork', 'dola', 'codearts'].map((id) => ({
+    id,
+    name: id,
+    category: 'Desktop',
+    installed: true,
+  }));
+  useToolsStore.setState({ detectedTools: tools, usingCachedTools: true, hasScanned: false });
+  useNavigationStore.getState().setActivePage('freeModels');
+  await act(async () => {
+    renderer = create(
+      <AppManagerProvider>
+        <Harness />
+      </AppManagerProvider>
+    );
+  });
+  await tick();
+  expect(api.listDuMateAccounts).not.toHaveBeenCalled();
+  expect(api.listDoubaoAccounts).not.toHaveBeenCalled();
+  expect(codeArtsApi.listCodeArtsAccounts).not.toHaveBeenCalled();
+  act(() =>
+    useToolsStore
+      .getState()
+      .setDetectedTools(tools.map((tool) => ({ ...tool, installed: tool.id !== 'dola' })))
+  );
+  await tick();
+  expect(api.listDuMateAccounts).toHaveBeenCalledOnce();
+  expect(api.listDoubaoAccounts).toHaveBeenCalledExactlyOnceWith('doubaowork');
+  expect(codeArtsApi.listCodeArtsAccounts).toHaveBeenCalledOnce();
+  expectPassiveAccountNavigation();
+});
+
 it('Account Center: first load keeps the skeleton until all installed providers settle', async () => {
   const storage = mockAccountOrderStorage();
   const codex = pendingAccountList<api.CodexAccount>();
   const workBuddy = pendingAccountList<api.WorkBuddyAccount>();
   vi.mocked(api.listCodexAccounts).mockReturnValueOnce(codex.promise);
-  vi.mocked(api.listWorkBuddyAccounts).mockReturnValueOnce(workBuddy.promise);
+  vi.mocked(api.listWorkBuddyAccounts).mockImplementation((edition) =>
+    edition === 'workbuddy' ? workBuddy.promise : Promise.resolve([])
+  );
   await mountAccountCenter(['codex', 'workbuddy']);
   expect(accountCardIds()).toEqual([]);
   expect(renderer.root.findByProps({ 'aria-label': 'accountCenter.loading' })).toBeDefined();
@@ -1245,7 +1481,7 @@ it('Account Center: first load keeps the skeleton until all installed providers 
   expect(api.listWorkBuddyAccounts).not.toHaveBeenCalled();
   await tick();
   expect(api.listCodexAccounts).toHaveBeenCalledTimes(1);
-  expect(api.listWorkBuddyAccounts).toHaveBeenCalledTimes(1);
+  expect(api.listWorkBuddyAccounts).toHaveBeenCalledWith('workbuddy');
   await act(async () => workBuddy.resolve([rewardAccount]));
   expect(accountCardIds()).toEqual([]);
   expect(renderer.root.findByProps({ 'aria-label': 'accountCenter.loading' })).toBeDefined();
@@ -1852,9 +2088,16 @@ it.each(Object.keys(listFor) as Tool[])(
       );
     });
     await tick();
-    const centerCard = renderer.root
-      .findAllByType(AccountCard)
-      .find((card) => card.props.account.id === 'saved')!;
+    const centerCard = renderer.root.findAllByType(AccountCard).find(
+      (card) =>
+        card.props.provider.id ===
+          ({
+            chatgptdesktop: 'codex',
+            kirocrew: 'kiro',
+            kirocli: 'kiro',
+            antigravitydesktop: 'antigravity',
+          }[tool as string] ?? tool) && card.props.account.id === 'saved'
+    )!;
     expect(centerCard.findByProps({ role: 'status' }).children).toEqual([
       'accountCenter.authFailed',
     ]);
@@ -1915,7 +2158,9 @@ it('Account Center: a batch marks only authorization failures, preserves them on
     balances: [{ currency: 'CNY', amount: 12.5 }],
   };
   vi.mocked(api.listCodexAccounts).mockResolvedValue([failed, healthy]);
-  vi.mocked(api.listWorkBuddyAccounts).mockResolvedValue([buddy]);
+  vi.mocked(api.listWorkBuddyAccounts).mockImplementation(async (edition) =>
+    edition === 'workbuddy' ? [buddy] : []
+  );
   vi.mocked(api.listDeepSeekAccounts).mockResolvedValue([balance]);
   vi.mocked(api.refreshCodexAccountQuota).mockImplementation(async (id) => {
     if (id === 'same') throw new Error('accountError.loginRequired');
@@ -2177,7 +2422,9 @@ it.each(['refresh', 'claim'] as const)(
       ...rewardAccount,
       dailyClaimedAt: action === 'claim' ? Date.now() / 1000 : null,
     };
-    vi.mocked(api.listWorkBuddyAccounts).mockResolvedValue([row]);
+    vi.mocked(api.listWorkBuddyAccounts).mockImplementation(async (edition) =>
+      edition === 'workbuddy' ? [row] : []
+    );
     await showAccountCenter(['workbuddy']);
     const claimAll = renderer.root.findByProps({ 'aria-label': 'accountCenter.claimAll' });
     const refreshAll = renderer.root.findByProps({ 'aria-label': 'accountCenter.refreshAll' });
@@ -2308,7 +2555,7 @@ it('Account Center: individual/batch rewards share locks, retry claimed accounts
   expect(api.openExternal).not.toHaveBeenCalled();
 });
 
-it('Account Center: refreshes all installed account groups sequentially once and keeps failed rows', async () => {
+it('Account Center: refreshes all account groups sequentially once and keeps failed rows', async () => {
   const first: api.CodexAccount = {
     id: 'first',
     email: 'first@example.test',
@@ -2408,7 +2655,8 @@ it('Account Center: refreshes all installed account groups sequentially once and
     ['workbuddyai', rewardAccount.id],
   ]);
   expect(api.refreshDeepSeekAccountQuota).toHaveBeenCalledWith('saved', 'en');
-  expect(api.refreshCursorAccount).not.toHaveBeenCalled();
+  // An uninstalled client's saved account is refreshed too.
+  expect(api.refreshCursorAccount).toHaveBeenCalledTimes(1);
   expect(api.claimWorkBuddyDailyCredits).not.toHaveBeenCalled();
   expect(api.startTool).not.toHaveBeenCalled();
   expect(api.openExternal).not.toHaveBeenCalled();
@@ -2794,8 +3042,64 @@ const cancelCases = [
   ['zcode', 'startZCodeLogin', 'pollZCodeLogin', 'cancelZCodeLogin'],
 ] as const;
 
+const communityProviderTools = [
+  'claudecode',
+  'claudedesktop',
+  'doubaowork',
+  'dola',
+  'workbuddy',
+  'workbuddyai',
+] as const;
+
+it.each(communityProviderTools)(
+  'apps: %s starts its built-in login without navigating away',
+  async (tool) => {
+    useNavigationStore.setState({ developerMode: false });
+    usePluginsStore.setState({ installed: [] });
+    await mount(tool as Tool);
+    act(() =>
+      renderer.update(
+        <AppManagerProvider>
+          <Harness panel />
+        </AppManagerProvider>
+      )
+    );
+    await act(async () => {
+      const loginButton = renderer.root
+        .findAllByType(AccountSectionButton)
+        .find(
+          (button) =>
+            button.props.idleLabel ===
+            (tool === 'claudedesktop' ? 'agent.accountSnapshot' : 'plugins.category.account')
+        );
+      expect(loginButton).toBeDefined();
+      loginButton!.props.onClick();
+    });
+    expect(useNavigationStore.getState()).toMatchObject({
+      developerMode: false,
+      activePage: 'apps',
+      appsTab: 'desktop',
+    });
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    const startName =
+      tool === 'claudecode'
+        ? 'startClaudeCodeLogin'
+        : tool === 'claudedesktop'
+          ? 'startClaudeDesktopLogin'
+          : tool === 'doubaowork' || tool === 'dola'
+            ? 'startDoubaoLogin'
+            : 'startWorkBuddyLogin';
+    expect(api[startName]).toHaveBeenCalledOnce();
+    expect(api.resetClaudeDesktopLogin).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+  }
+);
+
 for (const page of ['apps', 'accounts'] as const) {
-  it.each(cancelCases)(
+  const supportedCancelCases = cancelCases.filter(
+    ([tool]) => !communityProviderTools.includes(tool as (typeof communityProviderTools)[number])
+  );
+  it.each(supportedCancelCases)(
     `${page}: %s cancel button ends the current native login and allows an immediate retry`,
     async (tool, startName, pollName, cancelName) => {
       let attempt = 0;
@@ -2831,9 +3135,9 @@ for (const page of ['apps', 'accounts'] as const) {
           if (page === 'apps') renderer.root.findByType(AccountSectionButton).props.onClick();
           else
             renderer.root
-              .findAllByType(DirectoryRow)
-              .find((row) => !row.props.add?.disabled)!
-              .props.add.onClick();
+              .findAllByType(BrandDeckCard)
+              .find((row) => !row.props.disabled)!
+              .props.onClick();
         };
         await act(async () => clickAdd());
         await tick();
@@ -3032,12 +3336,23 @@ it('Account Center: loads installed groups once, shared stores once, and WorkBud
   expect(state.applyError).toBeNull();
 });
 
-it('Account Center: uninstalled clients never load native accounts', async () => {
+it('Account Center: uninstalled clients list saved accounts without other actions', async () => {
   await mount('dsh', false);
   act(() => useNavigationStore.getState().setActivePage('accounts'));
   await tick();
-  for (const list of listNames) expect(api[list]).not.toHaveBeenCalled();
-  expect(state.applyError).toBeNull();
+  // Saved-only backends can list cached accounts. Native client-backed groups
+  // wait for client installation before issuing their list request.
+  const nativeLists: string[] = [
+    'listClaudeCodeAccounts',
+    'listClaudeDesktopAccounts',
+    'listWorkBuddyAccounts',
+    'listDoubaoAccounts',
+    'listTraeAccounts',
+  ];
+  for (const list of listNames)
+    if (nativeLists.includes(list)) expect(api[list]).not.toHaveBeenCalled();
+    else expect(api[list]).toHaveBeenCalled();
+  expectPassiveAccountNavigation();
 });
 
 it('Account Center: returning after a passive failure preserves both WorkBuddy editions', async () => {
@@ -3185,7 +3500,7 @@ it('Account Center: ZCode choice is passive, website follows the region and add 
     (node) => node.type === 'button' && node.props['aria-label'] === 'accountCenter.website'
   )[0];
   expect(
-    section.findAll((node) => node.type === 'span' && node.children.includes('bigmodel.cn'))
+    section.findAll((node) => node.type === 'span' && node.children.includes('BigModel'))
   ).toHaveLength(1);
   await act(async () => website.props.onClick());
   expect(api.openExternal).toHaveBeenCalledWith('https://bigmodel.cn/glm-coding');
@@ -3196,7 +3511,7 @@ it('Account Center: ZCode choice is passive, website follows the region and add 
   expect(api.startZCodeLogin).not.toHaveBeenCalled();
   expect(api.openExternal).not.toHaveBeenCalled();
   expect(
-    section.findAll((node) => node.type === 'span' && node.children.includes('z.ai'))
+    section.findAll((node) => node.type === 'span' && node.children.includes('Z.ai'))
   ).toHaveLength(1);
   await act(async () => website.props.onClick());
   expect(api.openExternal).toHaveBeenCalledWith('https://z.ai/subscribe');
@@ -3208,7 +3523,7 @@ it('Account Center: ZCode choice is passive, website follows the region and add 
   act(() => choice.props.onClick());
   expect(state.zcodeAccounts.provider).toBe('bigmodel');
   expect(
-    section.findAll((node) => node.type === 'span' && node.children.includes('bigmodel.cn'))
+    section.findAll((node) => node.type === 'span' && node.children.includes('BigModel'))
   ).toHaveLength(1);
   expect(api.openExternal).not.toHaveBeenCalled();
   act(() => choice.props.onClick());
@@ -3799,18 +4114,32 @@ it('Account Center: TRAE regions stay separate and the shared reward batch skips
   expect(api.startTraeLogin).not.toHaveBeenCalled();
 });
 
-it('Account Center: a used TRAE device leaves unclaimed gifts disabled and does not request status or rewards', async () => {
-  vi.mocked(api.listTraeAccounts).mockResolvedValue([
-    { ...traeRow, deviceClaimedAt: Date.now() / 1000 },
-    { ...traeRow, id: 'other', name: 'Other', active: false },
-  ]);
+it('Account Center: hides only device-blocked TRAE gifts until China midnight', async () => {
+  vi.setSystemTime(new Date('2026-10-13T15:59:30Z'));
+  const now = Date.now() / 1000;
+  const blocked = { ...traeRow, deviceClaimedAt: now };
+  const other = { ...traeRow, id: 'other', name: 'Other', active: false };
+  vi.mocked(api.listTraeAccounts).mockResolvedValue([blocked, other]);
+  vi.mocked(api.claimTraeDailyCredits).mockResolvedValue({ ...other, deviceClaimedAt: now });
   await showAccountCenter(['traecn']);
-  const other = renderer.root.findByProps({ 'aria-label': 'agent.claimDailyCredits Other' });
-  expect(other.props.disabled).toBe(true);
-  await act(async () => {
-    await renderer.root.findByProps({ 'aria-label': 'accountCenter.claimAll' }).props.onClick();
-  });
+  const gift = () => renderer.root.findByProps({ 'aria-label': 'agent.claimDailyCredits Other' });
+  expect(gift().props.disabled).toBe(false);
+  expect(
+    renderer.root.findAllByProps({ 'aria-label': `agent.claimDailyCredits ${blocked.name}` })
+  ).toHaveLength(0);
   expect(api.claimTraeDailyCredits).not.toHaveBeenCalled();
+  await act(async () => {
+    gift().props.onClick({ stopPropagation: vi.fn() });
+  });
+  expect(api.claimTraeDailyCredits).toHaveBeenCalledExactlyOnceWith('traecn', other.id);
+  expect(
+    renderer.root.findAllByProps({ 'aria-label': 'agent.claimDailyCredits Other' })
+  ).toHaveLength(0);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(gift().props.disabled).toBe(false);
+  expect(api.claimTraeDailyCredits).toHaveBeenCalledTimes(1);
   expect(api.refreshTraeAccountQuota).not.toHaveBeenCalled();
 });
 
@@ -3859,7 +4188,7 @@ it.each(['failure', 'success'] as const)(
       )
       .mockResolvedValueOnce({
         ...second,
-        dailyClaimedAt: Date.now() / 1000,
+        dailyClaimedAt: outcome === 'failure' ? Date.now() / 1000 : undefined,
         deviceClaimedAt: Date.now() / 1000,
       });
     await showAccountCenter(['traecn']);
@@ -3880,9 +4209,9 @@ it.each(['failure', 'success'] as const)(
         });
       await batch;
     });
-    expect(api.claimTraeDailyCredits).toHaveBeenCalledTimes(outcome === 'failure' ? 2 : 1);
+    expect(api.claimTraeDailyCredits).toHaveBeenCalledTimes(2);
+    expect(api.claimTraeDailyCredits).toHaveBeenLastCalledWith('traecn', second.id);
     if (outcome === 'failure') {
-      expect(api.claimTraeDailyCredits).toHaveBeenLastCalledWith('traecn', second.id);
       expect(state.applyError).toBe('Claim failed: 1 (TRAE CN · First)');
     }
     expect(state.traeAccountGroups.traecn.refreshing.size).toBe(0);
@@ -3977,4 +4306,144 @@ it('Kiro: an explicit switch failure preserves rows and prevents launch', async 
   expect(state.kiroAccounts.accounts).toEqual([row]);
   expect(api.startTool).not.toHaveBeenCalled();
   expect(folderPicker).not.toHaveBeenCalled();
+});
+
+it.each(['manus', 'cue'] as const)(
+  'header refresh targets %s accounts and never Grok',
+  async (tool) => {
+    vi.stubGlobal('window', new EventTarget());
+    const row = { id: 'selected', email: 'test@example.test', active: true, plan: 'Pro' };
+    vi.mocked(api[listFor[tool]]).mockResolvedValue([row] as never);
+    vi.mocked(api[refreshFor[tool]]).mockResolvedValue(row as never);
+    await mount(tool);
+    await act(async () => {
+      await state.refreshSelectedTool();
+    });
+    expect(api[refreshFor[tool]]).toHaveBeenCalledExactlyOnceWith('selected');
+    expect(api.refreshGrokAccount).not.toHaveBeenCalled();
+    expect(batchToast).not.toHaveBeenCalled();
+    expect(state.applyError).toBeNull();
+    vi.unstubAllGlobals();
+  }
+);
+
+it('header refresh processes all ten accounts and reports five failures only once', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const rows = Array.from({ length: 10 }, (_, id) => ({
+    id: String(id),
+    email: `fixture${id}@example.test`,
+    active: id === 0,
+    plan: 'Plus',
+  }));
+  vi.mocked(api.listCodexAccounts).mockResolvedValue(rows as never);
+  vi.mocked(api.refreshCodexAccountQuota).mockImplementation(async (id) => {
+    if (Number(id) % 2) throw new Error('quota request failed');
+    return rows[Number(id)] as never;
+  });
+  await mount('chatgptdesktop');
+  await act(async () => {
+    await state.refreshSelectedTool();
+  });
+  expect(api.refreshCodexAccountQuota).toHaveBeenCalledTimes(10);
+  expect(batchToast).toHaveBeenCalledExactlyOnceWith('warning', 'Refreshed 5 accounts; 5 failed');
+  expect(state.applyError).toBeNull();
+  vi.unstubAllGlobals();
+});
+
+it('header model cooldown requires a successful usage response and is shared across tools', async () => {
+  const events = new EventTarget();
+  vi.stubGlobal('window', events);
+  let success = false;
+  const refreshUsage = vi.fn((event: Event) => {
+    (event as CustomEvent).detail.respond(Promise.resolve(success));
+  });
+  events.addEventListener('echobird-refresh-model-usage', refreshUsage);
+  await mount('chatgptdesktop');
+  await act(async () => {
+    await state.refreshSelectedTool();
+  });
+  success = true;
+  await act(async () => {
+    await state.refreshSelectedTool();
+  });
+  expect(refreshUsage).toHaveBeenCalledTimes(2);
+  act(() => state.setSelectedTool('codex'));
+  await tick();
+  await act(async () => {
+    await state.refreshSelectedTool();
+  });
+  expect(refreshUsage).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    vi.advanceTimersByTime(30_001);
+  });
+  await act(async () => {
+    await state.refreshSelectedTool();
+  });
+  expect(refreshUsage).toHaveBeenCalledTimes(3);
+  vi.unstubAllGlobals();
+});
+
+it('header refresh ignores duplicate clicks and stops queued accounts after leaving the tool', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  const rows = ['first', 'second'].map((id) => ({
+    id,
+    email: `${id}@example.test`,
+    plan: 'Plus',
+    active: false,
+  }));
+  vi.mocked(api.listCodexAccounts).mockResolvedValue(rows as never);
+  let complete!: (row: api.CodexAccount) => void;
+  vi.mocked(api.refreshCodexAccountQuota).mockReturnValue(
+    new Promise((resolve) => {
+      complete = resolve;
+    })
+  );
+  await mount('chatgptdesktop');
+  let pending!: Promise<void>;
+  await act(async () => {
+    pending = state.refreshSelectedTool();
+    void state.refreshSelectedTool();
+  });
+  expect(api.refreshCodexAccountQuota).toHaveBeenCalledTimes(1);
+  act(() => state.setSelectedTool('claudecode'));
+  await tick();
+  await act(async () => {
+    complete(rows[0] as never);
+    await pending;
+  });
+  expect(api.refreshCodexAccountQuota).toHaveBeenCalledTimes(1);
+  expect(batchToast).not.toHaveBeenCalled();
+  expect(state.isRefreshingSelectedTool).toBe(false);
+  vi.unstubAllGlobals();
+});
+
+it('header warm-up reuses Account Center plan eligibility and aggregates callback failures', async () => {
+  const rows = ['free', 'pro', 'failed'].map((id) => ({
+    id,
+    email: `${id}@example.test`,
+    plan: id === 'free' ? 'Free' : 'Pro',
+    active: false,
+  }));
+  vi.mocked(api.listClaudeCodeAccounts).mockResolvedValue(rows as never);
+  vi.mocked(api.warmUpClaudeCodeAccount).mockImplementation(async (id) => {
+    if (id === 'failed') throw new Error('warmup failed');
+    return rows.find((row) => row.id === id) as never;
+  });
+  await mount('claudecode');
+  act(() => {
+    const installed = structuredClone(usePluginsStore.getState().installed);
+    for (const plugin of installed) {
+      for (const provider of plugin.manifest.echobird.contributes.providers ?? []) {
+        provider.operations = [...(provider.operations ?? []), 'account.warmup'];
+      }
+    }
+    usePluginsStore.setState({ installed });
+  });
+  await act(async () => {
+    await state.warmUpSelectedTool();
+  });
+  expect(api.warmUpClaudeCodeAccount).toHaveBeenCalledTimes(2);
+  expect(api.warmUpClaudeCodeAccount).not.toHaveBeenCalledWith('free');
+  expect(batchToast).toHaveBeenCalledExactlyOnceWith('warning', 'Warmed 1 accounts; 1 failed');
+  expect(state.applyError).toBeNull();
 });

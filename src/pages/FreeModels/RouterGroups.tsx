@@ -1,3 +1,5 @@
+import { SmartRouterIconPicker } from '../../components/SmartRouterIconPicker';
+import { SmartRouterIcon } from '../../components/SmartRouterIcon';
 import {
   useCallback,
   useEffect,
@@ -9,7 +11,7 @@ import {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Lock, Plus, SquarePen, Trash2, Unlock, Waypoints, X } from 'lucide-react';
+import { Lock, Plus, SquarePen, Trash2, Unlock, X } from 'lucide-react';
 import * as api from '../../api/tauri';
 import { RoutingToggle } from '../../components/RoutingToggle';
 import { ViewModeTabGroup, type ViewModeTabPosition } from '../../components/ViewModeTabGroup';
@@ -18,20 +20,44 @@ import { useToast } from '../../components/Toast';
 import { useI18n } from '../../hooks/useI18n';
 import { copyText } from '../../utils/copyText';
 import { useFreeModels } from './provider';
+import { useRouterCardFade } from './useRouterCardFade';
 
-const MAX_ROUTER_GROUPS = 7;
+import { MAX_ROUTER_GROUPS } from '../../api/customRouterGroup';
 
 function RouterSettingsModal({
   initial,
+  centerRef,
   onClose,
   onSave,
 }: {
   initial: api.SmartRouterSettings;
+  centerRef: RefObject<HTMLDivElement>;
   onClose: () => void;
   onSave: (settings: api.SmartRouterSettings) => Promise<void>;
 }) {
   const { t } = useI18n();
   const { showToast } = useToast();
+  const [center, setCenter] = useState<{ left: number; top: number; maxWidth: number }>();
+  useLayoutEffect(() => {
+    const pane = centerRef.current?.closest('[data-router-center]');
+    if (!pane) return;
+    const measure = () => {
+      const bounds = pane.getBoundingClientRect();
+      setCenter({
+        left: bounds.left + bounds.width / 2,
+        top: bounds.top + bounds.height / 2,
+        maxWidth: Math.max(0, bounds.width - 32),
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(pane);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [centerRef]);
   const [form, setForm] = useState(initial);
   const [port, setPort] = useState(initial.port);
   const [saving, setSaving] = useState(false);
@@ -51,6 +77,7 @@ function RouterSettingsModal({
   );
   const errorMessage = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
+    if (message.includes('SMART_ROUTER_GROUP_LIMIT')) return t('freeModels.router.limit');
     if (message.includes('SMART_ROUTER_PORT_IN_USE')) return t('freeModels.router.portInUse');
     if (message.includes('SMART_ROUTER_PORT_UNAVAILABLE'))
       return t('freeModels.router.portUnavailable');
@@ -84,12 +111,9 @@ function RouterSettingsModal({
       if (!text.trim()) throw new Error('Empty copied value');
       const ok = await copyText(text);
       if (attempt === request.current)
-        showToast(
-          ok ? 'success' : 'error',
-          t(ok ? 'feedback.step1.copied' : 'feedback.step1.failed')
-        );
+        showToast(ok ? 'success' : 'error', t(ok ? 'clipboard.copied' : 'clipboard.copyFailed'));
     } catch {
-      if (attempt === request.current) showToast('error', t('feedback.step1.failed'));
+      if (attempt === request.current) showToast('error', t('clipboard.copyFailed'));
     }
   };
   const toggleKey = () => {
@@ -113,11 +137,22 @@ function RouterSettingsModal({
         if (e.key === 'Escape') close();
       }}
     >
-      <div className="absolute inset-0 bg-black/60" onClick={close} />
+      <div className="absolute inset-0" onClick={close} />
       <form
         role="dialog"
         aria-modal="true"
         aria-labelledby="router-settings-title"
+        style={
+          center
+            ? {
+                position: 'absolute',
+                left: center.left,
+                top: center.top,
+                maxWidth: center.maxWidth,
+                transform: 'translate(-50%, -50%)',
+              }
+            : undefined
+        }
         aria-busy={busy || undefined}
         className="relative w-[450px] max-w-[90vw] overflow-hidden rounded-xl border border-cyber-border/30 bg-cyber-surface shadow-2xl"
         onSubmit={async (e) => {
@@ -154,7 +189,7 @@ function RouterSettingsModal({
             disabled={saving}
             onClick={close}
             aria-label={t('btn.close')}
-            className="text-cyber-text-secondary transition-colors hover:text-cyber-text"
+            className="text-cyber-text-secondary transition-colors close-button"
           >
             <X size={18} />
           </button>
@@ -164,15 +199,23 @@ function RouterSettingsModal({
             <label htmlFor="router-name" className="mb-1 block text-xs text-cyber-text-secondary">
               {t('model.name')}
             </label>
-            <input
-              id="router-name"
-              type="text"
-              autoFocus
-              autoComplete="off"
-              value={form.name}
-              onChange={(e) => setForm((current) => ({ ...current, name: e.target.value }))}
-              className="w-full rounded-button border border-cyber-border bg-cyber-input px-2 py-1.5 font-mono text-xs text-cyber-text focus:border-cyber-border focus:outline-none"
-            />
+            <div className="relative">
+              <input
+                id="router-name"
+                type="text"
+                autoFocus
+                autoComplete="off"
+                value={form.name}
+                onChange={(e) => setForm((current) => ({ ...current, name: e.target.value }))}
+                className="w-full rounded-button border border-cyber-border bg-cyber-input py-1.5 pl-10 pr-2 font-mono text-xs text-cyber-text focus:border-cyber-border focus:outline-none"
+              />
+              <div className="absolute left-1 top-1/2 z-20 -translate-y-1/2">
+                <SmartRouterIconPicker
+                  value={form.icon}
+                  onChange={(icon) => setForm((current) => ({ ...current, icon }))}
+                />
+              </div>
+            </div>
           </div>
           {(['OpenAI', 'Anthropic'] as const).map((protocol) => (
             <div key={protocol}>
@@ -311,7 +354,7 @@ function RouterSettingsModal({
             type="submit"
             disabled={!valid || busy}
             aria-busy={saving || undefined}
-            className="flex-1 px-4 py-3 text-[14px] font-semibold text-cyber-text transition-all enabled:hover:bg-cyber-text/10 disabled:text-cyber-text-muted"
+            className={`flex-1 px-4 py-3 text-[14px] font-semibold text-cyber-text transition-all enabled:hover:bg-cyber-text/10 ${!valid ? 'disabled:text-cyber-text-muted' : ''}`}
           >
             {t('model.enterSave')}
           </button>
@@ -349,8 +392,15 @@ export function RouterGroups({
   } = useFreeModels();
   const [settings, setSettings] = useState<api.SmartRouterSettings | null>(null);
   const [reading, setReading] = useState(false);
+  const [settingsRouterId, setSettingsRouterId] = useState(activeRouterId);
+  if (settingsRouterId !== activeRouterId) {
+    setSettingsRouterId(activeRouterId);
+    setSettings(null);
+    setReading(false);
+  }
   const request = useRef(0);
   const selectedTabRef = useRef<HTMLButtonElement>(null);
+  const cardDetailsRef = useRouterCardFade(activeRouterId, layout === 'cards');
   const busy = groupPending || reading;
   const canAdd = routers.length < MAX_ROUTER_GROUPS;
   useLayoutEffect(() => {
@@ -373,7 +423,7 @@ export function RouterGroups({
   const invalidateRequest = useCallback(() => {
     request.current++;
   }, []);
-  useEffect(() => invalidateRequest, [invalidateRequest]);
+  useEffect(() => invalidateRequest, [activeRouterId, invalidateRequest]);
   const edit = async (id: string) => {
     const attempt = ++request.current;
     setReading(true);
@@ -423,60 +473,58 @@ export function RouterGroups({
     }
   };
   const groupNavigation = (
-    <div className="free-model-router-group-toolbar overflow-hidden rounded-button border border-cyber-border">
-      <ViewModeTabGroup
-        role="tablist"
-        aria-label={t('freeModels.router.title')}
-        className="free-model-router-tabs view-mode-tabs"
-        positionRef={tabPositionRef}
-      >
-        {routers.map((router, index) => (
-          <button
-            key={router.id}
-            type="button"
-            role="tab"
-            ref={router.id === activeRouterId ? selectedTabRef : undefined}
-            id={`router-group-tab-${router.id}`}
-            aria-label={router.name}
-            aria-selected={router.id === activeRouterId}
-            aria-controls={`router-group-panel-${router.id}`}
-            tabIndex={router.id === activeRouterId ? 0 : -1}
-            disabled={busy}
-            onClick={() => selectTab(router.id)}
-            onKeyDown={(event) => {
-              if (busy || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-              event.preventDefault();
-              const next =
-                event.key === 'Home'
-                  ? 0
-                  : event.key === 'End'
-                    ? routers.length - 1
-                    : (index + (event.key === 'ArrowRight' ? 1 : routers.length - 1)) %
-                      routers.length;
-              const tabs =
-                event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-                  '[role="tab"]'
-                );
-              tabs?.[next]?.focus();
-            }}
-            className={`free-model-router-tab view-mode-tab text-xs ${router.id === activeRouterId ? 'bg-cyber-elevated text-cyber-text' : routerEnabled && router.groupEnabled ? 'font-bold text-cyber-accent hover:text-cyber-text' : 'text-cyber-text-secondary hover:text-cyber-text'}`}
-          >
-            {index + 1}
-          </button>
-        ))}
-      </ViewModeTabGroup>
+    <ViewModeTabGroup
+      role="tablist"
+      aria-label={t('freeModels.router.title')}
+      className="view-mode-tabs free-model-router-group-toolbar overflow-hidden rounded-button border border-cyber-border"
+      positionRef={tabPositionRef}
+    >
+      {routers.map((router, index) => (
+        <button
+          key={router.id}
+          type="button"
+          role="tab"
+          ref={router.id === activeRouterId ? selectedTabRef : undefined}
+          id={`router-group-tab-${router.id}`}
+          aria-label={router.name}
+          aria-selected={router.id === activeRouterId}
+          aria-controls={`router-group-panel-${router.id}`}
+          tabIndex={router.id === activeRouterId ? 0 : -1}
+          disabled={busy}
+          onClick={() => selectTab(router.id)}
+          onKeyDown={(event) => {
+            if (busy || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const next =
+              event.key === 'Home'
+                ? 0
+                : event.key === 'End'
+                  ? routers.length - 1
+                  : (index + (event.key === 'ArrowRight' ? 1 : routers.length - 1)) %
+                    routers.length;
+            const tabs =
+              event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
+                '[role="tab"]'
+              );
+            tabs?.[next]?.focus();
+          }}
+          className={`view-mode-tab free-model-router-tab text-xs transition-[color] ${router.id === activeRouterId ? 'text-white font-semibold' : routerEnabled && router.groupEnabled ? 'font-bold text-cyber-accent hover:text-cyber-text' : 'text-cyber-text-secondary hover:text-cyber-text'}`}
+        >
+          {index + 1}
+        </button>
+      ))}
       {canAdd && (
         <button
           type="button"
           disabled={busy}
           onClick={add}
           aria-label={t('freeModels.router.add')}
-          className="free-model-router-tab text-cyber-text-secondary hover:bg-cyber-elevated hover:text-cyber-text"
+          className="free-model-router-tab relative z-[1] text-cyber-text-secondary hover:bg-cyber-elevated hover:text-cyber-text"
         >
           <Plus size={16} />
         </button>
       )}
-    </div>
+    </ViewModeTabGroup>
   );
   const hub = (router: api.SmartRouterConfig) => {
     const list = layout === 'list';
@@ -498,7 +546,7 @@ export function RouterGroups({
         aria-label={`${t('freeModels.router.edit')} ${router.name}`}
         disabled={busy}
         onClick={() => void edit(router.id)}
-        className={`hover:text-cyber-text ${list ? 'flex h-7 items-center justify-center' : 'flex h-8 w-8 items-center justify-center rounded-button border border-cyber-border text-cyber-text-secondary'}`}
+        className={`flex h-7 w-7 items-center justify-center hover:text-cyber-text ${list ? '' : 'text-cyber-text-secondary'}`}
       >
         <SquarePen size={15} />
       </button>
@@ -509,7 +557,7 @@ export function RouterGroups({
         aria-label={`${t('freeModels.router.delete')} ${router.name}`}
         disabled={busy || routers.length <= 1}
         onClick={() => void remove(router)}
-        className={`hover:text-red-400 ${routers.length <= 1 ? 'opacity-30' : ''} ${list ? 'flex h-7 items-center justify-center' : 'flex h-8 w-8 items-center justify-center rounded-button border border-cyber-border text-cyber-text-secondary'}`}
+        className={`flex h-7 w-7 items-center justify-center hover:text-red-400 ${routers.length <= 1 ? 'opacity-30' : ''} ${list ? '' : 'text-cyber-text-secondary'}`}
       >
         <Trash2 size={15} />
       </button>
@@ -519,15 +567,25 @@ export function RouterGroups({
         <div
           className={`free-model-router-heading flex min-w-0 items-center gap-2 ${list ? '' : 'free-model-router-card-heading'}`}
         >
-          <Waypoints size={list ? 20 : 22} className="shrink-0 text-cyber-accent" aria-hidden />
+          {list && (
+            <span className="shrink-0 text-cyber-accent">
+              <SmartRouterIcon name={router.icon} size={20} />
+            </span>
+          )}
           <span
             className={`truncate font-semibold text-cyber-text ${list ? 'text-sm' : 'flex-1 text-lg leading-none'}`}
           >
             {router.name}
           </span>
-          {!list && toggle}
+          {!list && (
+            <div className="flex shrink-0 items-center gap-1">
+              {editButton}
+              {deleteButton}
+              <div className="ml-1.5">{toggle}</div>
+            </div>
+          )}
         </div>
-        <div className="free-model-router-endpoints grid grid-cols-2 gap-3">
+        <div className={`free-model-router-endpoints${list ? '' : ' flex gap-3'}`}>
           {[
             ['OpenAI', router.baseUrl],
             ['Anthropic', router.baseUrl.replace(/\/v1\/?$/, '')],
@@ -542,7 +600,7 @@ export function RouterGroups({
                 void copyText(url).then((ok) =>
                   showToast(
                     ok ? 'success' : 'error',
-                    t(ok ? 'feedback.step1.copied' : 'feedback.step1.failed')
+                    t(ok ? 'clipboard.copied' : 'clipboard.copyFailed')
                   )
                 );
               }}
@@ -560,11 +618,18 @@ export function RouterGroups({
     );
     return (
       <div
-        key={router.id}
+        key={list ? router.id : 'card'}
         ref={hubRef}
         data-router-id={list ? router.id : undefined}
+        data-on={routerEnabled && router.groupEnabled ? 'true' : undefined}
         className={`free-model-router-hub relative z-10 rounded-xl ${list ? 'free-model-router-hub-bar' : 'free-model-router-group'}`}
       >
+        {!list && (
+          // The router's own icon, faded into the corner as on the brand cards.
+          <span className="free-model-router-mark" aria-hidden="true">
+            <SmartRouterIcon name={router.icon} size={150} />
+          </span>
+        )}
         {list ? (
           details
         ) : (
@@ -574,14 +639,15 @@ export function RouterGroups({
             aria-labelledby={`router-group-tab-${router.id}`}
             data-router-id={router.id}
             className="free-model-router-card-details"
+            ref={cardDetailsRef}
           >
-            {details}
+            <div className="free-model-router-card-content">{details}</div>
           </div>
         )}
         <div
           className={
             list
-              ? 'free-model-list-actions text-cyber-text-muted'
+              ? 'free-model-router-hub-actions flex items-center gap-2 text-cyber-text-muted'
               : 'free-model-router-card-actions flex items-center justify-between gap-3'
           }
           onClick={(e) => e.stopPropagation()}
@@ -593,13 +659,7 @@ export function RouterGroups({
               {toggle}
             </>
           ) : (
-            <>
-              {groupNavigation}
-              <div className="flex shrink-0 items-center gap-1 text-cyber-text-muted">
-                {deleteButton}
-                {editButton}
-              </div>
-            </>
+            <>{groupNavigation}</>
           )}
         </div>
       </div>
@@ -609,6 +669,56 @@ export function RouterGroups({
     <>
       {layout === 'cards' ? (
         <div className="free-model-router-switcher relative z-10" aria-busy={busy || undefined}>
+          {routers.length > 1 &&
+            ([-1, 1] as const).map((direction) => (
+              <button
+                key={direction}
+                type="button"
+                disabled={busy}
+                aria-label={t(
+                  direction < 0 ? 'freeModels.router.previous' : 'freeModels.router.next'
+                )}
+                onClick={(event) => {
+                  if (busy) return;
+                  const chevron = event?.currentTarget?.querySelector<SVGSVGElement>(
+                    '.free-model-router-page-chevron'
+                  );
+                  if (chevron) {
+                    chevron.getAnimations().forEach((animation) => animation.cancel());
+                    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                    chevron.animate(
+                      [
+                        { filter: 'brightness(1)', offset: 0 },
+                        { filter: 'brightness(1.8)', offset: 0.2 },
+                        { filter: 'brightness(1)', offset: 1 },
+                      ],
+                      { duration: reduced ? 200 : 160, easing: 'cubic-bezier(.2,.7,.3,1)' }
+                    );
+                  }
+                  const index = routers.findIndex((router) => router.id === activeRouterId);
+                  const next = (index + direction + routers.length) % routers.length;
+                  selectTab(routers[next].id);
+                }}
+                className={`free-model-router-page-arrow absolute top-1/2 -translate-y-1/2 flex h-16 w-10 items-center justify-center rounded-xl text-cyber-accent ${direction < 0 ? 'right-full mr-5' : 'left-full ml-5'}`}
+              >
+                <svg
+                  aria-hidden="true"
+                  width="20"
+                  height="20"
+                  viewBox="0 0 48 48"
+                  fill="none"
+                  className="free-model-router-page-chevron"
+                >
+                  <path
+                    d={direction < 0 ? 'M 31 8 L 15 24 L 31 40' : 'M 17 8 L 33 24 L 17 40'}
+                    stroke="currentColor"
+                    strokeWidth="8"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </button>
+            ))}
           {routers.filter((router) => router.id === activeRouterId).map(hub)}
         </div>
       ) : (
@@ -653,6 +763,7 @@ export function RouterGroups({
         <RouterSettingsModal
           key={settings.id ?? 'new'}
           initial={settings}
+          centerRef={hubRef}
           onClose={() => setSettings(null)}
           onSave={saveRouter}
         />

@@ -3,13 +3,28 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../../api/tauri';
 import { useToolsStore } from '../../stores/toolsStore';
+import { useSystemApplicationsStore } from '../../stores/systemApplicationsStore';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { AppManagerProvider } from './AppManagerProvider';
+import { ToastProvider } from '../../components/Toast';
 import { AppManagerContext, useAppManager } from './context';
 import { AppManagerBottom } from './AppManagerComponents';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import museCodeDefinition from '../../../tools/musecode/paths.json';
 import * as devinApi from '../../api/devin';
+import cursorCliDefinition from '../../../tools/cursorcli/paths.json';
+import { enableAccountPlugins } from '../../test/accountPlugins';
+
+// Each scenario starts on the native tool view; merged tab choices are otherwise remembered across mounts.
+beforeEach(() =>
+  useNavigationStore.setState({
+    appsTab: 'desktop',
+    toolTab: 'desktop',
+    smartAccessTab: 'configuration',
+    backLocations: [],
+    forwardLocations: [],
+  })
+);
 
 vi.mock('../../api/devin', () => ({
   listDevinAccounts: vi.fn().mockResolvedValue([]),
@@ -20,8 +35,124 @@ vi.mock('../../api/devin', () => ({
   refreshDevinAccount: vi.fn(),
 }));
 
+describe('Cursor CLI account integration', () => {
+  let renderer: ReactTestRenderer;
+  let context: ReturnType<typeof useAppManager>;
+  const account = {
+    id: 'cursor-cli-fixture',
+    email: 'fixture@example.test',
+    active: true,
+    usage: null,
+  };
+  const tools = (installed: boolean) => [
+    { ...cursorCliDefinition, id: 'cursorcli', installed },
+    { id: 'cursor', name: 'Cursor', category: 'Desktop', installed: true, noModelConfig: true },
+  ];
+  function Harness() {
+    const state = useAppManager();
+    useLayoutEffect(() => {
+      context = state;
+    });
+    return null;
+  }
+  async function mount(installed = true) {
+    useToolsStore.getState().setDetectedTools(tools(installed));
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    act(() => {
+      context.setViewMode('desktop');
+      context.setSelectedTool('cursorcli');
+    });
+    await act(async () => {
+      await vi.runOnlyPendingTimersAsync();
+    });
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    useNavigationStore.getState().setActivePage('apps');
+    vi.mocked(api.listCursorAccounts).mockResolvedValue([account]);
+    vi.mocked(api.switchCursorAccount).mockResolvedValue(account);
+    vi.mocked(openDialog).mockResolvedValue('/fixture');
+  });
+  afterEach(() => {
+    act(() => renderer?.unmount());
+    useToolsStore.getState().setDetectedTools([]);
+    vi.mocked(api.listCursorAccounts).mockRejectedValue(new Error('accountError.read'));
+    vi.useRealTimers();
+  });
+  it('loads only installed CLI accounts without login, quota or configuration changes', async () => {
+    await mount(false);
+    expect(api.listCursorAccounts).not.toHaveBeenCalled();
+    act(() => useToolsStore.getState().setDetectedTools(tools(true)));
+    await act(async () => {
+      await vi.runOnlyPendingTimersAsync();
+    });
+    expect(api.listCursorAccounts).toHaveBeenCalledWith('cursorcli');
+    expect(api.startCursorLogin).not.toHaveBeenCalled();
+    expect(api.refreshCursorAccount).not.toHaveBeenCalled();
+    expect(api.switchCursorAccount).not.toHaveBeenCalled();
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+  });
+  it('applies the shared account only to CLI and launches its verified command in the chosen folder', async () => {
+    await mount();
+    expect(context.cursorAccounts.selectedId).toBe(account.id);
+    await act(async () => {
+      await context.handleLaunch();
+    });
+    expect(api.switchCursorAccount).toHaveBeenCalledExactlyOnceWith(account.id, 'cursorcli');
+    expect(api.startTool).toHaveBeenCalledExactlyOnceWith('cursorcli', 'cursor-agent', '/fixture');
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
+  });
+  it('does not write a login or launch when the folder dialog is cancelled', async () => {
+    await mount();
+    vi.mocked(openDialog).mockResolvedValueOnce(null);
+    await act(async () => {
+      await context.handleLaunch();
+    });
+    expect(api.switchCursorAccount).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(context.isLaunching).toBe(false);
+  });
+  it('ignores a late CLI apply result after switching to the editor and reports explicit failures', async () => {
+    await mount();
+    vi.mocked(api.switchCursorAccount).mockRejectedValueOnce(new Error('accountError.write'));
+    await act(async () => {
+      await context.handleLaunch();
+    });
+    expect(context.applyError).toBe('accountError.write');
+    expect(api.startTool).not.toHaveBeenCalled();
+    let finish!: (value: api.CursorAccount) => void;
+    vi.mocked(api.switchCursorAccount).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    let operation!: Promise<void>;
+    await act(async () => {
+      operation = context.handleLaunch();
+    });
+    act(() => context.setSelectedTool('cursor'));
+    await act(async () => {
+      finish(account);
+      await operation;
+    });
+    expect(api.startTool).not.toHaveBeenCalled();
+  });
+});
+
 vi.hoisted(() => vi.stubGlobal('__APP_EDITION__', 'full'));
-vi.mock('../../utils/platform', () => ({ IS_WINDOWS: false }));
+vi.mock('../../utils/platform', async (original) => ({
+  ...(await original<typeof import('../../utils/platform')>()),
+  IS_WINDOWS: false,
+}));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn().mockResolvedValue('/fixture') }));
 vi.mock('../../hooks/useI18n', () => {
   const t = (key: string) =>
@@ -75,6 +206,10 @@ vi.mock('./useDeepSeekAccounts', async () => {
   };
 });
 vi.mock('../../api/tauri', () => ({
+  listSystemApplications: vi.fn().mockResolvedValue([]),
+  launchSystemApplication: vi.fn().mockResolvedValue(undefined),
+  switchCodexAccount: vi.fn(),
+  getCliLaunchSettings: vi.fn().mockResolvedValue({}),
   listQoderAccounts: vi.fn().mockResolvedValue([]),
   startQoderLogin: vi.fn(),
   refreshQoderAccountQuota: vi.fn(),
@@ -146,6 +281,7 @@ vi.mock('../../api/tauri', () => ({
   getInstallIndex: vi.fn().mockResolvedValue('{"ids":[]}'),
   listGrokBotAccounts: vi.fn().mockRejectedValue(new Error('accountError.read')),
   listCursorAccounts: vi.fn().mockRejectedValue(new Error('accountError.read')),
+  switchCursorAccount: vi.fn(),
   listAntigravityAccounts: vi.fn().mockRejectedValue(new Error('accountError.read')),
   startAntigravityLogin: vi.fn(),
   pollAntigravityLogin: vi.fn(),
@@ -263,12 +399,8 @@ describe('Devin application account apply', () => {
         await context.handleLaunch();
       });
       expect(api.switchDevinAccount).toHaveBeenCalledExactlyOnceWith(account.id, tool);
-      expect(api.startTool).toHaveBeenCalledWith(
-        tool,
-        tool === 'devincli' ? 'devin' : undefined,
-        tool === 'devincli' ? '/fixture' : undefined
-      );
-      if (tool === 'devin') expect(openDialog).not.toHaveBeenCalled();
+      expect(api.startTool).not.toHaveBeenCalled();
+      expect(openDialog).not.toHaveBeenCalled();
       act(() => context.setLaunchAfterApply(true));
       await act(async () => {
         await context.handleLaunch();
@@ -431,6 +563,7 @@ describe('Claude Desktop account apply', () => {
   }
   beforeEach(() => {
     vi.clearAllMocks();
+    enableAccountPlugins();
     const storage = new Map<string, string>();
     vi.stubGlobal('localStorage', {
       getItem: (key: string) => storage.get(key) ?? null,
@@ -477,7 +610,7 @@ describe('Claude Desktop account apply', () => {
       await context.handleLaunch();
     });
     expect(api.switchClaudeDesktopAccount).toHaveBeenCalledWith('desktop-saved');
-    expect(api.restoreToolToOfficial).toHaveBeenCalledWith('claudedesktop');
+    expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
     expect(api.listClaudeDesktopAccounts).toHaveBeenCalledTimes(2);
     expect(api.startTool).not.toHaveBeenCalled();
     expect(api.refreshClaudeDesktopAccount).not.toHaveBeenCalled();
@@ -560,9 +693,11 @@ describe.each(['claudedesktop', 'claudecode'] as const)('%s direct API configura
   async function mount() {
     await act(async () => {
       renderer = create(
-        <AppManagerProvider>
-          <Harness />
-        </AppManagerProvider>
+        <ToastProvider>
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        </ToastProvider>
       );
     });
     await act(async () => context.setSelectedTool(tool));
@@ -602,75 +737,98 @@ describe.each(['claudedesktop', 'claudecode'] as const)('%s direct API configura
       webSearch: true,
     });
   });
-  it('keeps 1M independent per client and reports explicit apply failures', async () => {
+  it('reports a failed write and keeps successful model changes quiet', async () => {
+    await mount();
+    const notices = () => renderer.root.findAllByProps({ role: 'alert' });
+    expect(notices()).toHaveLength(0);
+    vi.mocked(api.applyModelToTool).mockResolvedValueOnce({
+      success: false,
+      message: 'write failed',
+    });
+    await act(async () => context.handleLaunch());
+    expect(context.applyError).toBe('write failed');
+    expect(notices()).toHaveLength(0);
+
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(api.applyModelToTool).toHaveBeenCalledTimes(2);
+    expect(notices()).toHaveLength(0);
+    vi.mocked(api.restoreToolToOfficial).mockResolvedValueOnce({ success: true, message: 'ok' });
+    await act(async () => context.handleRestoreModel(tool));
+    expect(api.restoreToolToOfficial).toHaveBeenCalledExactlyOnceWith(tool);
+    expect(notices()).toHaveLength(0);
+    expect(api.startTool).not.toHaveBeenCalled();
+  });
+  it('stages Claude preferences until explicit launch and restores them on reentry', async () => {
     await mount();
     const setOneM =
       tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode;
-    await act(async () => setOneM(true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ oneMContext: true })
-    );
-    expect(tool === 'claudedesktop' ? context.claude1mMode : context.claudeDesktop1mMode).toBe(
-      false
-    );
-    vi.mocked(api.applyModelToTool).mockResolvedValueOnce({
-      success: false,
-      message: 'Apply failed',
-    });
-    await act(async () => setOneM(false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ oneMContext: false })
-    );
-    expect(context.applyError).toBe('Apply failed');
-  });
-  it('persists a separate search preference and retains it on 1M changes and reentry', async () => {
-    await mount();
-    await act(async () => context.setClaudeWebSearch(tool, false));
-    expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
-      tool,
-      expect.objectContaining({ webSearch: false })
-    );
-    expect(storage.get(`echobird_${tool}_web_search`)).toBe('false');
+    act(() => context.setClaudeWebSearch(tool, false));
+    act(() => setOneM(true));
+    act(() => setOneM(false));
+    act(() => setOneM(true));
+    expect(context.isLaunching).toBe(false);
     expect(
       tool === 'claudedesktop' ? context.claudeCodeWebSearch : context.claudeDesktopWebSearch
     ).toBe(true);
-    await act(async () =>
-      (tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode)(true)
+    expect(tool === 'claudedesktop' ? context.claude1mMode : context.claudeDesktop1mMode).toBe(
+      false
     );
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
+    expect(storage.get(`echobird_${tool}_web_search`)).toBe('false');
+    expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
+    await act(async () =>
+      context.setSelectedTool(tool === 'claudedesktop' ? 'claudecode' : 'claudedesktop')
+    );
+    await act(async () => context.setSelectedTool(tool));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
+    expect(api.refreshClaudeDesktopAccount).not.toHaveBeenCalled();
+    expect(openDialog).not.toHaveBeenCalled();
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
       tool,
       expect.objectContaining({ oneMContext: true, webSearch: false })
     );
+    expect(api.startTool).not.toHaveBeenCalled();
     act(() => renderer.unmount());
     vi.mocked(api.applyModelToTool).mockClear();
     await mount();
+    expect(tool === 'claudedesktop' ? context.claudeDesktop1mMode : context.claude1mMode).toBe(
+      true
+    );
     expect(
       tool === 'claudedesktop' ? context.claudeDesktopWebSearch : context.claudeCodeWebSearch
     ).toBe(false);
     expect(api.applyModelToTool).not.toHaveBeenCalled();
   });
-  it('blocks repeated search changes and apply while pending, and reports failure', async () => {
+  it('reports preference application failure only after explicit launch', async () => {
     await mount();
-    let finish!: (value: { success: boolean; message: string }) => void;
-    vi.mocked(api.applyModelToTool).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        })
-    );
     act(() => context.setClaudeWebSearch(tool, false));
-    expect(context.isLaunching).toBe(true);
-    act(() => context.setClaudeWebSearch(tool, true));
+    act(() =>
+      (tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode)(true)
+    );
+    vi.mocked(api.applyModelToTool).mockResolvedValueOnce({
+      success: false,
+      message: 'Apply failed',
+    });
+    expect(context.applyError).toBeNull();
     await act(async () => context.handleLaunch());
-    expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
-    expect(storage.get(`echobird_${tool}_web_search`)).toBe('false');
-    await act(async () => finish({ success: false, message: 'Search update failed' }));
-    expect(context.isLaunching).toBe(false);
-    expect(context.applyError).toBe('Search update failed');
+    expect(context.applyError).toBe('Apply failed');
+    expect(tool === 'claudedesktop' ? context.claudeDesktop1mMode : context.claude1mMode).toBe(
+      true
+    );
+    expect(
+      tool === 'claudedesktop' ? context.claudeDesktopWebSearch : context.claudeCodeWebSearch
+    ).toBe(false);
+    expect(api.startTool).not.toHaveBeenCalled();
   });
-  it('blocks search, repeated 1M changes and apply while a 1M update is pending', async () => {
+  it('blocks preference changes while explicit launch is pending', async () => {
     await mount();
     let finish!: (value: { success: boolean; message: string }) => void;
     vi.mocked(api.applyModelToTool).mockImplementationOnce(
@@ -682,24 +840,26 @@ describe.each(['claudedesktop', 'claudecode'] as const)('%s direct API configura
     act(() =>
       (tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode)(true)
     );
-    expect(context.isLaunching).toBe(true);
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    let pending!: Promise<void>;
     act(() => {
-      context.setClaudeWebSearch(tool, false);
-      (tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode)(false);
+      pending = context.handleLaunch();
     });
-    await act(async () => context.handleLaunch());
-    expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
-      tool,
-      expect.objectContaining({ oneMContext: true, webSearch: true })
+    expect(context.isLaunching).toBe(true);
+    act(() => context.setClaudeWebSearch(tool, false));
+    act(() =>
+      (tool === 'claudedesktop' ? context.setClaudeDesktop1mMode : context.setClaude1mMode)(false)
     );
-    expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
     expect(
       tool === 'claudedesktop' ? context.claudeDesktopWebSearch : context.claudeCodeWebSearch
     ).toBe(true);
-    expect(api.startTool).not.toHaveBeenCalled();
-    await act(async () => finish({ success: false, message: '1M update failed' }));
+    expect(tool === 'claudedesktop' ? context.claudeDesktop1mMode : context.claude1mMode).toBe(
+      true
+    );
+    await act(async () => finish({ success: false, message: 'Launch failed' }));
+    await pending;
+    expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
     expect(context.isLaunching).toBe(false);
-    expect(context.applyError).toBe('1M update failed');
   });
   it.each(['uninstalled', 'missing-model'])(
     'does not write native preference settings for %s',
@@ -800,9 +960,11 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
   const mount = async () => {
     await act(async () => {
       renderer = create(
-        <AppManagerProvider>
-          <Harness />
-        </AppManagerProvider>
+        <ToastProvider>
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        </ToastProvider>
       );
     });
     await act(async () => {
@@ -814,6 +976,38 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
       context.setLaunchAfterApply(false);
     });
   };
+  it('shows pending history merge feedback only after launch', async () => {
+    await mount();
+    const historyNotices = () =>
+      renderer.root
+        .findAllByType('p')
+        .filter((node) =>
+          node.children.some(
+            (text) => typeof text === 'string' && text.startsWith('agent.codexHistory')
+          )
+        );
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(historyNotices()).toHaveLength(0);
+
+    act(() => context.setLaunchAfterApply(true));
+    for (const [status, notice] of [
+      ['partial', 'agent.codexHistoryPartial'],
+      ['deferred', 'agent.codexHistoryDeferred'],
+    ] as const) {
+      vi.mocked(api.startTool).mockResolvedValueOnce(status);
+      await act(async () => {
+        await context.handleLaunch();
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(context.applyError).toBeNull();
+      expect(historyNotices().some((node) => node.children.includes(notice))).toBe(true);
+    }
+    expect(api.startTool).toHaveBeenCalledTimes(2);
+  });
   it('restores the default-on preference without inferring provider capabilities', async () => {
     await mount();
     for (const id of ['fixture', 'deepseek.com', 'xiaomimimo.com']) {
@@ -830,7 +1024,7 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
     }
   });
 
-  it('disables hosted search for auto without changing the saved preference for ordinary models', async () => {
+  it('uses the saved search choice for Smart Access and saves explicit changes for both router and direct models', async () => {
     await mount();
     act(() => context.handleSelectModel(tool, 'smart-router'));
     await act(async () => {
@@ -839,13 +1033,23 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
     });
     expect(api.applyModelToTool).toHaveBeenLastCalledWith(
       tool,
-      expect.objectContaining({ model: 'auto', webSearch: false })
+      expect.objectContaining({ model: 'auto', webSearch: true })
     );
-    const calls = vi.mocked(api.applyModelToTool).mock.calls.length;
-    act(() => context.setCodexWebSearch(true));
-    expect(api.applyModelToTool).toHaveBeenCalledTimes(calls);
-    expect(context.codexWebSearch).toBe(true);
-    expect(storage.has('echobird_codex_web_search')).toBe(false);
+    for (const enabled of [false, true]) {
+      const calls = vi.mocked(api.applyModelToTool).mock.calls.length;
+      await act(async () => context.setCodexWebSearch(enabled));
+      expect(context.codexWebSearch).toBe(enabled);
+      expect(storage.get('echobird_codex_web_search')).toBe(String(enabled));
+      expect(api.applyModelToTool).toHaveBeenCalledTimes(calls);
+      await act(async () => {
+        await context.handleLaunch();
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(api.applyModelToTool).toHaveBeenLastCalledWith(
+        tool,
+        expect.objectContaining({ model: 'auto', webSearch: enabled })
+      );
+    }
     act(() => context.handleSelectModel(tool, 'fixture'));
     await act(async () => {
       await context.handleLaunch();
@@ -865,9 +1069,11 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
     routerState.routerEnabled = true;
     await act(async () =>
       renderer.update(
-        <AppManagerProvider>
-          <Harness />
-        </AppManagerProvider>
+        <ToastProvider>
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        </ToastProvider>
       )
     );
     expect(context.toolModelConfig[tool]).toBe('smart-router');
@@ -875,9 +1081,11 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
     routerState.routers = [];
     await act(async () =>
       renderer.update(
-        <AppManagerProvider>
-          <Harness />
-        </AppManagerProvider>
+        <ToastProvider>
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        </ToastProvider>
       )
     );
     expect(context.toolModelConfig[tool]).toBeNull();
@@ -886,10 +1094,7 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
   it('keeps navigation passive and preserves off across repeat apply, tool switches and remounts', async () => {
     await mount();
     await act(async () => context.setCodexWebSearch(false));
-    expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
-      tool,
-      expect.objectContaining({ webSearch: false })
-    );
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     vi.mocked(api.applyModelToTool).mockClear();
     const other = tool === 'codex' ? 'chatgptdesktop' : 'codex';
     await act(async () => {
@@ -897,7 +1102,11 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
       context.handleSelectModel(other, 'fixture');
     });
     act(() => context.setViewMode('install'));
-    act(() => useNavigationStore.getState().setActivePage('myProjects'));
+    act(() => {
+      useNavigationStore.getState().setDeveloperMode(true);
+      useNavigationStore.getState().setDeveloperTab('pets');
+      useNavigationStore.getState().setActivePage('developer');
+    });
     expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(api.startTool).not.toHaveBeenCalled();
     expect(api.startCodexLogin).not.toHaveBeenCalled();
@@ -923,6 +1132,11 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
     });
     act(() => context.handleSelectModel(other, 'fixture'));
     await act(async () => context.setCodexWebSearch(true));
+    expect(api.applyModelToTool).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
     expect(api.applyModelToTool).toHaveBeenLastCalledWith(
       other,
       expect.objectContaining({ webSearch: true })
@@ -936,6 +1150,9 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
       message: 'Config unavailable',
     });
     await act(async () => context.setCodexWebSearch(false));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(context.applyError).toBeNull();
+    await act(async () => context.handleLaunch());
     expect(context.applyError).toBe('Config unavailable');
     expect(context.isLaunching).toBe(false);
     expect(context.codexWebSearch).toBe(false);
@@ -952,14 +1169,60 @@ describe.each(['codex', 'chatgptdesktop'])('%s Web Search preference', (tool) =>
         })
     );
     act(() => context.setCodexWebSearch(false));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    let pending!: Promise<void>;
+    act(() => {
+      pending = context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setCodexWebSearch(true));
     expect(context.codexWebSearch).toBe(false);
     expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
     await act(async () => {
       resolve({ success: true, message: 'ok' });
+      await vi.advanceTimersByTimeAsync(3000);
+      await pending;
     });
     expect(context.isLaunching).toBe(false);
+  });
+  it('uses one command for an official account and preserves the applied model on failure', async () => {
+    const account = { id: 'saved-account', email: 'saved@example.test', active: false };
+    vi.mocked(api.listCodexAccounts).mockResolvedValue([account]);
+    await mount();
+    act(() => {
+      useToolsStore
+        .getState()
+        .setDetectedTools(
+          useToolsStore
+            .getState()
+            .detectedTools.map((entry) =>
+              entry.id === tool ? { ...entry, activeModel: 'Previous route' } : entry
+            )
+        );
+      context.setSelectedCodexAccountId(account.id);
+    });
+    vi.mocked(api.switchCodexAccount).mockRejectedValueOnce('accountError.keychain');
+    await act(async () => context.handleLaunch());
+    expect(api.switchCodexAccount).toHaveBeenCalledExactlyOnceWith(account.id);
+    expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(context.selectedToolData?.activeModel).toBe('Previous route');
+    expect(context.applyError).toBeTruthy();
+
+    vi.mocked(api.switchCodexAccount).mockResolvedValueOnce({ ...account, active: true });
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(api.switchCodexAccount).toHaveBeenCalledTimes(2);
+    expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(context.selectedToolData?.activeModel).not.toBe('Previous route');
   });
   it('only saves the preference when an account or uninstalled client is selected', async () => {
     await mount();
@@ -1049,7 +1312,8 @@ describe('ZCode model capability preferences', () => {
     expect(context.codexWebSearch).toBe(true);
   });
 
-  it('persists without an API model, applies explicit flips with both values, and isolates tools', async () => {
+  it('stages both values until explicit apply and isolates tools', async () => {
+    vi.useFakeTimers();
     await mount();
     expect(context.zcodeWebSearch).toBe(false);
     expect(context.zcodeImageInput).toBe(true);
@@ -1058,23 +1322,22 @@ describe('ZCode model capability preferences', () => {
     expect(storage.get('echobird_zcode_web_search')).toBe('true');
     act(() => context.handleSelectModel('zcode', 'fixture'));
     await act(async () => context.setZCodeCapability('imageInput', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      'zcode',
-      expect.objectContaining({
-        model: 'vision/fixture',
-        webSearch: true,
-        imageInput: false,
-      })
-    );
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     await act(async () => context.setZCodeCapability('webSearch', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      'zcode',
-      expect.objectContaining({
-        webSearch: false,
-        imageInput: false,
-      })
-    );
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(storage.get('echobird_zcode_image_input')).toBe('false');
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
+      'zcode',
+      expect.objectContaining({ webSearch: false, imageInput: false })
+    );
     const calls = vi.mocked(api.applyModelToTool).mock.calls.length;
     await act(async () => context.setSelectedTool('codex'));
     act(() => context.setZCodeCapability('imageInput', true));
@@ -1093,6 +1356,14 @@ describe('ZCode model capability preferences', () => {
       })
     );
     act(() => context.setZCodeCapability('webSearch', true));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setZCodeCapability('imageInput', false));
     expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
@@ -1221,7 +1492,11 @@ describe.each(['cline', 'clinedesktop'])('%s API model workflow', (tool) => {
     act(() => context.handleSelectModel(tool, 'fixture'));
     act(() => context.setSelectedTool(tool === 'cline' ? 'clinedesktop' : 'cline'));
     act(() => context.setViewMode('install'));
-    act(() => useNavigationStore.getState().setActivePage('myProjects'));
+    act(() => {
+      useNavigationStore.getState().setDeveloperMode(true);
+      useNavigationStore.getState().setDeveloperTab('pets');
+      useNavigationStore.getState().setActivePage('developer');
+    });
     act(() =>
       useToolsStore
         .getState()
@@ -1312,6 +1587,107 @@ describe.each(['cline', 'clinedesktop'])('%s API model workflow', (tool) => {
   });
 });
 
+describe('direct model family policy', () => {
+  let renderer: ReactTestRenderer;
+  let context: ReturnType<typeof useAppManager>;
+  function Harness() {
+    const state = useAppManager();
+    useLayoutEffect(() => {
+      context = state;
+    });
+    return null;
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useFakeTimers();
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    });
+    useNavigationStore.getState().setActivePage('apps');
+    vi.mocked(api.listCodexAccounts).mockResolvedValue([]);
+    vi.mocked(api.listClaudeDesktopAccounts).mockResolvedValue([]);
+    vi.mocked(api.applyModelToTool).mockResolvedValue({ success: true, message: 'ok' });
+    vi.mocked(api.startTool).mockResolvedValue(undefined);
+    vi.mocked(openDialog).mockResolvedValue('/fixture');
+  });
+  afterEach(() => {
+    act(() => renderer?.unmount());
+    useToolsStore.getState().setDetectedTools([]);
+    vi.mocked(api.getModels).mockResolvedValue([]);
+    vi.useRealTimers();
+  });
+  it.each([
+    ['claudecode', 'gpt-6.1-sol', 'claude-opus-5-5'],
+    ['claudedesktop', 'gpt-6.1-sol', 'claude-opus-5-5'],
+    ['codex', 'claude-opus-5-5', 'gpt-6.1-sol'],
+    ['chatgptdesktop', 'claude-opus-5-5', 'gpt-6.1-sol'],
+  ])(
+    'blocks a saved hidden choice for %s before any apply, launch or dialog',
+    async (toolId, hiddenId, allowedId) => {
+      useToolsStore.getState().setDetectedTools([
+        {
+          id: toolId,
+          name: toolId,
+          category: ['codex', 'claudecode'].includes(toolId) ? 'CLI Code' : 'Desktop',
+          installed: true,
+          apiProtocol: ['openai', 'anthropic'],
+        },
+      ]);
+      vi.mocked(api.getModels).mockResolvedValue(
+        [hiddenId, allowedId].map((id) => ({
+          internalId: id,
+          name: id,
+          modelId: id,
+          apiKey: 'fixture-key',
+          baseUrl: 'https://fixture.test/v1',
+          anthropicUrl: 'https://fixture.test/anthropic',
+        }))
+      );
+      await act(async () => {
+        renderer = create(
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        );
+      });
+      act(() => {
+        context.setSelectedTool(toolId);
+        context.setLaunchAfterApply(true);
+        context.handleSelectModel(toolId, hiddenId);
+      });
+      expect(context.toolModelConfig[toolId]).toBe(hiddenId);
+      expect(api.applyModelToTool).not.toHaveBeenCalled();
+      expect(openDialog).not.toHaveBeenCalled();
+      await act(async () => {
+        await context.handleLaunch();
+      });
+      expect(context.applyError).toBe('agent.directModelUnavailable');
+      expect(context.toolModelConfig[toolId]).toBe(hiddenId);
+      expect(context.isLaunching).toBe(false);
+      expect(api.applyModelToTool).not.toHaveBeenCalled();
+      expect(api.startTool).not.toHaveBeenCalled();
+      expect(api.restoreToolToOfficial).not.toHaveBeenCalled();
+      expect(openDialog).not.toHaveBeenCalled();
+      expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+      act(() => context.handleSelectModel(toolId, allowedId));
+      await act(async () => {
+        await context.handleLaunch();
+      });
+      expect(api.applyModelToTool).toHaveBeenCalledExactlyOnceWith(
+        toolId,
+        expect.objectContaining({ model: allowedId })
+      );
+      expect(api.startTool).toHaveBeenCalledExactlyOnceWith(
+        toolId,
+        undefined,
+        ['codex', 'claudecode'].includes(toolId) ? '/fixture' : undefined
+      );
+    }
+  );
+});
+
 describe('Muse Code API model workflow', () => {
   let renderer: ReactTestRenderer;
   let context: ReturnType<typeof useAppManager>;
@@ -1363,6 +1739,29 @@ describe('Muse Code API model workflow', () => {
     });
     act(() => context.setSelectedTool('musecode'));
   };
+
+  it('keeps plugin and statistics navigation passive and reloads models on returning to applications', async () => {
+    await mount();
+    vi.mocked(api.getModels).mockClear();
+    await act(async () => {
+      useNavigationStore.getState().setDeveloperMode(true);
+      useNavigationStore.getState().setDeveloperTab('pets');
+      useNavigationStore.getState().setActivePage('developer');
+    });
+    await act(async () => useNavigationStore.getState().setDeveloperTab('statistics'));
+    expect(api.getModels).not.toHaveBeenCalled();
+    await act(async () => useNavigationStore.getState().setAppsTab('desktop'));
+    expect(api.getModels).toHaveBeenCalledOnce();
+    expect(context.userModels.some((model) => model.internalId === 'fixture')).toBe(true);
+    await act(async () => useNavigationStore.getState().setDeveloperTab('pets'));
+    await act(async () => useNavigationStore.getState().setDeveloperMode(false));
+    expect(useNavigationStore.getState().activePage).toBe('apps');
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(api.startCodexLogin).not.toHaveBeenCalled();
+    expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+    expect(openDialog).not.toHaveBeenCalled();
+  });
 
   it('keeps selection, tool, tab and page navigation passive, including an uninstalled client', async () => {
     await mount();
@@ -1529,6 +1928,14 @@ describe('VS Code API model workflow', () => {
         apiKey: 'fixture-key',
       },
       {
+        internalId: 'responses-fixture',
+        name: 'Responses Fixture',
+        modelId: 'responses-model',
+        baseUrl: 'https://example.test/responses/v1',
+        apiKey: 'fixture-key',
+        openaiResponses: true,
+      },
+      {
         internalId: 'anthropic-fixture',
         name: 'Anthropic Fixture',
         modelId: 'anthropic-model',
@@ -1561,7 +1968,11 @@ describe('VS Code API model workflow', () => {
     act(() => context.handleSelectModel('vscode', 'fixture'));
     act(() => context.setSelectedTool('cline'));
     act(() => context.setViewMode('install'));
-    act(() => useNavigationStore.getState().setActivePage('myProjects'));
+    act(() => {
+      useNavigationStore.getState().setDeveloperMode(true);
+      useNavigationStore.getState().setDeveloperTab('pets');
+      useNavigationStore.getState().setActivePage('developer');
+    });
     act(() =>
       useToolsStore
         .getState()
@@ -1589,11 +2000,24 @@ describe('VS Code API model workflow', () => {
   });
 
   it.each([
-    ['fixture', 'openai', 'https://example.test/v1', 'fixture-model'],
-    ['anthropic-fixture', 'anthropic', 'https://example.test/anthropic', 'anthropic-model'],
+    ['fixture', 'openai', 'https://example.test/v1', 'fixture-model', 'Fixture'],
+    [
+      'responses-fixture',
+      'openai-responses',
+      'https://example.test/responses/v1',
+      'responses-model',
+      'Responses Fixture',
+    ],
+    [
+      'anthropic-fixture',
+      'anthropic',
+      'https://example.test/anthropic',
+      'anthropic-model',
+      'Anthropic Fixture',
+    ],
   ])(
     'applies %s explicitly and updates only VS Code without launching',
-    async (id, protocol, baseUrl, model) => {
+    async (id, protocol, baseUrl, model, name) => {
       await mount();
       act(() => {
         context.handleSelectModel('vscode', id);
@@ -1605,7 +2029,7 @@ describe('VS Code API model workflow', () => {
       });
       expect(api.applyModelToTool).toHaveBeenCalledWith('vscode', {
         id,
-        name: id === 'fixture' ? 'Fixture' : 'Anthropic Fixture',
+        name,
         baseUrl,
         apiKey: 'fixture-key',
         model,
@@ -2488,7 +2912,7 @@ describe.each(['workbuddy', 'workbuddyai'] as const)('%s image capability prefer
     expect(context.zcodeImageInput).toBe(true);
     expect(storage.has('echobird_zcode_image_input')).toBe(false);
   });
-  it('passes the saved value through normal apply and explicit flips without launching', async () => {
+  it('passes saved and staged values through explicit apply without launching', async () => {
     vi.useFakeTimers();
     storage.set(`echobird_${tool}_image_input`, 'false');
     storage.set(`echobird_${tool}_1m_mode`, 'true');
@@ -2507,11 +2931,13 @@ describe.each(['workbuddy', 'workbuddyai'] as const)('%s image capability prefer
       expect.objectContaining({ imageInput: false, oneMContext: true })
     );
     await act(async () => context.setWorkBuddyImageInput(true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: true, oneMContext: true })
-    );
+    expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
     await act(async () => context.setWorkBuddy1mMode(false));
+    expect(api.applyModelToTool).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await context.handleLaunch();
+      await vi.advanceTimersByTimeAsync(3000);
+    });
     expect(api.applyModelToTool).toHaveBeenLastCalledWith(
       tool,
       expect.objectContaining({ imageInput: true, oneMContext: false })
@@ -2532,6 +2958,14 @@ describe.each(['workbuddy', 'workbuddyai'] as const)('%s image capability prefer
       })
     );
     act(() => context.setWorkBuddyImageInput(false));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setWorkBuddyImageInput(true));
     act(() => context.setWorkBuddy1mMode(true));
@@ -2646,20 +3080,15 @@ describe.each(['mimocode', 'mimodesktop'] as const)('%s model capabilities', (to
     expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(api.startTool).not.toHaveBeenCalled();
   });
-  it('uses both saved values for explicit flips and the normal apply button', async () => {
+  it('uses both saved values for staged choices and the normal apply button', async () => {
     vi.useFakeTimers();
     await mount();
     act(() => context.handleSelectModel(tool, 'fixture'));
-    await act(async () => context.setMimoCapability('imageInput', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: false })
-    );
-    await act(async () => context.setMimoCapability('oneMContext', true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: true })
-    );
+    act(() => {
+      context.setMimoCapability('imageInput', false);
+      context.setMimoCapability('oneMContext', true);
+    });
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(storage.get(`echobird_${tool}_image_input`)).toBe('false');
     expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
     expect(storage.has(`echobird_${other}_1m_mode`)).toBe(false);
@@ -2687,6 +3116,14 @@ describe.each(['mimocode', 'mimodesktop'] as const)('%s model capabilities', (to
       })
     );
     act(() => context.setMimoCapability('oneMContext', true));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setMimoCapability('imageInput', false));
     expect(context.mimoImageInput).toBe(true);
@@ -2793,23 +3230,19 @@ describe.each(['minimaxcode', 'minimaxdesktop'] as const)('%s model capabilities
     expect(api.startMinimaxLogin).not.toHaveBeenCalled();
     expect(api.refreshMinimaxAccount).not.toHaveBeenCalled();
   });
-  it('passes both flags on flips and normal apply, including through the other entry', async () => {
+  it('passes both flags on explicit apply, including through the other entry', async () => {
     vi.useFakeTimers();
     await mount();
     act(() => context.handleSelectModel(tool, 'fixture'));
-    await act(async () => context.setMinimaxCapability('imageInput', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: false })
-    );
-    await act(async () => context.setMinimaxCapability('oneMContext', true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: true })
-    );
+    act(() => {
+      context.setMinimaxCapability('imageInput', false);
+      context.setMinimaxCapability('oneMContext', true);
+    });
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(storage.get('echobird_minimax_image_input')).toBe('false');
     expect(storage.get('echobird_minimax_1m_mode')).toBe('true');
     await act(async () => context.setSelectedTool(other));
+    act(() => context.handleSelectModel(other, 'fixture'));
     expect(context.minimax1mMode).toBe(true);
     act(() => {
       context.setAgreedConfigPolicy(true);
@@ -2835,6 +3268,14 @@ describe.each(['minimaxcode', 'minimaxdesktop'] as const)('%s model capabilities
       })
     );
     act(() => context.setMinimaxCapability('oneMContext', true));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setMinimaxCapability('imageInput', false));
     expect(context.minimaxImageInput).toBe(true);
@@ -2948,20 +3389,15 @@ describe.each(['qoder', 'qodercn'] as const)('%s model capabilities', (tool) => 
     expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(api.startTool).not.toHaveBeenCalled();
   });
-  it('uses both saved values for explicit flips and the normal apply button', async () => {
+  it('applies the staged capabilities and honors the launch preference', async () => {
     vi.useFakeTimers();
     await mount();
     act(() => context.handleSelectModel(tool, 'fixture'));
-    await act(async () => context.setQoderCapability('imageInput', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: false })
-    );
-    await act(async () => context.setQoderCapability('oneMContext', true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: true })
-    );
+    act(() => {
+      context.setQoderCapability('imageInput', false);
+      context.setQoderCapability('oneMContext', true);
+    });
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(storage.get(`echobird_${tool}_image_input`)).toBe('false');
     expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
     expect(storage.has(`echobird_${other}_1m_mode`)).toBe(false);
@@ -2977,7 +3413,11 @@ describe.each(['qoder', 'qodercn'] as const)('%s model capabilities', (tool) => 
       tool,
       expect.objectContaining({ imageInput: false, oneMContext: true })
     );
-    expect(api.startTool).toHaveBeenCalledTimes(1);
+    expect(api.startTool).not.toHaveBeenCalled();
+
+    act(() => context.setLaunchAfterApply(true));
+    await act(async () => context.handleLaunch());
+    expect(api.startTool).toHaveBeenCalledExactlyOnceWith(tool, undefined, undefined);
   });
   it('locks both controls while pending and reports failure without launching', async () => {
     await mount();
@@ -2989,6 +3429,14 @@ describe.each(['qoder', 'qodercn'] as const)('%s model capabilities', (tool) => 
       })
     );
     act(() => context.setQoderCapability('oneMContext', true));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setQoderCapability('imageInput', false));
     expect(context.qoderImageInput).toBe(true);
@@ -3105,20 +3553,15 @@ describe.each(['dsh'] as const)('%s model capabilities', (tool) => {
     expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(api.startTool).not.toHaveBeenCalled();
   });
-  it('uses both saved values for explicit flips and the normal apply button', async () => {
+  it('uses both saved values for staged choices and the normal apply button', async () => {
     vi.useFakeTimers();
     await mount();
     act(() => context.handleSelectModel(tool, 'fixture'));
-    await act(async () => context.setDshCapability('imageInput', false));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: false })
-    );
-    await act(async () => context.setDshCapability('oneMContext', true));
-    expect(api.applyModelToTool).toHaveBeenLastCalledWith(
-      tool,
-      expect.objectContaining({ imageInput: false, oneMContext: true })
-    );
+    act(() => {
+      context.setDshCapability('imageInput', false);
+      context.setDshCapability('oneMContext', true);
+    });
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
     expect(storage.get(`echobird_${tool}_image_input`)).toBe('false');
     expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
     expect(storage.has(`echobird_${other}_1m_mode`)).toBe(false);
@@ -3146,6 +3589,14 @@ describe.each(['dsh'] as const)('%s model capabilities', (tool) => {
       })
     );
     act(() => context.setDshCapability('oneMContext', true));
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    act(() => {
+      context.setAgreedConfigPolicy(true);
+      context.setLaunchAfterApply(false);
+    });
+    act(() => {
+      void context.handleLaunch();
+    });
     expect(context.isLaunching).toBe(true);
     act(() => context.setDshCapability('imageInput', false));
     expect(context.dshImageInput).toBe(true);
@@ -3182,4 +3633,316 @@ describe.each(['dsh'] as const)('%s model capabilities', (tool) => {
       expect(storage.get(`echobird_${tool}_1m_mode`)).toBe('true');
     }
   );
+});
+
+describe('system applications navigation', () => {
+  it('loads once and keeps selection, tab and page navigation free of account actions', async () => {
+    vi.clearAllMocks();
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useToolsStore
+      .getState()
+      .setDetectedTools([
+        { id: 'managed-fixture', name: 'Managed', category: 'Desktop', installed: true },
+      ]);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+    useNavigationStore.getState().setAppsTab('all');
+    vi.mocked(api.listSystemApplications).mockResolvedValue([
+      { id: 'system:one', name: 'Custom app', path: '/custom/app' },
+    ]);
+    let context!: ReturnType<typeof useAppManager>;
+    function Harness() {
+      context = useAppManager();
+      return null;
+    }
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      await act(async () => {
+        renderer = create(
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        );
+      });
+      expect(context.detectedTools).toHaveLength(1);
+      act(() => context.setSelectedTool('system:one'));
+      expect(context.selectedToolData).toMatchObject({ installed: true, noModelConfig: true });
+      act(() => useNavigationStore.getState().setActivePage('accounts'));
+      expect(context.detectedTools.map((tool) => tool.id)).toEqual(['managed-fixture']);
+      act(() => useNavigationStore.getState().setActivePage('models'));
+      act(() => useNavigationStore.getState().setActivePage('apps'));
+      act(() => context.setViewMode('install'));
+      await act(async () => {
+        context.setViewMode('all');
+      });
+      expect(api.listSystemApplications).toHaveBeenCalledExactlyOnceWith(false);
+      expect(api.launchSystemApplication).not.toHaveBeenCalled();
+      expect(api.startTool).not.toHaveBeenCalled();
+      expect(api.startCodexLogin).not.toHaveBeenCalled();
+      expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+      expect(api.switchCodexAccount).not.toHaveBeenCalled();
+      expect(api.applyModelToTool).not.toHaveBeenCalled();
+      expect(openDialog).not.toHaveBeenCalled();
+      expect(context.applyError).toBeNull();
+    } finally {
+      act(() => renderer?.unmount());
+      useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+      useToolsStore.getState().setDetectedTools([]);
+      useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+    }
+  });
+});
+
+describe('system applications in My', () => {
+  let renderer: ReactTestRenderer | undefined;
+  let context!: ReturnType<typeof useAppManager>;
+  function Harness() {
+    context = useAppManager();
+    return null;
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+    useToolsStore
+      .getState()
+      .setDetectedTools([
+        { id: 'managed-fixture', name: 'Managed', category: 'Desktop', installed: true },
+      ]);
+    vi.mocked(api.listSystemApplications).mockResolvedValue([
+      { id: 'system:one', name: 'Custom app', path: '/custom/app' },
+      { id: 'system:other', name: 'Other app', path: '/custom/other' },
+    ]);
+  });
+  afterEach(() => {
+    act(() => renderer?.unmount());
+    renderer = undefined;
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useToolsStore.getState().setDetectedTools([]);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  });
+  it('loads saved choices on entry, retains native launch and removes only My visibility', async () => {
+    useSystemApplicationsStore.getState().setInMyApplications('system:one', true);
+    useSystemApplicationsStore.getState().setInMyApplications('system:missing', true);
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    expect(api.listSystemApplications).toHaveBeenCalledExactlyOnceWith(false);
+    expect(context.detectedTools.map((tool) => tool.id)).toEqual(['managed-fixture', 'system:one']);
+    act(() => context.setSelectedTool('system:one'));
+    expect(context.selectedToolData).toMatchObject({
+      systemAppId: 'system:one',
+      noModelConfig: true,
+      noCwdPrompt: true,
+    });
+    expect(api.launchSystemApplication).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(api.startCodexLogin).not.toHaveBeenCalled();
+    expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(openDialog).not.toHaveBeenCalled();
+    await act(async () => context.handleLaunch());
+    expect(api.launchSystemApplication).toHaveBeenCalledExactlyOnceWith('system:one');
+    expect(api.startTool).not.toHaveBeenCalled();
+    act(() => useSystemApplicationsStore.getState().setInMyApplications('system:one', false));
+    expect(context.detectedTools.map((tool) => tool.id)).toEqual(['managed-fixture']);
+    expect(context.selectedToolData).toBeUndefined();
+    await act(async () => context.setViewMode('all'));
+    expect(context.detectedTools.map((tool) => tool.id)).toEqual(['system:one', 'system:other']);
+    act(() => context.setSelectedTool('system:one'));
+    expect(context.selectedToolData?.systemAppId).toBe('system:one');
+    expect(api.listSystemApplications).toHaveBeenCalledOnce();
+  });
+  it('does not scan the system inventory on My entry without saved choices', async () => {
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    expect(api.listSystemApplications).not.toHaveBeenCalled();
+    expect(context.detectedTools.map((tool) => tool.id)).toEqual(['managed-fixture']);
+  });
+  it('preserves a cached pinned app on inventory failure and omits it after verified removal', async () => {
+    useSystemApplicationsStore.getState().setInMyApplications('system:one', true);
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    vi.mocked(api.listSystemApplications).mockRejectedValueOnce(new Error('Unavailable'));
+    await act(async () => useSystemApplicationsStore.getState().load(true));
+    expect(context.detectedTools.map((tool) => tool.id)).toContain('system:one');
+    expect(context.applyError).toBeNull();
+    vi.mocked(api.listSystemApplications).mockResolvedValueOnce([]);
+    await act(async () => useSystemApplicationsStore.getState().load(true));
+    expect(context.detectedTools.map((tool) => tool.id)).toEqual(['managed-fixture']);
+    expect(useSystemApplicationsStore.getState().myApplicationIds).toEqual(['system:one']);
+  });
+});
+
+describe('catalog defaults reuse system applications', () => {
+  let renderer: ReactTestRenderer | undefined;
+  let context!: ReturnType<typeof useAppManager>;
+  function Harness() {
+    context = useAppManager();
+    return null;
+  }
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  });
+  afterEach(() => {
+    act(() => renderer?.unmount());
+    renderer = undefined;
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useToolsStore.getState().setDetectedTools([]);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  });
+  it.each([
+    ['coffeecli', 'Coffee CLI'],
+    ['clashverge', 'Clash Verge'],
+  ])(
+    'defaults %s into My, shares native launch and keeps the fixed entry without duplicates',
+    async (id, name) => {
+      useToolsStore
+        .getState()
+        .setDetectedTools([
+          { id, name, category: 'Desktop', installed: false, noModelConfig: true },
+        ]);
+      vi.mocked(api.listSystemApplications).mockResolvedValue([
+        { id: 'system:one', name, path: '/Applications/Example.app' },
+      ]);
+      await act(async () => {
+        renderer = create(
+          <AppManagerProvider>
+            <Harness />
+          </AppManagerProvider>
+        );
+      });
+      expect(api.listSystemApplications).toHaveBeenCalledExactlyOnceWith(false);
+      expect(context.detectedTools.map((tool) => tool.id)).toEqual([id]);
+      act(() => context.setSelectedTool(id));
+      expect(context.selectedToolData).toMatchObject({
+        id,
+        systemAppId: 'system:one',
+        installed: true,
+        noModelConfig: true,
+        noCwdPrompt: true,
+        defaultInMyApplications: true,
+      });
+      expect(api.startTool).not.toHaveBeenCalled();
+      expect(api.launchSystemApplication).not.toHaveBeenCalled();
+      expect(api.applyModelToTool).not.toHaveBeenCalled();
+      expect(api.startCodexLogin).not.toHaveBeenCalled();
+      expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+      expect(openDialog).not.toHaveBeenCalled();
+      await act(async () => context.handleLaunch());
+      expect(api.launchSystemApplication).toHaveBeenCalledExactlyOnceWith('system:one');
+      expect(api.startTool).not.toHaveBeenCalled();
+      act(() => useSystemApplicationsStore.getState().setInMyApplications('system:one', false));
+      expect(context.detectedTools.map((tool) => tool.id)).toEqual([id]);
+      await act(async () => context.setViewMode('all'));
+      expect(context.detectedTools).toHaveLength(1);
+      expect(context.detectedTools[0]).toMatchObject({
+        id: 'system:one',
+        defaultInMyApplications: true,
+      });
+      act(() => useSystemApplicationsStore.getState().setInMyApplications('system:one', true));
+      await act(async () => context.setViewMode('desktop'));
+      expect(context.detectedTools.map((tool) => tool.id)).toEqual([id]);
+      await act(async () => context.setViewMode('install'));
+      expect(context.detectedTools.find((tool) => tool.id === id)?.installed).toBe(true);
+      expect(api.listSystemApplications).toHaveBeenCalledOnce();
+    }
+  );
+  it('keeps an uninstalled catalog entry in Store without launching or writing anything', async () => {
+    useToolsStore.getState().setDetectedTools([
+      {
+        id: 'coffeecli',
+        name: 'Coffee CLI',
+        category: 'Desktop',
+        installed: false,
+        noModelConfig: true,
+      },
+    ]);
+    useNavigationStore.getState().setAppsTab('install');
+    vi.mocked(api.listSystemApplications).mockResolvedValue([]);
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    act(() => context.setSelectedTool('coffeecli'));
+    expect(context.selectedToolData).toMatchObject({ id: 'coffeecli', installed: false });
+    expect(api.launchSystemApplication).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+  });
+});
+
+it('keeps managed AI apps fixed in My, suppresses their System add action and avoids pinned duplicates', async () => {
+  vi.clearAllMocks();
+  useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+  useSystemApplicationsStore.getState().setInMyApplications('system:ai', true);
+  const managed = {
+    id: 'managed-ai-fixture',
+    name: 'AI Studio',
+    category: 'IDE',
+    installed: true,
+    detectedPath: '/Applications/AI Studio.app/Contents/MacOS/main',
+    icon: '/catalog.svg',
+  };
+  useToolsStore.getState().setDetectedTools([managed]);
+  vi.mocked(api.listSystemApplications).mockResolvedValue([
+    { id: 'system:ai', name: 'AI Studio', path: '/Applications/AI Studio.app' },
+  ]);
+  let context!: ReturnType<typeof useAppManager>;
+  function Harness() {
+    context = useAppManager();
+    return null;
+  }
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(
+        <AppManagerProvider>
+          <Harness />
+        </AppManagerProvider>
+      );
+    });
+    expect(context.detectedTools).toEqual([managed]);
+    act(() => context.setSelectedTool(managed.id));
+    expect(context.selectedToolData?.systemAppId).toBeUndefined();
+    expect(context.selectedToolData?.icon).toBe('/catalog.svg');
+    await act(async () => context.setViewMode('all'));
+    expect(context.detectedTools).toHaveLength(1);
+    expect(context.detectedTools[0]).toMatchObject({
+      systemAppId: 'system:ai',
+      defaultInMyApplications: true,
+    });
+    act(() => useSystemApplicationsStore.getState().setInMyApplications('system:ai', false));
+    await act(async () => context.setViewMode('desktop'));
+    expect(context.detectedTools).toEqual([managed]);
+    expect(api.launchSystemApplication).not.toHaveBeenCalled();
+    expect(api.startTool).not.toHaveBeenCalled();
+    expect(api.applyModelToTool).not.toHaveBeenCalled();
+    expect(api.startCodexLogin).not.toHaveBeenCalled();
+    expect(api.refreshCodexAccountQuota).not.toHaveBeenCalled();
+  } finally {
+    act(() => renderer?.unmount());
+    useSystemApplicationsStore.setState(useSystemApplicationsStore.getInitialState(), true);
+    useToolsStore.getState().setDetectedTools([]);
+    useNavigationStore.setState(useNavigationStore.getInitialState(), true);
+  }
 });

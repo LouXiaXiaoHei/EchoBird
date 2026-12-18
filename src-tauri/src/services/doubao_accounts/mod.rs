@@ -1,9 +1,12 @@
 //! Isolated consumer sessions for Doubao Work and Dola.
 mod api;
+mod import;
+pub(crate) use import::scan as import_native;
 mod login;
 mod native;
 mod quota;
 mod rewards;
+pub(crate) mod speech;
 pub use login::LoginStart;
 pub use quota::{DailyReward, Quota};
 
@@ -91,7 +94,7 @@ impl Cookie {
                 .bytes()
                 .any(|b| b.is_ascii_control() || b == b';')
             && self.path.starts_with('/')
-            && self.expires.map_or(true, |expires| expires > now)
+            && self.expires.is_none_or(|expires| expires > now)
     }
     fn sent_to_base(&self, edition: Edition) -> bool {
         let host = format!("www.{}", edition.domain());
@@ -370,6 +373,12 @@ fn credential_metadata(c: &Credentials) -> Result<Value, String> {
     Ok(
         json!({"accountId":c.id(),"baseUrl":c.edition.base(),"cookieHeader":c.cookie_header()?,"deviceId":c.metadata("device_id"),"webId":c.metadata("web_id"),"fingerprint":c.metadata("s_v_web_id").or_else(||c.metadata("fp")),"clientVersion":metadata["version"],"channel":metadata["channel"]}),
     )
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
 }
 
 #[cfg(test)]

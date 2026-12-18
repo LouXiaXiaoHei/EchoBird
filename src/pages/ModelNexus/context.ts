@@ -2,10 +2,12 @@
 import React, { createContext, useContext } from 'react';
 import type { AccountSource, ModelConfig } from '../../api/types';
 import type { ModelUsageData } from '../../api/tauri';
+import type { VoiceApiOptions } from '../../api/voiceInput';
 
 // ===== Types =====
 
 export interface NewModelForm {
+  voiceOptions?: VoiceApiOptions;
   name: string;
   baseUrl: string;
   anthropicUrl: string;
@@ -18,9 +20,26 @@ export interface NewModelForm {
   modelIdOptions?: string[];
   freeModelIds?: string[];
   accountSource?: AccountSource;
+  // Regional editions of one directory provider (e.g. CN / EN). Two or more
+  // → the Add-Model modal shows a tab switcher that fills the fields below.
+  directoryVariants?: DirectoryVariant[];
 }
 
-export type ModelModalDestination = 'modelNexus' | 'freeRouter';
+export interface DirectoryVariant {
+  name: string;
+  label: string;
+  url: string;
+  baseUrl: string;
+  anthropicUrl: string;
+  modelIdOptions: string[];
+}
+
+export type ModelModalDestination = 'modelNexus' | 'freeRouter' | 'voiceInput';
+
+export interface UsageRefreshOptions {
+  silent?: boolean;
+  onError?: (error: unknown) => void;
+}
 
 export interface ModelNexusCtx {
   // Models
@@ -28,12 +47,6 @@ export interface ModelNexusCtx {
   setUserModels: React.Dispatch<React.SetStateAction<ModelConfig[]>>;
   updateUserModel: (model: ModelConfig, form: NewModelForm) => void;
   isLoadingModels: boolean;
-  selectedModel: string | null;
-  setSelectedModel: (id: string | null) => void;
-  selectedModelData: ModelConfig | undefined;
-  // View mode
-  viewMode: 'config' | 'usage';
-  setViewMode: (mode: 'config' | 'usage') => void;
   // Usage data
   modelUsageData: Record<string, ModelUsageData>;
   setModelUsageData: React.Dispatch<React.SetStateAction<Record<string, ModelUsageData>>>;
@@ -41,30 +54,11 @@ export interface ModelNexusCtx {
   refreshingUsageIds: Set<string>;
   // Volcengine AK/SK (per-model: one account per model)
   volcAkSkMissingIds: Set<string>;
-  setVolcAkSkMissingIds: React.Dispatch<React.SetStateAction<Set<string>>>;
-  volcAkSkModelId: string | null;
-  setVolcAkSkModelId: (id: string | null) => void;
   saveVolcAksk: (internalId: string, accessKey: string, secretKey: string) => Promise<void>;
-  // Test
-  testInput: string;
-  setTestInput: (v: string) => void;
-  testOutput: string[];
-  setTestOutput: React.Dispatch<React.SetStateAction<string[]>>;
+  // Connection tests
   isTesting: boolean;
-  arrowIndex: number;
-  testProtocol: 'openai' | 'anthropic';
-  setTestProtocol: (v: 'openai' | 'anthropic') => void;
   modelLatencies: Record<string, number>;
   pingingModelIds: Set<string>;
-  modelTerminals: Record<string, { input: string; output: string[] }>;
-  setModelTerminals: React.Dispatch<
-    React.SetStateAction<Record<string, { input: string; output: string[] }>>
-  >;
-  testInputRef: React.RefObject<HTMLInputElement>;
-  inputFocused: boolean;
-  setInputFocused: (v: boolean) => void;
-  cursorPos: number;
-  setCursorPos: (v: number) => void;
   // Modal
   showAddModelModal: boolean;
   setShowAddModelModal: (v: boolean) => void;
@@ -75,8 +69,6 @@ export interface ModelNexusCtx {
   setEditingModelId: (v: string | null) => void;
   newModelForm: NewModelForm;
   setNewModelForm: React.Dispatch<React.SetStateAction<NewModelForm>>;
-  showApiKey: boolean;
-  setShowApiKey: (v: boolean) => void;
   keyDestroyed: boolean;
   setKeyDestroyed: (v: boolean) => void;
   closeModelModal: () => void;
@@ -85,10 +77,10 @@ export interface ModelNexusCtx {
   handleCardDelete: (modelId: string) => Promise<void>;
   openAkskModal: (modelId: string) => Promise<void>;
   openZhipuTeamModal: (modelId: string) => Promise<void>;
+  openZenMuxUsageModal: (modelId: string) => Promise<void>;
   pingAllModels: () => Promise<void>;
   refreshAllUsage: () => Promise<void>;
-  refreshSingleUsage: (modelId: string) => Promise<void>; // Single model refresh
-  handleTestModel: () => Promise<void>;
+  refreshSingleUsage: (modelId: string, options?: UsageRefreshOptions) => Promise<void>; // Single model refresh
 }
 
 // ===== Context =====

@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocalTool } from '../../api/types';
 import { AppManagerContext, type AppManagerContextType } from './context';
 import { AppManagerMain } from './AppManagerComponents';
+import { UnderlineTabs } from './UnderlineTabs';
 import { DndContext } from '@dnd-kit/core';
 import { useSortable } from '@dnd-kit/sortable';
 
+vi.mock('../../hooks/useDocumentVisible', () => ({ useDocumentVisible: () => true }));
 vi.mock('../../components', () => ({ getModelIcon: () => null }));
 vi.mock('@dnd-kit/core', () => ({
   DndContext: ({ children }: React.PropsWithChildren) => <>{children}</>,
@@ -38,7 +40,7 @@ describe('App Desktop drag sorting', () => {
   const select = vi.fn();
   let mode: 'desktop' | 'install';
 
-  const render = () => (
+  const render = (isScanning = false) => (
     <AppManagerContext.Provider
       value={
         {
@@ -46,7 +48,7 @@ describe('App Desktop drag sorting', () => {
           viewMode: mode,
           selectedTool: null,
           setSelectedTool: select,
-          isScanning: false,
+          isScanning,
           aiInstallableIds: ['store-a', 'store-b', 'store-c'],
         } as unknown as AppManagerContextType
       }
@@ -105,6 +107,21 @@ describe('App Desktop drag sorting', () => {
     vi.clearAllMocks();
     vi.unstubAllGlobals();
   });
+
+  it.each(['desktop', 'install'] as const)(
+    '%s keeps cached cards mounted and selectable during background scanning',
+    (view) => {
+      open(view);
+      const first = renderer.root.findByProps({ 'aria-label': visible()[0] });
+      act(() => renderer.update(render(true)));
+      const cached = renderer.root.findByProps({ 'aria-label': visible()[0] });
+      expect(cached).toBe(first);
+      expect(cached.props.disabled).toBeFalsy();
+      act(() => cached.props.onClick());
+      expect(select).toHaveBeenCalledExactlyOnceWith(view === 'desktop' ? 'my-a' : 'store-a');
+      expect(setItem).not.toHaveBeenCalled();
+    }
+  );
 
   it('lets store apps move and remembers their order after reopening', () => {
     open();
@@ -171,15 +188,18 @@ describe('App Desktop drag sorting', () => {
 
   it('keeps store categories visible above the scrolling app grid', () => {
     open();
-    const categories = renderer.root
-      .findAllByType('div')
-      .find((node) => node.props.className?.includes('shrink-0 flex-wrap gap-1'))!;
+    const categories = renderer.root.findByType(UnderlineTabs);
     const scroller = renderer.root
       .findAllByType('div')
       .find((node) => node.props.className?.includes('overflow-y-auto'))!;
-    expect(categories.parent).toBe(scroller.parent);
-    expect(scroller.findAllByProps({ 'aria-pressed': true })).toHaveLength(0);
-    expect(scroller.findAllByProps({ 'aria-label': 'Store A' })).toHaveLength(1);
+    const layout = scroller.parent!;
+    expect(categories.parent).toBe(layout);
+    expect(layout.children.indexOf(categories)).toBeLessThan(layout.children.indexOf(scroller));
+    expect(categories.findAllByProps({ role: 'tab', 'aria-selected': true })).toHaveLength(1);
+    expect(scroller.findAllByProps({ role: 'tab' })).toHaveLength(0);
+    expect(
+      scroller.findByProps({ role: 'tabpanel' }).findAllByProps({ 'aria-label': 'Store A' })
+    ).toHaveLength(1);
   });
 
   it('falls back to the default order for missing or malformed local state', () => {

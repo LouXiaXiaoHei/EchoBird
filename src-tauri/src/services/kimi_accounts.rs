@@ -6,6 +6,43 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 mod native;
+pub(crate) async fn import_native(region: Region) -> Result<Option<bool>, String> {
+    let dir = super::tool_config_manager::kimicode::kimicode_dir();
+    let Some(token) = native::discover(&dir, region) else {
+        return Ok(None);
+    };
+    let account = profile(&get(region, "/me", &token).await?, region)?;
+    let claims = super::cursor_auth::claims(&token.access_token)?;
+    let user = claims["user_id"]
+        .as_str()
+        .or_else(|| claims["sub"].as_str())
+        .ok_or("accountError.invalidAccount")?;
+    if account.id != account_id(region, user) {
+        return Err("accountError.invalidAccount".into());
+    }
+    let _guard = ACCOUNTS.lock().await;
+    let mut rows = load()?;
+    if rows.values().any(|s| {
+        super::auto_import::native::same_account(
+            &account.id,
+            &account.email,
+            &s.account.id,
+            &s.account.email,
+        )
+    }) {
+        return Ok(Some(false));
+    }
+    rows.insert(account.id.clone(), Saved { account, token });
+    save(&rows)?;
+    Ok(Some(true))
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -341,7 +378,7 @@ pub(crate) fn list_saved_accounts() -> Result<Vec<Account>, String> {
 
 pub async fn list() -> Result<Vec<Account>, String> {
     let mut rows = list_saved_accounts()?;
-    if !rows.is_empty() {
+    if !rows.is_empty() && super::tool_manager::any_tool_installed(&["kimicode", "kimidesktop"]) {
         let active = native::active_id(&super::tool_config_manager::kimicode::kimicode_dir());
         for row in &mut rows {
             row.active = active.as_deref() == Some(&row.id);
@@ -551,21 +588,24 @@ pub(crate) async fn proxy_credentials(id: &str, force: bool) -> Result<Value, St
     let _guard = ACCOUNTS.lock().await;
     let mut saved = load()?;
     let row = saved.get_mut(id).ok_or("accountError.invalidAccount")?;
+    let dir = super::tool_config_manager::kimicode::kimicode_dir();
+    let native = native::token_for(&dir, &row.account);
+    let client_holds_token = native.is_some();
+    let client_rotated = native.filter(|native| {
+        native.access_token != row.token.access_token && native.expires_at > now() as f64 + 60.0
+    });
     if force || row.token.expires_at <= now() as f64 + 60.0 {
-        if let Some(native) = native::token_for(
-            &super::tool_config_manager::kimicode::kimicode_dir(),
-            &row.account,
-        ) {
-            if native.access_token != row.token.access_token
-                && native.expires_at > now() as f64 + 60.0
-            {
-                row.token = native;
-            } else {
-                refresh_token(row).await?;
-            }
+        if let Some(native) = client_rotated {
+            row.token = native;
         } else {
             refresh_token(row).await?;
+            if client_holds_token {
+                native::store_token(&dir, row.account.region, &row.token)?;
+            }
         }
+        save(&saved)?;
+    } else if let Some(native) = client_rotated.filter(|n| n.expires_at > row.token.expires_at) {
+        row.token = native;
         save(&saved)?;
     }
     let row = saved.get(id).ok_or("accountError.invalidAccount")?;

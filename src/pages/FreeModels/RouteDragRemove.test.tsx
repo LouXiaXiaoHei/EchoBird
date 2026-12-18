@@ -464,7 +464,7 @@ describe('Remove router candidates by dragging', () => {
             const index = savedModels.findIndex((candidate) => candidate.internalId === model.id);
             return {
               getBoundingClientRect: () => {
-                const columns = stageWidth >= 528 ? 3 : stageWidth >= 344 ? 2 : 1;
+                const columns = Math.max(1, Math.floor((stageWidth + 24) / 264));
                 const x = stageWidth / 2 + ((index % columns) - (columns - 1) / 2) * 200;
                 return rect(40 + x - 80, 50 + 204 + Math.floor(index / columns) * 116, 160, 80);
               },
@@ -616,7 +616,7 @@ describe('Remove router candidates by dragging', () => {
     expectNoRemoval();
   });
 
-  it('draws each bus half once for three columns while preserving a complete lower-row activity path', async () => {
+  it('joins the rounded outer branches to one bus while preserving the complete lower-row activity path', async () => {
     enabled = true;
     vi.mocked(api.getSmartRouterActivity).mockResolvedValue({
       candidateId: 'geometry-3',
@@ -628,35 +628,59 @@ describe('Remove router candidates by dragging', () => {
     const grid = renderer.root.findByProps({ className: 'free-model-node-grid relative z-10' });
     expect(grid.props.style.gridTemplateColumns).toMatch(/^repeat\(3,/);
     const paths = visiblePaths();
-    const firstRow = paths.filter((path) => path.includes(' A '));
-    expect(firstRow).toHaveLength(2);
-    expect(firstRow.every((path) => !path.includes(' H '))).toBe(true);
-    expect(paths.filter((path) => /^M \S+ 172 H /.test(path))).toEqual([
+    const branches = paths.filter((path) => path.includes(' A '));
+    expect(branches).toEqual([
+      'M 200 201 V 184 A 12 12 0 0 1 212 172',
+      'M 600 201 V 184 A 12 12 0 0 0 588 172',
+    ]);
+    expect(paths).toHaveLength(9);
+    expect(paths.every((path) => !path.includes(' C '))).toBe(true);
+    expect(paths.filter((path) => path.includes(' H '))).toEqual([
       'M 212 172 H 400',
       'M 588 172 H 400',
     ]);
+    expect(paths).toContain('M 400 172 V 158');
     expect(paths).toContain('M 400 201 V 172');
     expect(paths).toContain('M 200 317 V 287');
     expect(paths).toContain('M 400 317 V 287');
     expect(paths).toContain('M 600 317 V 287');
     const glow = renderer.root.findByProps({ className: 'free-model-route-glow' });
     expect(glow.props.d).toMatch(/^M 200 317 V 287 V 201 /);
-    expect(glow.props.d).toMatch(/ H 400 V 158$/);
+    expect(glow.props.d).toBe(
+      `M 200 317 V 287 V 201 ${branches[0].slice('M 200 201 '.length)} H 400 V 158`
+    );
+    expectNoRemoval();
+  });
+
+  it('adds columns beyond three on wide stages and reconnects without changing candidates', async () => {
+    const geometry = await openGeometry(8, 1400);
+    const grid = () =>
+      renderer.root.findByProps({ className: 'free-model-node-grid relative z-10' });
+    expect(grid().props.style.gridTemplateColumns).toMatch(/^repeat\(5,/);
+    expect(visiblePaths().length).toBeGreaterThan(0);
+    const reads = vi.mocked(api.getSmartRouterCandidates).mock.calls.length;
+    await geometry.resize(2000);
+    expect(grid().props.style.gridTemplateColumns).toMatch(/^repeat\(7,/);
+    expect(visiblePaths().length).toBeGreaterThan(0);
+    await geometry.resize(240);
+    expect(grid().props.style.gridTemplateColumns).toMatch(/^repeat\(1,/);
+    expect(visiblePaths().every((path) => !/[AH]/.test(path))).toBe(true);
+    expect(api.getSmartRouterCandidates).toHaveBeenCalledTimes(reads);
     expectNoRemoval();
   });
 
   it('keeps odd-column and single-column connections clean after a stage resize', async () => {
     const geometry = await openGeometry(4);
-    await geometry.resize(620);
+    await geometry.resize(790);
     const grid = renderer.root.findByProps({ className: 'free-model-node-grid relative z-10' });
     expect(grid.props.style.gridTemplateColumns).toMatch(/^repeat\(3,/);
     let paths = visiblePaths();
-    expect(paths.filter((path) => path.includes(' A '))).toHaveLength(2);
-    expect(paths.filter((path) => /^M \S+ 172 H /.test(path))).toEqual([
-      'M 122 172 H 310',
-      'M 498 172 H 310',
+    expect(paths.filter((path) => path.includes(' A '))).toEqual([
+      'M 195 201 V 184 A 12 12 0 0 1 207 172',
+      'M 595 201 V 184 A 12 12 0 0 0 583 172',
     ]);
-    expect(paths).toContain('M 110 317 V 287');
+    expect(paths.every((path) => !path.includes(' C '))).toBe(true);
+    expect(paths).toContain('M 195 317 V 287');
     await geometry.resize(240);
     expect(grid.props.style.gridTemplateColumns).toMatch(/^repeat\(1,/);
     paths = visiblePaths();

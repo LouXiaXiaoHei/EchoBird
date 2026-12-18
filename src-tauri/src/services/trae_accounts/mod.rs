@@ -316,7 +316,15 @@ pub(crate) async fn proxy_credentials(
     } else {
         None
     };
-    proxy_credentials_at(edition, id, &path, rejected.as_deref()).await
+    let native_dir = native::data_dir(edition).ok();
+    proxy_credentials_at(
+        edition,
+        id,
+        &path,
+        rejected.as_deref(),
+        native_dir.as_deref(),
+    )
+    .await
 }
 
 pub(crate) async fn proxy_credentials_after_rejection(
@@ -325,7 +333,14 @@ pub(crate) async fn proxy_credentials_after_rejection(
     rejected: &Value,
 ) -> Result<Value, String> {
     let token = native::text(rejected, "accessToken").ok_or("accountError.invalidAccount")?;
-    proxy_credentials_at(edition, id, &store_path(edition)?, Some(token)).await
+    proxy_credentials_at(
+        edition,
+        id,
+        &store_path(edition)?,
+        Some(token),
+        native::data_dir(edition).ok().as_deref(),
+    )
+    .await
 }
 
 async fn proxy_credentials_at(
@@ -333,10 +348,19 @@ async fn proxy_credentials_at(
     id: &str,
     path: &Path,
     rejected: Option<&str>,
+    native_dir: Option<&Path>,
 ) -> Result<Value, String> {
     let _request = REQUEST_LOCK.lock().await;
+    let live = native_dir
+        .and_then(|dir| native::read(dir, edition).ok().flatten())
+        .filter(|live| summary(edition, live, true).is_ok_and(|account| account.id == id));
     let previous = {
         let _guard = ACCOUNT_LOCK.lock().await;
+        if let Some(live) = &live {
+            let mut accounts = load_at(path)?;
+            sync_native(edition, live, &mut accounts, false)?;
+            super::cursor_auth::write(path, &accounts)?;
+        }
         unprotect(&proxy_saved_at(edition, id, path)?)?
     };
     let mut incoming = previous.clone();
@@ -352,6 +376,9 @@ async fn proxy_credentials_at(
     if refreshed && apply_proxy_refresh(&mut current, &previous, &incoming) {
         saved.credential = protect(&current)?;
         super::cursor_auth::write(path, &accounts)?;
+        if let (Some(dir), true) = (native_dir, live.is_some()) {
+            native::apply(dir, &current)?;
+        }
     }
     proxy_value(edition, &current)
 }
@@ -427,7 +454,7 @@ fn proxy_value(edition: Edition, credentials: &Credentials) -> Result<Value, Str
     let region = native::text(&credentials.auth["userRegion"], "region")
         .or_else(|| credentials.auth["userRegion"].as_str())
         .unwrap_or(fallback_region);
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "accessToken": native::access(&credentials.auth)?,
         "userId": native::text(&credentials.auth, "userId").ok_or("accountError.invalidAccount")?,
         "deviceId": credentials.identity.device_id,
@@ -436,6 +463,20 @@ fn proxy_value(edition: Edition, credentials: &Credentials) -> Result<Value, Str
         "region": region.to_ascii_uppercase(),
         "edition": edition,
     });
+    if edition == Edition::Trae {
+        for (source, target) in [("storeRegion", "storeRegion"), ("scope", "accountScope")] {
+            if let Some(field) = credentials.auth["account"][source]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+            {
+                value[target] = if source == "storeRegion" {
+                    serde_json::json!(field.to_ascii_uppercase())
+                } else {
+                    serde_json::json!(field)
+                };
+            }
+        }
+    }
     Ok(value)
 }
 
@@ -557,8 +598,8 @@ async fn fresh(
     active: bool,
 ) -> Result<(), String> {
     if active && super::process_manager::desktop_tool_is_running(edition.tool()).await? {
-        if !native::timestamp(&credentials.auth["expiredAt"])
-            .is_some_and(|expiry| expiry > chrono::Utc::now().timestamp())
+        if native::timestamp(&credentials.auth["expiredAt"])
+            .is_none_or(|expiry| expiry <= chrono::Utc::now().timestamp())
         {
             return Err("accountError.expired".into());
         }
@@ -722,6 +763,35 @@ fn business_error(code: &str) -> String {
         "accountError.failed"
     };
     format!("{key}|{code}")
+}
+
+pub(crate) async fn import_native(edition: Edition) -> Result<Option<bool>, String> {
+    let _request = REQUEST_LOCK.lock().await;
+    let _guard = ACCOUNT_LOCK.lock().await;
+    let Some(c) = native::read(&native::data_dir(edition)?, edition)? else {
+        return Ok(None);
+    };
+    let account = summary(edition, &c, false)?;
+    let mut rows = load(edition)?;
+    if rows.values().any(|s| {
+        super::auto_import::native::same_account(
+            &account.id,
+            &account.name,
+            &s.account.id,
+            &s.account.name,
+        )
+    }) {
+        return Ok(Some(false));
+    }
+    capture(edition, &c, &mut rows)?;
+    save(edition, &rows)?;
+    Ok(Some(true))
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
 }
 
 #[cfg(test)]

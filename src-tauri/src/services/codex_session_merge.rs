@@ -22,15 +22,14 @@
 //! provider that is then filtered out.
 //!
 //! ## Safety
-//! Learned from CodexPlusPlus #144, where "Provider Sync" made
-//! conversations vanish and become unrecoverable:
+//! Provider retagging must preserve conversation visibility and recovery.
 //!   * Retag ONLY to the currently-active provider — never an arbitrary
-//!     target. The disappearance there was the provider filter hiding
-//!     sessions retagged to a non-active id (e.g. the official lowercase
+//!     target. The provider filter hides sessions retagged to a non-active
+//!     id (e.g. the official lowercase
 //!     `openai`); reading the live config makes that impossible.
 //!   * Touch ONLY the two provider-tag locations. We never write
 //!     `config.toml`, `workspace_roots`, or anything else — that TOML
-//!     mangling was the actual corruption source in #144.
+//!     mangling can corrupt unrelated configuration.
 //!   * Back up each state DB (consistent `VACUUM INTO` snapshot, keep last
 //!     N) BEFORE mutating, and skip the retag entirely if the backup fails.
 //!   * Idempotent (`WHERE model_provider IS NOT ?`): re-running on every
@@ -61,6 +60,28 @@ pub struct MergeReport {
     pub threads_retagged: usize,
     pub rollouts_retagged: usize,
     pub dbs_locked: usize,
+    pub failures: usize,
+    pub sessions_in_use: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryMergeNotice {
+    Partial,
+    Deferred,
+}
+
+impl MergeReport {
+    fn notice(&self) -> Option<HistoryMergeNotice> {
+        if self.failures == 0 && self.dbs_locked == 0 && self.sessions_in_use == 0 {
+            return None;
+        }
+        Some(if self.threads_retagged > 0 || self.rollouts_retagged > 0 {
+            HistoryMergeNotice::Partial
+        } else {
+            HistoryMergeNotice::Deferred
+        })
+    }
 }
 
 struct HistoryCoordinationLock(File);
@@ -76,11 +97,16 @@ impl Drop for HistoryCoordinationLock {
 
 /// Public entry — called from the Codex launch pre-flight in
 /// `process_manager::start_tool`, after `config.toml` is written
-/// and before Codex spawns. Never returns an error: everything is logged.
-pub fn merge_codex_history(codex_home: &Path) {
-    let Some(active) = read_active_provider(codex_home) else {
-        log::warn!("[CodexMerge] no top-level model_provider in config.toml; skipping merge");
-        return;
+/// and before Codex spawns. A notice lets the client report pending work
+/// without preventing launch.
+pub fn merge_codex_history(codex_home: &Path) -> Option<HistoryMergeNotice> {
+    let active = match read_active_provider(codex_home) {
+        Ok(Some(active)) => active,
+        Ok(None) => return None,
+        Err(error) => {
+            log::warn!("[CodexMerge] cannot read the active provider; retry next launch: {error}");
+            return Some(HistoryMergeNotice::Deferred);
+        }
     };
     let report = retag_all(codex_home, &active);
     if report.threads_retagged > 0 || report.rollouts_retagged > 0 || report.dbs_locked > 0 {
@@ -93,6 +119,7 @@ pub fn merge_codex_history(codex_home: &Path) {
             report.dbs_locked
         );
     }
+    report.notice()
 }
 
 /// Retag both stores to `active`. Split from the public entry for tests.
@@ -102,22 +129,44 @@ fn retag_all(codex_home: &Path, active: &str) -> MergeReport {
         Ok(guard) => guard,
         Err(e) => {
             log::warn!("[CodexMerge] writer coordination unavailable; retry next launch: {e}");
+            report.failures += 1;
             return report;
         }
     };
     let mut files = Vec::new();
-    collect_jsonl(&codex_home.join("sessions"), 4, &mut files);
-    collect_jsonl(&codex_home.join("archived_sessions"), 1, &mut files);
+    let databases = match collect_jsonl(&codex_home.join("sessions"), 4, &mut files)
+        .and_then(|()| collect_jsonl(&codex_home.join("archived_sessions"), 1, &mut files))
+        .and_then(|()| find_state_dbs(codex_home))
+    {
+        Ok(databases) => databases,
+        Err(error) => {
+            log::warn!("[CodexMerge] history discovery failed; retry next launch: {error}");
+            report.failures += 1;
+            return report;
+        }
+    };
     // Old clients do not take writer locks. Also leave their fresh DB rows
     // alone instead of retagging the index while skipping the transcript.
     for path in &files {
         if is_live_session(path) {
-            if let Some(id) = rollout_id(path) {
-                skipped.insert(id);
+            let header = match rollout_header(path) {
+                Ok(header) => header,
+                Err(error) => {
+                    log::warn!("[CodexMerge] cannot read an active rollout {path:?}: {error}");
+                    report.failures += 1;
+                    return report;
+                }
+            };
+            if let Some(id) = header
+                .as_ref()
+                .and_then(|header| header.pointer("/payload/id"))
+                .and_then(serde_json::Value::as_str)
+            {
+                skipped.insert(id.to_owned());
             }
         }
     }
-    for db in find_state_dbs(codex_home) {
+    for db in databases {
         report.dbs_seen += 1;
         match retag_db(&db, active, &skipped) {
             Ok(Some(n)) => report.threads_retagged += n,
@@ -127,11 +176,12 @@ fn retag_all(codex_home: &Path, active: &str) -> MergeReport {
             }
             Err(e) => {
                 log::warn!("[CodexMerge] state db {db:?}; retry next launch: {e}");
+                report.failures += 1;
                 return report;
             }
         }
     }
-    report.rollouts_retagged = retag_rollouts(&files, active, &skipped);
+    retag_rollouts(&files, active, &skipped, &mut report);
     report
 }
 
@@ -177,50 +227,35 @@ fn lock_history_writers(
     Ok((coordination, active))
 }
 
-fn rollout_id(path: &Path) -> Option<String> {
+fn rollout_header(path: &Path) -> io::Result<Option<serde_json::Value>> {
     use std::io::BufRead;
     let mut first = String::new();
-    io::BufReader::new(File::open(path).ok()?)
-        .read_line(&mut first)
-        .ok()?;
-    let value: serde_json::Value = serde_json::from_str(&first).ok()?;
-    value.get("payload")?.get("id")?.as_str().map(String::from)
+    io::BufReader::new(File::open(path)?).read_line(&mut first)?;
+    Ok(serde_json::from_str::<serde_json::Value>(&first)
+        .ok()
+        .filter(|value| {
+            value.get("type").and_then(serde_json::Value::as_str) == Some("session_meta")
+        }))
 }
 
 // ─── config.toml: the active provider ────────────────────────────────────
 
-fn read_active_provider(codex_home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(codex_home.join("config.toml")).ok()?;
-    active_provider_id(&text)
+fn read_active_provider(codex_home: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(codex_home.join("config.toml")) {
+        Ok(text) => active_provider_id(&text)
+            .map_err(|_| io::Error::other("Codex configuration is not valid TOML")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-/// Extract the TOP-LEVEL `model_provider = "X"` — the value that decides
-/// which provider Codex launches with. Top-level TOML keys appear before
-/// the first `[table]` header, so we stop at the first table to avoid
-/// picking up `name = "OpenAI"` inside `[model_providers.OpenAI]`.
-fn active_provider_id(config_text: &str) -> Option<String> {
-    for raw in config_text.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            break; // entered a table — top-level keys are done
-        }
-        let Some(rest) = line.strip_prefix("model_provider") else {
-            continue;
-        };
-        // Guard against keys like `model_provider_foo`: the next
-        // non-space character must be `=`.
-        let Some(rest) = rest.trim_start().strip_prefix('=') else {
-            continue;
-        };
-        // First double-quoted token (ignores any trailing comment).
-        let start = rest.find('"')? + 1;
-        let end = rest[start..].find('"')? + start;
-        let val = &rest[start..end];
-        if !val.is_empty() {
-            return Some(val.to_string());
-        }
-    }
-    None
+fn active_provider_id(config_text: &str) -> Result<Option<String>, toml_edit::TomlError> {
+    let document = config_text.parse::<toml_edit::DocumentMut>()?;
+    Ok(document
+        .get("model_provider")
+        .and_then(toml_edit::Item::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned))
 }
 
 // ─── state_*.sqlite: threads.model_provider ─────────────────────────────
@@ -229,14 +264,11 @@ fn active_provider_id(config_text: &str) -> Option<String> {
 /// (cli 0.133 → 0.140) and bumps the generation suffix on schema resets
 /// (… → `state_5` → eventually `state_6`). Scan both locations and glob
 /// `state_*.sqlite` so we retag whichever the running Codex actually reads.
-fn find_state_dbs(codex_home: &Path) -> Vec<PathBuf> {
+fn find_state_dbs(codex_home: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for dir in [codex_home.to_path_buf(), codex_home.join("sqlite")] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in read_dir_if_present(&dir)?.into_iter().flatten() {
+            let path = entry?.path();
             if !path.is_file() {
                 continue;
             }
@@ -251,7 +283,7 @@ fn find_state_dbs(codex_home: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Retag every thread in one state DB to `active`.
@@ -337,12 +369,17 @@ enum BackupOutcome {
 /// re-scans it.
 fn backup_state_db(conn: &rusqlite::Connection, db_path: &Path) -> BackupOutcome {
     let bak = backup_path(db_path);
-    // Single-quote the path for the SQL string literal (sqlite does no
-    // backslash processing, so Windows paths are safe once quotes are
-    // doubled).
-    let escaped = bak.to_string_lossy().replace('\'', "''");
-    match conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
-        Ok(()) => BackupOutcome::Ok,
+    // Bundled SQLite accepts an empty output file. Reserve it with private
+    // permissions before SQLite writes any history data into it.
+    if let Err(e) = create_private_history_file(&bak).map(drop) {
+        return BackupOutcome::Failed(e.to_string());
+    }
+    let result = conn.execute("VACUUM INTO ?1", [bak.to_string_lossy().as_ref()]);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&bak);
+    }
+    match result {
+        Ok(_) => BackupOutcome::Ok,
         Err(e) if is_busy(&e) => BackupOutcome::Locked,
         Err(e) => BackupOutcome::Failed(e.to_string()),
     }
@@ -388,36 +425,68 @@ fn prune_backups(db_path: &Path) {
 
 // ─── rollout JSONL: session_meta.model_provider ─────────────────────────
 
-fn retag_rollouts(files: &[PathBuf], active: &str, skipped: &HashSet<String>) -> usize {
-    let mut count = 0;
+fn retag_rollouts(
+    files: &[PathBuf],
+    active: &str,
+    skipped: &HashSet<String>,
+    report: &mut MergeReport,
+) {
     for file in files {
-        if is_live_session(file) || rollout_id(file).is_some_and(|id| skipped.contains(&id)) {
+        let header = match rollout_header(file) {
+            Ok(header) => header,
+            Err(error) => {
+                report.failures += 1;
+                log::warn!("[CodexMerge] cannot read rollout {file:?}: {error}");
+                continue;
+            }
+        };
+        let id = header
+            .as_ref()
+            .and_then(|header| header.pointer("/payload/id"))
+            .and_then(serde_json::Value::as_str);
+        if is_live_session(file) || id.is_some_and(|id| skipped.contains(id)) {
+            if header
+                .as_ref()
+                .and_then(|header| header.pointer("/payload/model_provider"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|provider| provider != active)
+            {
+                report.sessions_in_use += 1;
+            }
             continue;
         }
         match rewrite_rollout_meta(file, active) {
-            Ok(true) => count += 1,
+            Ok(true) => report.rollouts_retagged += 1,
             Ok(false) => {}
-            Err(e) => log::warn!("[CodexMerge] rollout {file:?}: {e}"),
+            Err(e) => {
+                report.failures += 1;
+                log::warn!("[CodexMerge] rollout {file:?}: {e}");
+            }
         }
     }
-    count
 }
 
-fn collect_jsonl(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    if depth == 0 || !dir.is_dir() {
-        return;
+fn read_dir_if_present(path: &Path) -> io::Result<Option<std::fs::ReadDir>> {
+    match std::fs::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+}
+
+fn collect_jsonl(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    if depth == 0 {
+        return Ok(());
+    }
+    for entry in read_dir_if_present(dir)?.into_iter().flatten() {
+        let path = entry?.path();
         if path.is_dir() {
-            collect_jsonl(&path, depth - 1, out);
+            collect_jsonl(&path, depth - 1, out)?;
         } else if path.extension().and_then(|x| x.to_str()) == Some("jsonl") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// True if the rollout was written so recently that Codex may still be
@@ -476,11 +545,7 @@ fn rewrite_rollout_meta(path: &Path, active: &str) -> std::io::Result<bool> {
     // full-transcript backup on every switch would grow with chat history.
     // Never overwrite this evidence on subsequent provider changes.
     let backup = path.with_extension("jsonl.eb-merge-original-meta");
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)
-    {
+    match create_private_history_file(&backup) {
         Ok(mut file) => {
             if let Err(e) = file
                 .write_all(first.as_bytes())
@@ -518,12 +583,18 @@ fn rewrite_rollout_meta(path: &Path, active: &str) -> std::io::Result<bool> {
         .unwrap_or("rollout.jsonl");
     let tmp = dir.join(format!(".{file_name}.{}.eb-tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut out =
-            std::io::BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        let mut out = std::io::BufWriter::new(create_private_history_file(&tmp)?);
         out.write_all(new_first.as_bytes())?;
         out.write_all(b"\n")?;
         std::io::copy(&mut reader, &mut out)?; // lines 2..N, untouched
         out.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = before.permissions().mode() & 0o777;
+            out.get_ref()
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
         out.get_ref().sync_all()?;
         drop(out);
         drop(reader);
@@ -547,10 +618,30 @@ fn replace_unchanged_rollout(
             "rollout changed during merge; retry next launch",
         ));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if after.permissions().mode() != before.permissions().mode() {
+            return Err(io::Error::other(
+                "rollout permissions changed during merge; retry next launch",
+            ));
+        }
+    }
     std::fs::rename(tmp, path)
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────
+
+fn create_private_history_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
 
 fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(
@@ -604,25 +695,40 @@ mod tests {
                    model = \"gpt-5.5\"\n\
                    [model_providers.OpenAI]\n\
                    name = \"OpenAI\"\n";
-        assert_eq!(active_provider_id(cfg).as_deref(), Some("OpenAI"));
+        assert_eq!(active_provider_id(cfg).unwrap().as_deref(), Some("OpenAI"));
     }
 
     #[test]
     fn active_provider_id_handles_relay_comment_and_spacing() {
         // relay-mode provider, no spaces, trailing comment
         assert_eq!(
-            active_provider_id("model_provider=\"anthropic\"  # relay\n").as_deref(),
+            active_provider_id("model_provider=\"anthropic\"  # relay\n")
+                .unwrap()
+                .as_deref(),
             Some("anthropic")
         );
         // a key that merely shares the prefix must be ignored
-        assert_eq!(active_provider_id("model_provider_foo = \"x\"\n"), None);
-        // commented-out line ignored
-        assert_eq!(active_provider_id("# model_provider = \"x\"\n"), None);
-        // a `name` inside a table must never win
         assert_eq!(
-            active_provider_id("[model_providers.OpenAI]\nname = \"OpenAI\"\n"),
+            active_provider_id("model_provider_foo = \"x\"\n").unwrap(),
             None
         );
+        // commented-out line ignored
+        assert_eq!(
+            active_provider_id("# model_provider = \"x\"\n").unwrap(),
+            None
+        );
+        // a `name` inside a table must never win
+        assert_eq!(
+            active_provider_id("[model_providers.OpenAI]\nname = \"OpenAI\"\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            active_provider_id("model_provider = 'native'")
+                .unwrap()
+                .as_deref(),
+            Some("native")
+        );
+        assert!(active_provider_id("model_provider = \"native\"\n[").is_err());
     }
 
     #[test]
@@ -672,7 +778,7 @@ mod tests {
         )
         .unwrap();
 
-        let found = find_state_dbs(&dir);
+        let found = find_state_dbs(&dir).unwrap();
         assert_eq!(found.len(), 2, "both state dbs, never the backup");
         assert!(found
             .iter()
@@ -806,6 +912,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn merge_preserves_rollout_permissions_and_writes_private_backups() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir("history_permissions");
+        let db = dir.join("state_5.sqlite");
+        make_state_db(&db, &[("s1", "openai"), ("s2", "openai")]);
+        let private = old_rollout(&dir, "s1");
+        let shared = old_rollout(&dir, "s2");
+        let rollouts = [(&private, 0o600), (&shared, 0o640)];
+        for (path, mode) in [(&db, 0o600)].into_iter().chain(rollouts) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        let report = retag_all(&dir, "custom");
+        assert_eq!(report.failures, 0);
+        assert_eq!(report.threads_retagged, 2);
+        assert_eq!(report.rollouts_retagged, 2);
+        let access_mode =
+            |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (path, mode) in rollouts {
+            assert_eq!(access_mode(path), mode);
+            assert_eq!(
+                access_mode(&path.with_extension("jsonl.eb-merge-original-meta")),
+                0o600
+            );
+        }
+        let snapshot = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(BACKUP_MARKER))
+            .unwrap();
+        assert_eq!(access_mode(&snapshot), 0o600);
+        assert_eq!(provider_count(&snapshot, "openai"), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rollout_original_metadata_survives_repeated_merges() {
         let dir = tmp_dir("original_meta");
@@ -878,6 +1022,36 @@ mod tests {
     }
 
     #[test]
+    fn launch_reports_partial_history_and_retries_the_remaining_rollout() {
+        let dir = tmp_dir("partial_launch");
+        let db = dir.join("state_5.sqlite");
+        make_state_db(&db, &[("s1", "openai")]);
+        std::fs::write(dir.join("config.toml"), "model_provider = 'custom'").unwrap();
+        let path = old_rollout(&dir, "s1");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let backup = path.with_extension("jsonl.eb-merge-original-meta");
+        std::fs::create_dir(&backup).unwrap();
+
+        assert_eq!(merge_codex_history(&dir), Some(HistoryMergeNotice::Partial));
+        assert_eq!(provider_count(&db, "custom"), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        std::fs::remove_dir(&backup).unwrap();
+        assert_eq!(merge_codex_history(&dir), None);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            rollout_header(&path).unwrap().unwrap()["payload"]["model_provider"],
+            "custom"
+        );
+        assert_eq!(
+            before.split_once('\n').unwrap().1,
+            after.split_once('\n').unwrap().1
+        );
+        assert_eq!(merge_codex_history(&dir), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn appended_body_is_not_replaced_with_stale_copy() {
         use std::io::Write;
         let dir = tmp_dir("append_race");
@@ -910,7 +1084,10 @@ mod tests {
         std::fs::create_dir_all(&locks).unwrap();
         let guard = File::create(locks.join(".coordination.lock")).unwrap();
         guard.try_lock_exclusive().unwrap();
-        assert_eq!(retag_all(&dir, "OpenAI"), MergeReport::default());
+        assert_eq!(
+            retag_all(&dir, "OpenAI").notice(),
+            Some(HistoryMergeNotice::Deferred)
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(provider_count(&db, "openai"), 1);
         drop(guard);
@@ -933,6 +1110,8 @@ mod tests {
         let report = retag_all(&dir, "OpenAI");
         assert_eq!(report.threads_retagged, 0);
         assert_eq!(report.rollouts_retagged, 0);
+        assert_eq!(report.notice(), Some(HistoryMergeNotice::Deferred));
+        assert_eq!(retag_all(&dir, "openai").notice(), None);
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(provider_count(&db, "openai"), 1);
         std::fs::remove_dir_all(dir).unwrap();

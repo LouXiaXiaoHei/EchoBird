@@ -1,17 +1,22 @@
 #[cfg(test)]
 mod account_cleanup_tests;
+pub(crate) mod assistant_usage;
+pub(crate) mod catalog;
+mod market;
+pub(crate) mod pricing;
 pub(crate) mod profiles;
 mod runtime;
 mod server;
+pub(crate) mod statistics;
+pub(crate) mod terminal;
+pub(crate) mod usage;
 
 pub(crate) use server::{cancel_probe, probe_candidate, ProbeResult};
 
 // OpenCode Go requires the CLI's session headers on every request. The smart
 // router applies them itself; the direct callers (agent chat, Model Nexus test)
 // import these helpers.
-pub(crate) use server::zen_free::{
-    apply_go_headers_to, apply_go_headers_to_request, conversation_seed,
-};
+pub(crate) use server::zen_free::{apply_go_headers_to, conversation_seed};
 
 #[cfg(test)]
 pub(crate) use server::route_live_account_probe;
@@ -51,17 +56,17 @@ pub fn port() -> u16 {
 }
 
 pub(crate) fn is_router_url(raw: &str) -> bool {
-    is_loopback_url_on_port(raw, SMART_ROUTER_PORT)
-        || profiles::all_ports()
-            .iter()
-            .any(|port| is_loopback_url_on_port(raw, *port))
+    loopback_port(raw)
+        .is_some_and(|port| port == SMART_ROUTER_PORT || profiles::all_ports().contains(&port))
 }
 
-fn is_loopback_url_on_port(raw: &str, port: u16) -> bool {
-    url::Url::parse(raw.trim()).ok().is_some_and(|url| {
-        matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-            && url.port_or_known_default() == Some(port)
-    })
+fn loopback_port(raw: &str) -> Option<u16> {
+    let url = url::Url::parse(raw.trim()).ok()?;
+    if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        url.port_or_known_default()
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +74,8 @@ fn is_loopback_url_on_port(raw: &str, port: u16) -> bool {
 struct StoredConfig {
     #[serde(default = "default_name")]
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
     #[serde(default = "default_model_id")]
     model_id: String,
     #[serde(default)]
@@ -91,6 +98,7 @@ impl Default for StoredConfig {
     fn default() -> Self {
         Self {
             name: default_name(),
+            icon: None,
             model_id: default_model_id(),
             port: None,
             enabled: true,
@@ -122,6 +130,41 @@ impl StoredConfig {
         }
         Ok(())
     }
+
+    fn replace_candidate(
+        &mut self,
+        internal_id: &str,
+        replacement_id: &str,
+        user_models: &[ModelConfig],
+    ) -> Result<(), String> {
+        let index = self
+            .candidate_ids
+            .iter()
+            .position(|id| id == internal_id)
+            .ok_or_else(|| format!("Smart Router candidate not found: {internal_id}"))?;
+        if self.candidate_ids.iter().any(|id| id == replacement_id) {
+            return Err(format!(
+                "Smart Router candidate already added: {replacement_id}"
+            ));
+        }
+        if !user_models
+            .iter()
+            .any(|model| model.internal_id == replacement_id && model_is_routable(model))
+        {
+            return Err(format!(
+                "Smart Router cannot add an unavailable model: {replacement_id}"
+            ));
+        }
+        self.candidate_ids[index] = replacement_id.to_string();
+        self.disabled_candidate_ids
+            .retain(|id| id != replacement_id);
+        for id in &mut self.disabled_candidate_ids {
+            if id == internal_id {
+                *id = replacement_id.to_string();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +172,7 @@ impl StoredConfig {
 pub struct PublicConfig {
     pub id: String,
     pub name: String,
+    pub icon: Option<String>,
     pub master_enabled: bool,
     pub group_enabled: bool,
     pub enabled: bool,
@@ -243,10 +287,10 @@ fn load_config_unlocked() -> Result<StoredConfig, String> {
     }
 
     if config.api_key.trim().is_empty() {
-        config.api_key = model_manager::encrypt_key_for_storage(&generate_api_key());
+        config.api_key = super::secret_store::encrypt(&generate_api_key())?;
         save_config_unlocked(&config)?;
     } else if !config.api_key.is_empty() && !config.api_key.starts_with("enc:v1:") {
-        config.api_key = model_manager::encrypt_key_for_storage(&config.api_key);
+        config.api_key = super::secret_store::encrypt(&config.api_key)?;
         save_config_unlocked(&config)?;
     }
 
@@ -272,6 +316,7 @@ fn public_config(config: StoredConfig) -> PublicConfig {
     PublicConfig {
         id: profiles::current_id(),
         name: config.name,
+        icon: config.icon,
         master_enabled: profiles::master_enabled(),
         group_enabled: config.enabled,
         enabled: config.enabled && profiles::master_enabled(),
@@ -323,6 +368,18 @@ pub fn set_candidate_enabled(internal_id: &str, enabled: bool) -> Result<PublicC
     Ok(public_config(config))
 }
 
+pub fn replace_candidate(internal_id: &str, replacement_id: &str) -> Result<PublicConfig, String> {
+    let user_models = model_manager::get_user_models();
+    let _guard = config_lock()
+        .lock()
+        .map_err(|_| "smart router config lock poisoned".to_string())?;
+    let mut config = load_config_unlocked()?;
+    config.replace_candidate(internal_id, replacement_id, &user_models)?;
+    save_config_unlocked(&config)?;
+    server::retain_candidate_memory(&config.candidate_ids);
+    Ok(public_config(config))
+}
+
 fn prepare_candidate_ids(
     candidate_ids: Vec<String>,
     existing_ids: &[String],
@@ -367,9 +424,11 @@ pub fn get_candidate_models() -> Vec<ModelConfig> {
         if local_server_is_routable(&local_server) {
             models.push(ModelConfig {
                 internal_id: "local-server".to_string(),
+                router_icon: None,
                 name: local_server.model_name.clone(),
                 model_id: Some(local_server.model_name),
                 base_url: format!("http://127.0.0.1:{}/v1", local_server.port),
+                openai_responses: None,
                 api_key: local_server.api_key,
                 account_source: None,
                 anthropic_url: Some(format!("http://127.0.0.1:{}/anthropic", local_server.port)),
@@ -450,7 +509,7 @@ pub fn remove_candidate(internal_id: &str) -> Result<PublicConfig, String> {
     let config = set_candidate_ids(remaining)?;
     if delete_owned_model
         && !profiles::candidate_used_elsewhere(internal_id)
-        && !model_manager::delete_model(internal_id)
+        && !model_manager::delete_model(internal_id)?
     {
         return Err(format!("Smart Router candidate not found: {internal_id}"));
     }
@@ -461,7 +520,7 @@ fn remove_account_candidates_at(
     path: &Path,
     models: &[ModelConfig],
     source: &crate::models::model::AccountSource,
-    mut delete_model: impl FnMut(&str),
+    mut delete_model: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Option<Vec<String>>, String> {
     let content = match fs::read(path) {
         Ok(content) => content,
@@ -488,7 +547,7 @@ fn remove_account_candidates_at(
     save_config_at(path, &config)?;
     for model in models {
         if removed.contains(model.internal_id.as_str()) && router_owns_model(model) {
-            delete_model(&model.internal_id);
+            delete_model(&model.internal_id)?;
         }
     }
     Ok(Some(config.candidate_ids))
@@ -505,7 +564,7 @@ pub(crate) fn remove_account_candidates(
         profiles::with(&id, || -> Result<(), String> {
             if let Some(remaining) =
                 remove_account_candidates_at(&config_path(), &models, source, |id| {
-                    model_manager::delete_model(id);
+                    model_manager::delete_model(id).map(|_| ())
                 })?
             {
                 server::retain_candidate_memory(&remaining);
@@ -590,9 +649,11 @@ pub fn model_config() -> Option<ModelConfig> {
 
     Some(ModelConfig {
         internal_id: profiles::current_id(),
+        router_icon: config.icon,
         name: config.name,
         model_id: Some(config.model_id),
         base_url: format!("http://127.0.0.1:{port}/v1"),
+        openai_responses: None,
         api_key: config.api_key,
         account_source: None,
         anthropic_url: Some(format!("http://127.0.0.1:{port}")),
@@ -654,6 +715,43 @@ mod tests {
         assert_eq!(restored.api_key, "fixture-key");
         assert!(restored.set_candidate_enabled("missing", false).is_err());
         assert!(restored.disabled_candidate_ids.is_empty());
+    }
+
+    #[test]
+    fn replacing_a_candidate_preserves_its_slot_and_pause_in_saved_config() {
+        let path = tempfile::tempdir().unwrap();
+        let file = path.path().join("router.json");
+        let mut config: StoredConfig = serde_json::from_value(serde_json::json!({
+            "candidateIds": ["first", "old", "last"],
+            "disabledCandidateIds": ["old", "last"]
+        }))
+        .unwrap();
+        let replacement: ModelConfig = serde_json::from_value(serde_json::json!({
+            "internalId": "next",
+            "name": "Fixture",
+            "modelId": "next-model",
+            "baseUrl": "https://fixture.example/v1",
+            "apiKey": "fixture"
+        }))
+        .unwrap();
+        let models = [replacement];
+        assert!(config
+            .replace_candidate("missing", "next", &models)
+            .is_err());
+        assert!(config.replace_candidate("old", "last", &models).is_err());
+        assert!(config.replace_candidate("old", "unknown", &models).is_err());
+        assert_eq!(config.candidate_ids, ["first", "old", "last"]);
+        assert_eq!(config.disabled_candidate_ids, ["old", "last"]);
+
+        config.replace_candidate("old", "next", &models).unwrap();
+        save_config_at(&file, &config).unwrap();
+        let mut saved: StoredConfig = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.candidate_ids, ["first", "next", "last"]);
+        assert_eq!(saved.disabled_candidate_ids, ["next", "last"]);
+        assert_eq!(saved.active_candidate_ids(), ["first"]);
+
+        saved.set_candidate_enabled("next", true).unwrap();
+        assert_eq!(saved.active_candidate_ids(), ["first", "next"]);
     }
 
     #[test]
@@ -826,16 +924,12 @@ mod tests {
     #[test]
     fn loopback_detection_uses_the_actual_port() {
         for host in ["127.0.0.1", "localhost", "[::1]"] {
-            assert!(is_loopback_url_on_port(
-                &format!("http://{host}:41234/v1"),
-                41234
-            ));
+            assert_eq!(
+                loopback_port(&format!("http://{host}:41234/v1")),
+                Some(41234)
+            );
         }
-        assert!(!is_loopback_url_on_port("http://127.0.0.1:41235/v1", 41234));
-        assert!(!is_loopback_url_on_port(
-            "https://example.com:41234/v1",
-            41234
-        ));
+        assert_eq!(loopback_port("https://example.com:41234/v1"), None);
         assert!(is_router_url(&format!("http://127.0.0.1:{}/v1", port())));
     }
 
@@ -850,9 +944,11 @@ mod tests {
     fn candidate_requires_model_and_url_but_allows_blank_keys() {
         let mut model = ModelConfig {
             internal_id: "candidate".to_string(),
+            router_icon: None,
             name: "Candidate".to_string(),
             model_id: Some("model-id".to_string()),
             base_url: "https://example.com/v1".to_string(),
+            openai_responses: None,
             api_key: "key".to_string(),
             account_source: None,
             anthropic_url: None,
@@ -1029,9 +1125,11 @@ mod tests {
     fn router_owns_only_router_scoped_models() {
         let mut model = ModelConfig {
             internal_id: "candidate".to_string(),
+            router_icon: None,
             name: "Candidate".to_string(),
             model_id: Some("model-id".to_string()),
             base_url: "https://example.com/v1".to_string(),
+            openai_responses: None,
             api_key: "key".to_string(),
             account_source: None,
             anthropic_url: None,

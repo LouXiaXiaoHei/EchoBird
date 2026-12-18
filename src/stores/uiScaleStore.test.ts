@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PhysicalPosition, PhysicalSize, type Monitor } from '@tauri-apps/api/window';
 
 const native = vi.hoisted(() => ({
+  label: 'main',
+  emit: vi.fn(),
+  listen: vi.fn(),
   monitor: vi.fn(),
   zoom: vi.fn(),
   moved: vi.fn(),
@@ -21,6 +24,7 @@ vi.mock('@tauri-apps/api/window', async (importOriginal) => ({
   getCurrentWindow: () => ({ ...native, onMoved: native.moved, onScaleChanged: native.dpi }),
 }));
 vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: () => ({ setZoom: native.zoom }) }));
+vi.mock('@tauri-apps/api/event', () => ({ emitTo: native.emit, listen: native.listen }));
 
 const monitor = (width: number, height: number, scaleFactor = 1): Monitor => ({
   name: 'display',
@@ -36,8 +40,12 @@ beforeEach(async () => {
   vi.resetModules();
   vi.resetAllMocks();
   vi.useFakeTimers();
+  native.label = 'main';
+  native.emit.mockResolvedValue(undefined);
+  native.listen.mockResolvedValue(vi.fn());
   storage = { getItem: vi.fn().mockReturnValue(null), setItem: vi.fn() };
   vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('document', { documentElement: { style: { setProperty: vi.fn() } } });
   native.monitor.mockResolvedValue(monitor(1920, 1040));
   native.zoom.mockResolvedValue(undefined);
   native.moved.mockResolvedValue(vi.fn());
@@ -56,6 +64,29 @@ afterEach(() => {
 });
 
 describe('UI scale', () => {
+  it('keeps titlebar compensation at the last successfully applied zoom', async () => {
+    await module.useUiScaleStore.getState().setPreference(150, false);
+    expect(document.documentElement.style.setProperty).toHaveBeenLastCalledWith(
+      '--ui-scale',
+      '1.5'
+    );
+    native.zoom.mockRejectedValueOnce(new Error('zoom failed'));
+    await module.useUiScaleStore.getState().setPreference(80, false);
+    expect(document.documentElement.style.setProperty).toHaveBeenCalledTimes(1);
+    expect(module.useUiScaleStore.getState().scale).toBe(1.5);
+    await module.useUiScaleStore.getState().setPreference(100, false);
+    expect(document.documentElement.style.setProperty).toHaveBeenLastCalledWith('--ui-scale', '1');
+  });
+
+  it('keeps the voice island out of the interface scale', async () => {
+    native.monitor.mockResolvedValue(monitor(1366, 728));
+    await module.initializeUiScale();
+    await module.useUiScaleStore.getState().setPreference(90);
+    expect(native.zoom).toHaveBeenLastCalledWith(0.9);
+    expect(native.emit).not.toHaveBeenCalled();
+    expect(native.listen).not.toHaveBeenCalled();
+  });
+
   it.each([
     [1920, 1040, 1, 1],
     [1440, 860, 1, 0.9],

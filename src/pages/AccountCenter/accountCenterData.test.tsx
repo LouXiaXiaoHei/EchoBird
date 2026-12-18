@@ -1,9 +1,12 @@
-import React from 'react';
+import { AppManagerContext, type AppManagerContextType } from '../AppManager/context';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { describe, expect, it, vi } from 'vitest';
-import { AppManagerContext, type AppManagerContextType } from '../AppManager/context';
+import { AccountDirectoryContext } from '../../features/accounts/context';
 import { useNavigationStore } from '../../stores/navigationStore';
+import { usePluginsStore } from '../../test/accountPlugins';
+import { installedAccountPlugins } from '../../test/accountPlugins';
+import type { useClaudeCodeAccounts } from '../AppManager/useClaudeCodeAccounts';
 import { useAccountPrivacyStore } from '../../stores/accountPrivacyStore';
 import { useRewardClaimStore } from '../../stores/rewardClaimStore';
 import { AccountSectionRow } from '../AppManager/AccountSectionPrimitives';
@@ -71,6 +74,51 @@ const providers = (state: AppManagerContextType) =>
   accountCenterProviders(state, (key) => key, 'en');
 
 describe('Account Center display data', () => {
+  it.each([
+    'claudecode',
+    'claudedesktop',
+    'doubaowork',
+    'dola',
+    'workbuddy',
+    'workbuddyai',
+  ] as const)('%s adds an account through the built-in provider', (id) => {
+    const state = context();
+    state.detectedTools = [{ id, name: id, category: 'Desktop', installed: true }];
+    const entry = providers(state).find((provider) => provider.id === id)!;
+
+    entry.add();
+
+    expect(state.detectedTools).toHaveLength(1);
+  });
+
+  it.each([false, true])(
+    'shares one Cursor group when CLI is installed and editor installed=%s',
+    (editorInstalled) => {
+      const state = context();
+      state.detectedTools = [
+        {
+          id: 'cursorcli',
+          name: 'Cursor CLI',
+          category: 'CLI Code',
+          installed: true,
+          noModelConfig: true,
+        },
+        {
+          id: 'cursor',
+          name: 'Cursor',
+          category: 'Desktop',
+          installed: editorInstalled,
+          noModelConfig: true,
+        },
+      ];
+      const groups = providers(state).filter((entry) => entry.id === 'cursor');
+      expect(groups).toHaveLength(1);
+      expect(groups[0].installed).toBe(true);
+      expect(groups[0].icon).toBe('/icons/tools/cursor.svg');
+      expect(state.cursorAccounts.add).not.toHaveBeenCalled();
+      expect(state.cursorAccounts.refresh).not.toHaveBeenCalled();
+    }
+  );
   it('keeps overlapping Doubao windows separate from bonus credits and uses real plan names', () => {
     const state = context();
     const row: DoubaoAccount = {
@@ -145,9 +193,11 @@ describe('Account Center display data', () => {
       row.plan = 'Pro';
       row.remaining = 40;
       row.total = 100;
+      row.dailyReward = { status: 'unavailable', scene: null, nextClaimAt: null };
       entry = providers(state).find((p) => p.id === edition)!.accounts[0];
       expect(entry.plan).toBe('Pro');
       expect(entry.metrics[0]).toMatchObject({ value: '40', percent: 40 });
+      expect(entry.claim).toBeUndefined();
       expect(state.doubaoAccountGroups[edition].refresh).not.toHaveBeenCalled();
     }
   );
@@ -205,7 +255,7 @@ describe('Account Center display data', () => {
     expect(providers(state).find((p) => p.id === 'dumate')!.accounts[0].claim).toBeUndefined();
   });
   it.each([null, 0, 100])(
-    'colors exhausted DuMate credits red even when their capacity is %s',
+    'marks exhausted DuMate credits as critical even when their capacity is %s',
     (total) => {
       const state = context();
       const row: DuMateAccount = {
@@ -242,9 +292,9 @@ describe('Account Center display data', () => {
       let html = renderToStaticMarkup(
         <AccountCard provider={provider} account={provider.accounts[0]} />
       );
-      expect(html).toMatch(/class="[^"]*text-cyber-error[^"]*"[^>]*>0<\/span>/);
+      expect(html).toMatch(/class="[^"]*brand-quota-value is-critical[^"]*"[^>]*>0<\/span>/);
       expect(html).toContain('border-cyber-error/20');
-      expect(html).toMatch(/class="[^"]*text-green-500[^"]*"[^>]*>100<\/span>/);
+      expect(html).toMatch(/class="[^"]*brand-quota-value[^"]*"[^>]*>100<\/span>/);
       expect(html).toContain('border-green-500');
       expect(html.match(/role="progressbar"/g) ?? []).toHaveLength(total ? 1 : 0);
 
@@ -254,7 +304,7 @@ describe('Account Center display data', () => {
       html = renderToStaticMarkup(
         <AccountCard provider={provider} account={provider.accounts[0]} />
       );
-      expect(html).not.toContain('text-cyber-error');
+      expect(html).not.toContain('brand-quota-value is-critical');
       expect(html).not.toContain('border-cyber-error');
       expect(html).not.toContain('role="progressbar"');
       expect(state.dumateAccounts.refresh).not.toHaveBeenCalled();
@@ -433,7 +483,7 @@ describe('Account Center display data', () => {
       <AccountCard provider={provider} account={provider.accounts[0]} />
     );
     expect(html).not.toContain('border-green-500');
-    expect(html).toContain('text-cyber-error');
+    expect(html).toContain('brand-quota-value is-critical');
     expect(html).toContain('border-cyber-error/20');
     expect(html).not.toContain('aria-valuenow=');
     row.remaining = 2099.75;
@@ -565,7 +615,9 @@ describe('Account Center display data', () => {
     act(() => {
       sidebarRenderer = create(
         <AppManagerContext.Provider value={state}>
-          <OpenDesignAccountSection />
+          <AccountDirectoryContext.Provider value={state}>
+            <OpenDesignAccountSection />
+          </AccountDirectoryContext.Provider>
         </AppManagerContext.Provider>
       );
     });
@@ -596,7 +648,9 @@ describe('Account Center display data', () => {
     act(() => {
       sidebarRenderer = create(
         <AppManagerContext.Provider value={state}>
-          <OpenDesignAccountSection />
+          <AccountDirectoryContext.Provider value={state}>
+            <OpenDesignAccountSection />
+          </AccountDirectoryContext.Provider>
         </AppManagerContext.Provider>
       );
     });
@@ -628,15 +682,17 @@ describe('Account Center display data', () => {
       act(() => {
         renderer = create(
           <AppManagerContext.Provider value={state}>
-            <AccountCenterTitleActions />
-            <AccountCard provider={provider} account={account} />
-            <AccountSectionRow
-              email={account.identity}
-              selected={false}
-              plan={account.plan}
-              onSelect={vi.fn()}
-              onDelete={account.remove}
-            />
+            <AccountDirectoryContext.Provider value={state}>
+              <AccountCenterTitleActions />
+              <AccountCard provider={provider} account={account} />
+              <AccountSectionRow
+                email={account.identity}
+                selected={false}
+                plan={account.plan}
+                onSelect={vi.fn()}
+                onDelete={account.remove}
+              />
+            </AccountDirectoryContext.Provider>
           </AppManagerContext.Provider>
         );
       });
@@ -1316,7 +1372,9 @@ describe('Account Center display data', () => {
       act(() => {
         renderer = create(
           <AppManagerContext.Provider value={state}>
-            <AccountCenterTitleActions />
+            <AccountDirectoryContext.Provider value={state}>
+              <AccountCenterTitleActions />
+            </AccountDirectoryContext.Provider>
           </AppManagerContext.Provider>
         );
       });
@@ -1346,8 +1404,58 @@ describe('Account Center display data', () => {
     }
   });
 
-  it.each(['device claimed', 'no device claim', 'ignored response'] as const)(
-    'uses the actual TRAE claim result before a render snapshot updates (%s)',
+  it('warms up every subscribed account from the title bar and reports the ones that fail', async () => {
+    const state = context();
+    const group = state.claudeCodeAccounts as unknown as ReturnType<typeof useClaudeCodeAccounts>;
+    const max = { id: 'max', email: 'max@example.test', plan: 'Max', active: true };
+    const free = { id: 'free', email: 'free@example.test', plan: 'Free', active: false };
+    const pro = { id: 'pro', email: 'pro@example.test', plan: 'Pro', active: false };
+    group.accounts = [max, free, pro];
+    group.warmUp = vi.fn(async (account: { id: string }, onError?: (error: unknown) => void) => {
+      if (account.id === 'pro') onError?.(new Error('offline'));
+    }) as never;
+    state.detectedTools = [
+      { id: 'claudecode', name: 'Claude Code', category: 'CLI', installed: true },
+    ];
+    const { installed } = usePluginsStore.getState();
+    const { developerMode } = useNavigationStore.getState();
+    useNavigationStore.setState({ developerMode: true });
+    usePluginsStore.setState({ installed: installedAccountPlugins() });
+    useNavigationStore.getState().setActivePage('accounts');
+    let renderer: ReactTestRenderer | undefined;
+    try {
+      act(() => {
+        renderer = create(
+          <AppManagerContext.Provider value={state}>
+            <AccountDirectoryContext.Provider value={state}>
+              <AccountCenterTitleActions />
+            </AccountDirectoryContext.Provider>
+          </AppManagerContext.Provider>
+        );
+      });
+      const button = renderer!.root.findByProps({ 'aria-label': 'accountCenter.warmUpAll' });
+      expect(button.props.disabled).toBe(false);
+      await act(async () => {
+        await button.props.onClick();
+      });
+      // Free plans have no warm-up; the others are warmed in order.
+      expect(group.warmUp).toHaveBeenCalledTimes(2);
+      expect(group.warmUp).toHaveBeenNthCalledWith(1, max, expect.any(Function));
+      expect(group.warmUp).toHaveBeenNthCalledWith(2, pro, expect.any(Function));
+      expect(state.setApplyError).toHaveBeenLastCalledWith(
+        expect.stringContaining('accountCenter.batchWarmUpFailed')
+      );
+      expect(group.refresh).not.toHaveBeenCalled();
+    } finally {
+      act(() => renderer?.unmount());
+      useNavigationStore.getState().setActivePage('apps');
+      useNavigationStore.setState({ developerMode });
+      usePluginsStore.setState({ installed });
+    }
+  });
+
+  it.each(['claimed', 'device blocked', 'ignored response'] as const)(
+    'continues to the next TRAE account before the first result renders (%s)',
     async (result) => {
       const state = context();
       const first = {
@@ -1367,8 +1475,8 @@ describe('Account Center display data', () => {
           ? undefined
           : {
               ...first,
-              dailyClaimedAt: Date.now() / 1000,
-              deviceClaimedAt: result === 'device claimed' ? Date.now() / 1000 : undefined,
+              dailyClaimedAt: result === 'claimed' ? Date.now() / 1000 : undefined,
+              deviceClaimedAt: Date.now() / 1000,
             }
       );
       state.traeAccountGroups.traecn.claimDaily = claim;
@@ -1378,7 +1486,9 @@ describe('Account Center display data', () => {
         act(() => {
           renderer = create(
             <AppManagerContext.Provider value={state}>
-              <AccountCenterTitleActions />
+              <AccountDirectoryContext.Provider value={state}>
+                <AccountCenterTitleActions />
+              </AccountDirectoryContext.Provider>
             </AppManagerContext.Provider>
           );
         });
@@ -1388,10 +1498,9 @@ describe('Account Center display data', () => {
             .findByProps({ 'aria-label': 'accountCenter.claimAll' })
             .props.onClick();
         });
-        expect(claim).toHaveBeenCalledTimes(result === 'device claimed' ? 1 : 2);
+        expect(claim).toHaveBeenCalledTimes(2);
         expect(claim).toHaveBeenNthCalledWith(1, first, expect.any(Function));
-        if (result !== 'device claimed')
-          expect(claim).toHaveBeenNthCalledWith(2, second, expect.any(Function));
+        expect(claim).toHaveBeenNthCalledWith(2, second, expect.any(Function));
         expect(state.traeAccountGroups.traecn.accounts).toEqual([first, second]);
         expect(state.traeAccountGroups.traecn.refresh).not.toHaveBeenCalled();
       } finally {
@@ -1514,16 +1623,29 @@ describe('Account Center display data', () => {
       accounts: [],
     });
   });
-  it('uses the shared browser waiting label for Claude desktop', () => {
+  it('labels Claude desktop as account snapshots instead of browser sign-in', () => {
     const state = context();
     state.claudeDesktopAccounts.busy = true;
+    const groups = providers(state);
+    expect(groups.find((provider) => provider.id === 'claudedesktop')).toMatchObject({
+      addLabel: 'agent.accountSnapshot',
+      waitingLabel: 'agent.accountSnapshotSaving',
+      busy: true,
+    });
     expect(
-      providers(state).find((provider) => provider.id === 'claudedesktop')?.waitingLabel
-    ).toBeUndefined();
+      groups
+        .filter((provider) => provider.id !== 'claudedesktop')
+        .every((provider) => provider.addLabel === undefined)
+    ).toBe(true);
   });
   it('keeps Manus on shared browser waiting even if an older backend reports native progress', () => {
     const state = context();
-    expect(providers(state).every((provider) => provider.waitingLabel === undefined)).toBe(true);
+    const signIn = (provider: { id: string }) => provider.id !== 'claudedesktop';
+    expect(
+      providers(state)
+        .filter(signIn)
+        .every((provider) => provider.waitingLabel === undefined)
+    ).toBe(true);
     state.manusAccounts.awaitingClientExit = true;
     state.manusAccounts.busy = true;
     state.manusAccounts.remainingSeconds = 30;
@@ -1535,7 +1657,7 @@ describe('Account Center display data', () => {
     });
     expect(
       groups
-        .filter((provider) => provider.id !== 'manus')
+        .filter((provider) => provider.id !== 'manus' && signIn(provider))
         .every((provider) => provider.waitingLabel === undefined)
     ).toBe(true);
   });
@@ -2078,7 +2200,7 @@ describe('Account Center display data', () => {
     expect(html).not.toContain('accountCenter.reset');
   });
 
-  it('disables CN gifts on a device-used day without displaying another account as claimed', () => {
+  it('keeps another CN gift available when only the first account has a device result', () => {
     const state = context();
     state.detectedTools = [{ id: 'traecn', name: 'TRAE CN', category: 'Desktop', installed: true }];
     state.traeAccountGroups.traecn.accounts = [
@@ -2102,7 +2224,6 @@ describe('Account Center display data', () => {
       },
     ];
     const provider = providers(state).find((p) => p.id === 'traecn')!;
-    expect(provider.accounts.map((account) => account.claimDisabled)).toEqual([true, true]);
     const first = renderToStaticMarkup(
       <AccountCard provider={provider} account={provider.accounts[0]} />
     );
@@ -2111,7 +2232,8 @@ describe('Account Center display data', () => {
     );
     expect(first).toContain('agent.dailyCreditsClaimed First');
     expect(first).toContain('lucide-check');
-    expect(second).toMatch(/aria-label="agent.claimDailyCredits Second" disabled=""/);
+    expect(second).toContain('aria-label="agent.claimDailyCredits Second"');
+    expect(second).not.toContain('aria-label="agent.claimDailyCredits Second" disabled=""');
     expect(second).toContain('lucide-gift');
     expect(second).not.toContain('agent.dailyCreditsClaimed');
   });
@@ -2164,6 +2286,57 @@ describe('Account Center display data', () => {
         { label: '5h', value: '0%', percent: 0, resetAt: 123 },
         { label: '7d', value: '—', percent: undefined, resetAt: undefined },
       ]);
+    }
+  );
+
+  it.each(['claudecode', 'claudedesktop'])(
+    'offers built-in %s warm-up for subscribed accounts',
+    async (id) => {
+      const state = context();
+      const group = (id === 'claudecode'
+        ? state.claudeCodeAccounts
+        : state.claudeDesktopAccounts) as unknown as ReturnType<typeof useClaudeCodeAccounts>;
+      group.warmUp = vi.fn().mockResolvedValue(undefined);
+      const row = { id: 'idle', email: 'idle@example.test', plan: 'Max', active: false };
+      group.accounts = [row];
+      const account = () => providers(state).find((p) => p.id === id)!.accounts[0];
+      const { installed } = usePluginsStore.getState();
+      const { developerMode } = useNavigationStore.getState();
+      useNavigationStore.setState({ developerMode: true });
+      usePluginsStore.setState({ installed: installedAccountPlugins() });
+      expect(account().warmUp).toBeDefined();
+      usePluginsStore.setState({
+        installed: installedAccountPlugins().map((plugin) => ({
+          ...plugin,
+          manifest: {
+            ...plugin.manifest,
+            echobird: {
+              ...plugin.manifest.echobird,
+              contributes: {
+                ...plugin.manifest.echobird.contributes,
+                providers: plugin.manifest.echobird.contributes.providers?.map((provider) => ({
+                  ...provider,
+                  operations: [...(provider.operations ?? []), 'account.warmup'],
+                })),
+              },
+            },
+          },
+        })),
+      });
+      try {
+        const onError = vi.fn();
+        await account().warmUp!(onError);
+        expect(group.warmUp).toHaveBeenCalledWith(row, onError);
+        const provider = providers(state).find((p) => p.id === id)!;
+        expect(
+          renderToStaticMarkup(<AccountCard provider={provider} account={account()} />)
+        ).toContain('aria-label="agent.warmUpAccount idle@example.test"');
+        group.accounts = [{ ...row, plan: 'Free' }];
+        expect(account().warmUp).toBeUndefined();
+      } finally {
+        usePluginsStore.setState({ installed });
+        useNavigationStore.setState({ developerMode });
+      }
     }
   );
 

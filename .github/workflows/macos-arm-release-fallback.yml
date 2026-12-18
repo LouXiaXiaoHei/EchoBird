@@ -1,0 +1,114 @@
+name: macOS ARM Release Fallback
+
+# Use an Intel Mac when hosted Apple Silicon runners cannot acquire capacity.
+# Build the existing release tag; never replace its source or publish the draft.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing draft release tag (for example v6.1.9)'
+        required: true
+        type: string
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - name: Validate tag and resolve existing draft
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          ID=$(gh api --paginate "repos/${REPO}/releases" \
+            --jq ".[] | select(.tag_name == \"${TAG}\" and .draft == true) | .id")
+          test -n "$ID"
+          echo "release_id=$ID" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag }}
+
+      # AppKit chooses traffic-light metrics from the linked SDK. SDK 15
+      # produces smaller buttons centered at y=24 with our inset; SDK 26+
+      # matches Coffee CLI and the 40px frontend titlebar (center y=20).
+      - name: Require modern macOS SDK for native window controls
+        run: |
+          set -euo pipefail
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          if [[ "${SDK_VERSION%%.*}" -lt 26 ]]; then
+            echo "::error::macOS SDK 26+ is required for correctly sized and aligned native window buttons (found $SDK_VERSION)."
+            exit 1
+          fi
+          echo "Building with macOS SDK $SDK_VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust 1.93
+        uses: dtolnay/rust-toolchain@1.93
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: macos-arm-fallback
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Verify Antigravity OAuth build credentials
+        env:
+          ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_ID }}
+          ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
+        run: test -n "$ANTIGRAVITY_OAUTH_CLIENT_ID" && test -n "$ANTIGRAVITY_OAUTH_CLIENT_SECRET"
+
+      - name: Read the pinned Tauri CLI
+        id: tauri-cli
+        run: echo "script=$(node -p "require('./package.json').scripts.tauri")" >> "$GITHUB_OUTPUT"
+
+      - name: Build ARM app and upload to existing draft
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANTIGRAVITY_OAUTH_CLIENT_ID: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_ID }}
+          ANTIGRAVITY_OAUTH_CLIENT_SECRET: ${{ secrets.ANTIGRAVITY_OAUTH_CLIENT_SECRET }}
+        with:
+          releaseId: ${{ steps.draft.outputs.release_id }}
+          tauriScript: ${{ steps.tauri-cli.outputs.script }}
+          args: '--target aarch64-apple-darwin --bundles dmg'
+
+      - name: Verify ARM package upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          NAME="EchoBird_$(node -p "require('./package.json').version")_aarch64.dmg"
+          URL="$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name == \"$NAME\") | .browser_download_url")"
+          test -n "$URL"
+          TMP="$(mktemp -d)"
+          curl --fail --location --output "$TMP/EchoBird.dmg" "$URL"
+          hdiutil attach -readonly -nobrowse -mountpoint "$TMP/mount" "$TMP/EchoBird.dmg"
+          trap 'hdiutil detach "$TMP/mount" >/dev/null 2>&1 || true; rm -rf "$TMP"' EXIT
+          APP="$TMP/mount/EchoBird.app"
+          test "$(/usr/bin/lipo -archs "$APP/Contents/MacOS/echobird")" = arm64
+          SDK_VERSION="$(xcrun vtool -show-build "$APP/Contents/MacOS/echobird" | awk '$1 == "sdk" { print $2; exit }')"
+          test -n "$SDK_VERSION"
+          test "${SDK_VERSION%%.*}" -ge 26

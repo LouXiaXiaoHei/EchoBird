@@ -10,6 +10,28 @@ use std::{fs, path::Path, path::PathBuf};
 
 static CONFIG_MUTATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn lock_and_recover_selection(
+    settings_path: &Path,
+    relay_path: &Path,
+) -> Result<native_account_files::DirectoryLock, String> {
+    let lock = native_account_files::DirectoryLock::acquire(relay_path)?;
+    native_account_files::recover_file_mutations(
+        &relay_path.with_extension("pending.json"),
+        &[settings_path, relay_path],
+    )?;
+    Ok(lock)
+}
+
+pub(crate) fn recover_interrupted_selection() -> Result<(), String> {
+    let relay = echobird_dir().join("claudecode.json");
+    if !native_account_files::has_file_mutations(&relay.with_extension("pending.json"))? {
+        return Ok(());
+    }
+    let settings = config_dir()?.join("settings.json");
+    let _lock = lock_and_recover_selection(&settings, &relay)?;
+    Ok(())
+}
+
 pub(super) fn normalize_model_info_for_tool(tool_id: &str, mut model_info: ModelInfo) -> ModelInfo {
     if tool_id == "claudecode" && model_info.protocol.as_deref() == Some("anthropic") {
         if let Some(ref mut base_url) = model_info.base_url {
@@ -214,6 +236,10 @@ struct ManagedSettings {
     applied_env: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     web_search: Option<WebSearchPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_model_picker: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_model_picker: Option<Value>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     relay: Map<String, Value>,
 }
@@ -315,7 +341,7 @@ fn claudecode_env_model_id(real_id: &str, var: &str, one_m: bool) -> String {
 /// Connect Claude Code directly to the selected Anthropic endpoint, preserving
 /// saved model identity and original settings for configuration reads/restore.
 pub(super) fn apply_claudecode(model_info: &ModelInfo) -> ApplyResult {
-    let config_dir = match crate::services::claude_code_accounts::config_dir() {
+    let config_dir = match config_dir() {
         Ok(dir) => dir,
         Err(message) => {
             return ApplyResult {
@@ -408,6 +434,10 @@ fn apply_claudecode_with_environment(
         .unwrap_or("")
         .to_string();
 
+    let _selection_lock = match lock_and_recover_selection(settings_path, relay_path) {
+        Ok(lock) => lock,
+        Err(message) => return config_error(message),
+    };
     let (previous_raw, mut config) = match read_object(settings_path) {
         Ok(value) => value,
         Err(message) => return config_error(message),
@@ -464,6 +494,8 @@ fn apply_claudecode_with_environment(
             original_env: managed_env(&original_env),
             applied_env: managed_env(env),
             web_search: None,
+            original_model_picker: None,
+            applied_model_picker: None,
             relay: if legacy_relay {
                 relay_fields(&previous_relay)
             } else {
@@ -539,15 +571,53 @@ fn apply_claudecode_with_environment(
         "ANTHROPIC_AUTH_TOKEN".to_string(),
         serde_json::Value::String(api_key.clone()),
     );
+    let switch_models = match super::switching::models(model_info) {
+        Ok(models) => models,
+        Err(message) => return config_error(message),
+    };
     let one_m = model_info.one_m_context.unwrap_or(false);
+    let default_one_m = one_m
+        && (switch_models.is_empty()
+            || switch_models
+                .iter()
+                .any(|model| model.id == real_model_id && model.supports_claude_1m()));
     for var in CLAUDECODE_MODEL_VARS {
         env.insert(
             var.to_string(),
-            serde_json::Value::String(claudecode_env_model_id(&real_model_id, var, one_m)),
+            serde_json::Value::String(claudecode_env_model_id(&real_model_id, var, default_one_m)),
         );
     }
 
     saved.applied_env = managed_env(env);
+    if !switch_models.is_empty() {
+        if saved.applied_model_picker.is_none()
+            || config.get("modelPicker") != saved.applied_model_picker.as_ref()
+        {
+            saved.original_model_picker = config.get("modelPicker").cloned();
+        }
+        let options: Vec<_> = switch_models
+            .into_iter()
+            .map(|model| {
+                serde_json::json!({
+                    "model": claudecode_env_model_id(&model.id, "ANTHROPIC_MODEL", one_m && model.supports_claude_1m()),
+                    "label": model.name,
+                    "description": "EchoBird"
+                })
+            })
+            .collect();
+        let picker = serde_json::json!({"options":options});
+        config["modelPicker"] = picker.clone();
+        saved.applied_model_picker = Some(picker);
+    } else if let Some(applied) = saved.applied_model_picker.take() {
+        if config.get("modelPicker") == Some(&applied) {
+            match saved.original_model_picker.take() {
+                Some(original) => config["modelPicker"] = original,
+                None => {
+                    config.as_object_mut().unwrap().remove("modelPicker");
+                }
+            }
+        }
+    }
     if let Some(enabled) = model_info.web_search {
         saved.web_search =
             match WebSearchPolicy::apply(&mut config, enabled, saved.web_search.take()) {
@@ -570,7 +640,10 @@ fn apply_claudecode_with_environment(
         "otherSettings": profiles,
     });
     let result = (|| {
-        let mut transaction = native_account_files::Transaction::new();
+        let mut transaction = native_account_files::Transaction::recoverable(
+            &relay_path.with_extension("pending.json"),
+            &[settings_path, relay_path],
+        )?;
         if native_account_files::read_optional(relay_path)? != previous_relay_raw {
             return Err("Claude Code's model configuration changed. Try again.".into());
         }
@@ -581,8 +654,7 @@ fn apply_claudecode_with_environment(
             return Err("Claude Code's settings changed. Try again.".into());
         }
         transaction.replace_private_file(settings_path, &native_account_files::json(&config)?)?;
-        transaction.commit();
-        Ok::<_, String>(())
+        transaction.commit_files()
     })();
     if let Err(error) = result {
         return config_error(format!(
@@ -599,10 +671,50 @@ fn apply_claudecode_with_environment(
 }
 
 pub(super) fn read_claudecode() -> Option<ModelInfo> {
-    let settings_path = crate::services::claude_code_accounts::config_dir()
-        .ok()?
-        .join("settings.json");
+    let settings_path = config_dir().ok()?.join("settings.json");
     read_claudecode_at(&settings_path, &echobird_dir().join("claudecode.json"))
+}
+
+pub(super) fn read_for_import() -> Option<ModelInfo> {
+    let settings = config_dir().ok()?.join("settings.json");
+    read_model_for_import(&settings, &echobird_dir().join("claudecode.json"))
+}
+
+fn read_model_for_import(settings: &Path, relay: &Path) -> Option<ModelInfo> {
+    let (_, config) = read_object(settings).ok()?;
+    let env = config.get("env")?.as_object()?;
+    // A managed local gateway can be resolved to the actual upstream.
+    if uses_local_bridge(env) {
+        return read_claudecode_at(settings, relay);
+    }
+    let base = env
+        .get("ANTHROPIC_BASE_URL")?
+        .as_str()?
+        .trim()
+        .trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let model = env
+        .get("ANTHROPIC_MODEL")
+        .and_then(Value::as_str)
+        .or_else(|| config.get("model").and_then(Value::as_str))
+        .map(|model| model.strip_suffix("[1m]").unwrap_or(model));
+    let key = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        .into_iter()
+        .filter_map(|name| env.get(name).and_then(Value::as_str))
+        .find(|key| !key.trim().is_empty());
+    Some(ModelInfo {
+        name: None,
+        model: model.map(str::to_owned),
+        base_url: None,
+        api_key: key.map(str::to_owned),
+        anthropic_url: Some(base.to_owned()),
+        protocol: Some("anthropic".into()),
+        display_model: None,
+        relay_mode: None,
+        web_search: None,
+        image_input: None,
+        one_m_context: None,
+    })
 }
 
 fn read_claudecode_at(settings_path: &Path, relay_path: &Path) -> Option<ModelInfo> {
@@ -675,7 +787,7 @@ fn read_claudecode_at(settings_path: &Path, relay_path: &Path) -> Option<ModelIn
 /// keeps in settings.json — deleting it wholesale would wipe their Claude Code
 /// setup, not just our model config.
 pub(super) fn restore_claudecode_to_official() -> ApplyResult {
-    let config_dir = match crate::services::claude_code_accounts::config_dir() {
+    let config_dir = match config_dir() {
         Ok(dir) => dir,
         Err(message) => {
             return ApplyResult {
@@ -699,6 +811,7 @@ fn restore_claudecode_at(
         Err(_) => return config_error("Claude Code's previous configuration update was interrupted. Restart EchoBird before trying again."),
     };
     let result = (|| {
+        let _selection_lock = lock_and_recover_selection(settings_path, relay_path)?;
         let (relay_raw, relay) = read_object(relay_path)?;
         let Some(relay_raw) = relay_raw else {
             let (_, config) = read_object(settings_path)?;
@@ -750,6 +863,18 @@ fn restore_claudecode_at(
         if let Some(policy) = saved.as_ref().and_then(|saved| saved.web_search.as_ref()) {
             policy.restore(&mut config);
         }
+        if let Some(saved) = &saved {
+            if saved.applied_model_picker.is_some()
+                && config.get("modelPicker") == saved.applied_model_picker.as_ref()
+            {
+                match &saved.original_model_picker {
+                    Some(original) => config["modelPicker"] = original.clone(),
+                    None => {
+                        config.as_object_mut().unwrap().remove("modelPicker");
+                    }
+                }
+            }
+        }
         let next_settings = if settings_raw.is_none()
             || (saved.as_ref().is_some_and(|saved| !saved.settings_existed)
                 && config.as_object().unwrap().is_empty())
@@ -774,22 +899,23 @@ fn restore_claudecode_at(
         {
             return Err("Claude Code's configuration changed. Try again.".into());
         }
+        let mut transaction = native_account_files::Transaction::recoverable(
+            &relay_path.with_extension("pending.json"),
+            &[settings_path, relay_path],
+        )?;
         if settings_raw != next_settings {
-            replace_config(settings_path, next_settings.as_deref())?;
+            replace_config(&mut transaction, settings_path, next_settings.as_deref())?;
         }
         #[cfg(test)]
         regression_tests::after_mutation_stage();
-        if let Err(error) = replace_config(relay_path, next_relay.as_deref()) {
-            if settings_raw != next_settings {
-                replace_config(settings_path, settings_raw.as_deref()).map_err(|rollback| {
-                    format!("Cannot restore Claude Code's model configuration: {error}. Settings rollback failed: {rollback}")
-                })?;
-            }
-            return Err(format!(
-                "Cannot restore Claude Code's model configuration: {error}"
-            ));
+        if native_account_files::read_optional(relay_path)?.as_deref() != Some(relay_raw.as_slice())
+        {
+            return Err("Claude Code's model configuration changed. Try again.".into());
         }
-        Ok::<_, String>(())
+        replace_config(&mut transaction, relay_path, next_relay.as_deref()).map_err(|error| {
+            format!("Cannot restore Claude Code's model configuration: {error}")
+        })?;
+        transaction.commit_files()
     })();
     if let Err(message) = result {
         return config_error(message);
@@ -802,10 +928,14 @@ fn restore_claudecode_at(
     }
 }
 
-fn replace_config(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
+fn replace_config(
+    transaction: &mut native_account_files::Transaction,
+    path: &Path,
+    bytes: Option<&[u8]>,
+) -> Result<(), String> {
     match bytes {
-        Some(bytes) => native_account_files::write_private_file(path, bytes),
-        None => fs::remove_file(path).map_err(|error| error.to_string()),
+        Some(bytes) => transaction.replace_private_file(path, bytes),
+        None => transaction.remove_private_file(path),
     }
 }
 
@@ -870,6 +1000,24 @@ mod regression_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_manually_configured_model_without_an_echobird_relay() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("settings.json");
+        let relay = root.path().join("claudecode.json");
+        let original = br#"{"env":{"ANTHROPIC_BASE_URL":"https://relay.example/v1/","ANTHROPIC_API_KEY":"fixture","ANTHROPIC_MODEL":"vendor/model[1m]"}}"#;
+        fs::write(&settings, original).unwrap();
+        let model = read_model_for_import(&settings, &relay).unwrap();
+        assert_eq!(model.model.as_deref(), Some("vendor/model"));
+        assert_eq!(
+            model.anthropic_url.as_deref(),
+            Some("https://relay.example")
+        );
+        assert_eq!(model.api_key.as_deref(), Some("fixture"));
+        assert_eq!(fs::read(&settings).unwrap(), original);
+        assert!(!relay.exists());
+    }
 
     #[test]
     fn applies_and_restores_within_the_selected_config_directory() {
@@ -1222,4 +1370,57 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    #[test]
+    fn smart_picker_roundtrips_original_settings_and_preserves_manual_edits() {
+        crate::services::smart_router::catalog::with_test_models(|| {
+            let root = super::super::switching::TestDir::new();
+            let settings = root.path().join("settings.json");
+            let relay = root.path().join("relay.json");
+            let original = serde_json::json!({"modelPicker":{"options":[{"model":"personal","label":"Keep"}]},"custom":true});
+            write_json_file(&settings, &original).unwrap();
+            let mut info = super::super::switching::test_info();
+            info.one_m_context = Some(true);
+            for _ in 0..2 {
+                let result = apply_claudecode_at(&info, &settings, &relay);
+                assert!(result.success, "{}", result.message);
+                let value = read_json_file(&settings).unwrap();
+                assert_eq!(value["modelPicker"]["options"].as_array().unwrap().len(), 3);
+                assert_eq!(value["env"]["ANTHROPIC_MODEL"], "auto");
+                assert_eq!(value["modelPicker"]["options"][0]["model"], "auto");
+                assert!(value["modelPicker"]["options"][1]["model"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("[1m]"));
+                assert!(!value["modelPicker"]["options"][2]["model"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("[1m]"));
+            }
+            assert!(restore_claudecode_at(&settings, &relay).success);
+            assert_eq!(read_json_file(&settings).unwrap(), original);
+            assert!(apply_claudecode_at(&info, &settings, &relay).success);
+            let manual = serde_json::json!({"modelPicker":{"options":[]},"custom":true});
+            let mut value = read_json_file(&settings).unwrap();
+            value["modelPicker"] = manual["modelPicker"].clone();
+            write_json_file(&settings, &value).unwrap();
+            assert!(restore_claudecode_at(&settings, &relay).success);
+            assert_eq!(read_json_file(&settings).unwrap(), manual);
+        });
+    }
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    if let Ok(value) = std::env::var("CLAUDE_CONFIG_DIR") {
+        if !value.trim().is_empty() {
+            return Ok(PathBuf::from(value.trim().trim_matches('"')));
+        }
+    }
+    Ok(dirs::home_dir()
+        .ok_or("Cannot find the home directory")?
+        .join(".claude"))
 }

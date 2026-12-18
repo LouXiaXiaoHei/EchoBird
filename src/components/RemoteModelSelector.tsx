@@ -1,13 +1,15 @@
+import { SmartRouterIcon } from './SmartRouterIcon';
 // RemoteModelSelector — Minimal model dropdown for Mother Agent
 // Text + arrow, no background/border, hover shows soft bg, dropdown opens upward
 import React, { useState, useRef, useEffect, useLayoutEffect } from 'react';
-import { ChevronDown, Loader2, Check, Waypoints } from 'lucide-react';
+import { ChevronDown, Loader2, Check } from 'lucide-react';
 
 export interface ModelOption {
   id: string;
   name: string;
   icon?: string | null; // icon path from getModelIcon()
   iconKind?: 'router';
+  routerIcon?: string;
 }
 
 /** A non-model option appended below the models list (after a divider).
@@ -32,6 +34,8 @@ interface RemoteModelSelectorProps {
    *  extras don't fire onSelect but still appear in the menu so the user
    *  knows the option exists and what it'd take to enable it. */
   extras?: ExtraOption[];
+  /** Keep existing consumers unchanged; the assistant can choose a text-only list. */
+  showMenuIcons?: boolean;
 }
 
 export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
@@ -41,6 +45,7 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
   onSelect,
   placeholder = 'Select model',
   extras,
+  showMenuIcons = true,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [menuBounds, setMenuBounds] = useState({ maxWidth: 200, maxHeight: 480 });
@@ -93,17 +98,19 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
     models.find((m) => m.id === currentModelId) || extras?.find((e) => e.id === currentModelId);
   const displayText = currentModel?.name || placeholder;
 
-  // Tailwind JIT-friendly static class strings (Mother Agent secondary accent)
+  // Shared composer controls use the same quiet hover surface.
   const triggerClass =
-    'flex h-8 max-w-full items-center gap-1.5 px-2 py-1 text-xs font-mono text-cyber-text transition-colors rounded hover:bg-cyber-elevated disabled:cursor-default';
+    'composer-tool-trigger flex h-8 max-w-full items-center gap-1.5 px-2 py-1 text-xs font-sans transition-colors';
   const spinClass = 'animate-spin text-cyber-text/70';
-  const selectedItemClass = 'text-cyber-text bg-cyber-text/10';
-  const unselectedItemClass = 'text-cyber-text hover:bg-cyber-text/10 hover:text-cyber-text';
   const checkClass = 'flex-shrink-0 ml-1 text-cyber-text';
 
   const renderIcon = (option: ModelOption, sizeClass: string, iconSize: number) => {
     if (option.iconKind === 'router') {
-      return <Waypoints size={iconSize} className="flex-shrink-0 text-cyber-accent" />;
+      return (
+        <span className="flex-shrink-0 text-cyber-accent">
+          <SmartRouterIcon name={option.routerIcon} size={iconSize} />
+        </span>
+      );
     }
     if (!option.icon) return null;
     return (
@@ -125,6 +132,7 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
         type="button"
         onClick={() => !loading && setIsOpen(!isOpen)}
         disabled={loading}
+        data-open={isOpen || undefined}
         className={triggerClass}
       >
         {loading ? (
@@ -134,8 +142,8 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
             {currentModel && renderIcon(currentModel, 'w-3.5 h-3.5', 14)}
             <span className="truncate max-w-[140px]">{displayText}</span>
             <ChevronDown
-              size={11}
-              className={`flex-shrink-0 opacity-60 transition-transform ${isOpen ? 'rotate-180' : ''}`}
+              size={12}
+              className={`h-3 w-3 flex-shrink-0 opacity-60 ${isOpen ? 'rotate-180' : ''}`}
             />
           </>
         )}
@@ -149,8 +157,7 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
             maxWidth: menuBounds.maxWidth,
             maxHeight: menuBounds.maxHeight,
           }}
-          className="absolute bottom-full mb-1 right-0 w-max overflow-y-auto
-                    bg-cyber-elevated rounded-lg shadow-2xl
+          className="app-tooltip selection-popover model-selection-menu absolute bottom-full mb-1 right-0 w-max overflow-y-auto p-1.5
                     animate-in fade-in slide-in-from-bottom-2 duration-150
                     z-50"
         >
@@ -163,16 +170,16 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
                 }
                 setIsOpen(false);
               }}
-              className={`flex items-center gap-2 px-3 py-2 cursor-pointer text-xs font-mono transition-colors
-                                ${model.id === currentModelId ? selectedItemClass : unselectedItemClass}`}
+              data-selected={model.id === currentModelId || undefined}
+              className="selection-menu-row flex items-center gap-2 px-3 py-2 text-xs font-sans transition-colors"
             >
-              {renderIcon(model, 'w-4 h-4', 16)}
+              {showMenuIcons && renderIcon(model, 'w-4 h-4', 16)}
               <span className="min-w-0 flex-1 whitespace-normal break-words">{model.name}</span>
               {model.id === currentModelId && <Check size={12} className={checkClass} />}
             </div>
           ))}
           {models.length === 0 && (!extras || extras.length === 0) && (
-            <div className="px-3 py-2 text-xs text-cyber-text-secondary font-mono">
+            <div className="px-3 py-2 text-xs text-cyber-text-secondary font-sans">
               No models configured
             </div>
           )}
@@ -187,15 +194,14 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
           )}
           {extras?.map((extra) => {
             const isCurrent = extra.id === currentModelId;
-            const rowBase = 'flex items-center gap-2 px-3 py-2 text-xs font-mono transition-colors';
-            const rowState = extra.disabled
-              ? 'text-cyber-text-muted opacity-50 cursor-not-allowed'
-              : isCurrent
-                ? `cursor-pointer ${selectedItemClass}`
-                : `cursor-pointer ${unselectedItemClass}`;
+            const rowBase =
+              'selection-menu-row flex items-center gap-2 px-3 py-2 text-xs font-sans transition-colors';
+            const rowState = extra.disabled ? 'opacity-50' : '';
             return (
               <div
                 key={extra.id}
+                aria-disabled={extra.disabled || undefined}
+                data-selected={isCurrent || undefined}
                 onClick={() => {
                   if (extra.disabled || isCurrent) return;
                   onSelect(extra.id);
@@ -203,7 +209,7 @@ export const RemoteModelSelector: React.FC<RemoteModelSelectorProps> = ({
                 }}
                 className={`${rowBase} ${rowState}`}
               >
-                {renderIcon(extra, 'w-4 h-4', 16)}
+                {showMenuIcons && renderIcon(extra, 'w-4 h-4', 16)}
                 <span className="min-w-0 flex-1 whitespace-normal break-words">{extra.name}</span>
                 {extra.disabled && extra.disabledLabel && (
                   <span className="flex-shrink-0 text-[10px] text-cyber-text-muted">

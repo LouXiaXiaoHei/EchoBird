@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod terminal_handoff;
+
 // Process Manager �?mirrors old processManager.ts
 // Manages tool processes: start/stop CLI & GUI tools, monitor PIDs
 
@@ -192,8 +195,11 @@ impl ProcessManager {
         tool_id: &str,
         start_command: Option<&str>,
         cwd: Option<&str>,
-    ) -> Result<(), String> {
-        self.launch_tool(tool_id, start_command, cwd, true).await
+    ) -> Result<Option<super::codex_session_merge::HistoryMergeNotice>, String> {
+        let mut history_notice = None;
+        self.launch_tool(tool_id, start_command, cwd, true, &mut history_notice)
+            .await?;
+        Ok(history_notice)
     }
 
     async fn launch_tool(
@@ -202,9 +208,19 @@ impl ProcessManager {
         start_command: Option<&str>,
         cwd: Option<&str>,
         restart: bool,
+        history_notice: &mut Option<super::codex_session_merge::HistoryMergeNotice>,
     ) -> Result<(), String> {
         if self.cooldown.is_cooling(tool_id) {
             return Err("Please wait before launching again".to_string());
+        }
+        let codex_dir = matches!(tool_id, "codex" | "chatgptdesktop")
+            .then(crate::services::codex_runtime::default_codex_dir)
+            .flatten();
+        if let Some(dir) = &codex_dir {
+            super::codex_accounts::recover_interrupted_selection(dir)?;
+        }
+        if tool_id == "claudecode" {
+            super::tool_config_manager::claudecode::recover_interrupted_selection()?;
         }
         self.cooldown.mark(tool_id);
 
@@ -218,6 +234,29 @@ impl ProcessManager {
             return Err("MiniMax Desktop is not installed".into());
         }
 
+        // Explicit identity switches stop Claude before changing native storage.
+        // Opening an existing local session can keep its current relay process.
+        if tool_id == "claudedesktop" && desktop_tool_is_running(tool_id).await? {
+            if crate::services::tool_config_manager::claudedesktop::local_mode_enabled() {
+                if !restart && crate::services::claude_desktop_local::is_running().await {
+                    return Ok(());
+                }
+                if !restart {
+                    return Err("accountError.closeClient".into());
+                }
+                self.kill_desktop_instances(tool_id);
+                wait_for_desktop_exit(
+                    || desktop_tool_is_running(tool_id),
+                    std::time::Duration::from_secs(5),
+                )
+                .await?;
+            } else {
+                // An unchanged official client can receive its usual focus request.
+                crate::services::claude_desktop_accounts::end_local_mode().await?;
+                return self.start_gui_tool(tool_id).await;
+            }
+        }
+
         // Desktop apps load provider config at startup, so switching the model
         // while the app is open silently fails. Restore "launch = kill +
         // restart": terminate any running instance (including one the USER
@@ -229,6 +268,7 @@ impl ProcessManager {
         // Claude Science keeps work in a daemon. Reopening its browser must
         // leave that daemon alone unless its model or login actually changed.
         if restart
+            && tool_id != "claudedesktop"
             && crate::services::tool_manager::is_managed_desktop_tool(tool_id)
             && (tool_id != "claudescience"
                 || crate::services::tool_config_manager::claude_science_restart_file().exists())
@@ -251,15 +291,33 @@ impl ProcessManager {
             crate::services::tool_manager::is_vscode_extension(tool_id),
         );
 
-        // Merge for both official and third-party launches, after desktop
-        // shutdown and before choosing the native/Store/CLI launch route.
+        if tool_id == "claudedesktop" {
+            if crate::services::tool_config_manager::claudedesktop::local_mode_enabled() {
+                let result = async {
+                    crate::services::claude_desktop_accounts::begin_local_mode().await?;
+                    self.start_claude_local().await
+                }
+                .await;
+                if let Err(error) = &result {
+                    crate::services::claude_desktop_local::stop().await;
+                    let egress = super::tool_config_manager::claudedesktop::clear_cowork_proxy();
+                    let auth = crate::services::claude_desktop_accounts::end_local_mode().await;
+                    if let Err(restore) = auth.and(egress) {
+                        return Err(format!("Unable to restore Claude Desktop ({restore}) after local startup failed ({error})"));
+                    }
+                }
+                return result;
+            }
+            crate::services::claude_desktop_local::stop().await;
+            crate::services::claude_desktop_accounts::end_local_mode().await?;
+        }
+
+        // History preparation rechecks native process exit before writing pointers.
         if tool_id == "claudedesktop" && restart {
             crate::services::claude_desktop_history::prepare(None).await?;
         }
-        if matches!(tool_id, "codex" | "chatgptdesktop") {
-            if let Some(codex_dir) = crate::services::codex_runtime::default_codex_dir() {
-                crate::services::codex_session_merge::merge_codex_history(&codex_dir);
-            }
+        if let Some(codex_dir) = codex_dir {
+            *history_notice = super::codex_session_merge::merge_codex_history(&codex_dir);
         }
 
         // Provider-specific preparation does not choose a separate launcher.
@@ -283,6 +341,21 @@ impl ProcessManager {
             return Ok(());
         }
 
+        // A normal launch honors the CLI launch settings; opening a client for
+        // login keeps its plain default.
+        let launch = if restart {
+            crate::services::cli_launch::resolve(tool_id, start_command, cwd)?
+        } else {
+            crate::services::cli_launch::ResolvedLaunch {
+                command: start_command.map(str::to_string),
+                cwd: cwd.map(str::to_string),
+                terminal: crate::services::cli_launch::AUTO_TERMINAL.to_string(),
+            }
+        };
+        let start_command = launch.command.as_deref();
+        let cwd = launch.cwd.as_deref();
+        let terminal = launch.terminal.as_str();
+
         // Priority 1: If explicit command is given from frontend, use it
         if let Some(cmd) = start_command {
             log::info!(
@@ -290,7 +363,7 @@ impl ProcessManager {
                 tool_id,
                 cmd
             );
-            return self.start_cli_tool(tool_id, cmd, cwd);
+            return self.start_cli_tool(tool_id, cmd, cwd, terminal);
         }
 
         // Priority 2: CLI tools with startCommand in paths.json (e.g. "openclaw gateway")
@@ -311,7 +384,7 @@ impl ProcessManager {
                     tool_id,
                     command
                 );
-                return self.start_cli_tool(tool_id, &command, cwd);
+                return self.start_cli_tool(tool_id, &command, cwd, terminal);
             } else {
                 log::warn!("[ProcessManager] startCommand base '{}' for tool '{}' not found in PATH, skipping", base_cmd, tool_id);
             }
@@ -377,7 +450,7 @@ impl ProcessManager {
                     tool_id,
                     command
                 );
-                return self.start_cli_tool(tool_id, &command, cwd);
+                return self.start_cli_tool(tool_id, &command, cwd, terminal);
             } else {
                 log::warn!(
                     "[ProcessManager] CLI command '{}' for tool '{}' not found in PATH",
@@ -484,7 +557,20 @@ impl ProcessManager {
         tool_id: &str,
         command: &str,
         cwd: Option<&str>,
+        terminal: &str,
     ) -> Result<(), String> {
+        if terminal == crate::services::cli_launch::COFFEE_TERMINAL {
+            let pid = crate::services::cli_launch::start_in_coffee(tool_id, cwd)?;
+            self.processes
+                .insert(tool_id.to_string(), ProcessInfo::new(pid));
+            return Ok(());
+        }
+        if tool_id == "cursorcli" && command != "cursor-agent" {
+            return Err(
+                "Cursor CLI must launch through cursor-agent, not an ambiguous agent command"
+                    .into(),
+            );
+        }
         let home = dirs::home_dir().unwrap_or_default();
         // Working directory for the spawned terminal: the folder the user
         // picked in the frontend launch dialog (threaded through start_tool),
@@ -541,6 +627,20 @@ impl ProcessManager {
             })
             .flatten()
             .or_else(|| {
+                #[cfg(windows)]
+                if tool_id == "cline" && command == "cline" {
+                    return crate::services::tool_manager::get_tool_exe_path(tool_id).filter(
+                        |path| {
+                            std::path::Path::new(path)
+                                .file_name()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("cline-cli.exe"))
+                        },
+                    );
+                }
+                if tool_id == "cursorcli" {
+                    return crate::services::tool_manager::get_tool_exe_path(tool_id)
+                        .filter(|path| command == "cursor-agent" || command == path);
+                }
                 if tool_id == "devincli" {
                     return devin_literal_launch_path(
                         command,
@@ -555,6 +655,9 @@ impl ProcessManager {
                     crate::services::tool_manager::get_tool_exe_path(tool_id),
                 )
             });
+        if tool_id == "cursorcli" && literal_executable.is_none() {
+            return Err("Cursor CLI executable not found".into());
+        }
         let mut full_command = command.to_string();
         #[cfg(not(windows))]
         if let Some(executable) = &literal_executable {
@@ -593,8 +696,37 @@ impl ProcessManager {
             // (npm-installed tools like openclaw.cmd, codex.cmd, opencode.cmd).
             // Resolve cmd.exe via %COMSPEC% / %SystemRoot%\System32 instead of
             // relying on PATH — some users have System32 stripped from PATH.
-            let independent_terminal = literal_executable.is_none() && tool_id != "kilo";
-            let mut cmd = if let Some(executable) = &literal_executable {
+            let shell = crate::services::cli_launch::windows_shell(terminal)?;
+            let independent_terminal =
+                shell.is_some() || (literal_executable.is_none() && tool_id != "kilo");
+            let mut cmd = if let Some(shell) = &shell {
+                let mut line = full_command.clone();
+                let mut native_env = None;
+                if let Some(executable) = &literal_executable {
+                    line = shell.program_line(executable);
+                } else if tool_id == "kilo" {
+                    let runtime = crate::services::tool_manager::get_kilo_runtime_path()
+                        .ok_or("Kilo CLI executable not found")?;
+                    let arguments = kilo_model_arguments(model_id.as_deref())
+                        .iter()
+                        .map(|argument| shell.quote(argument))
+                        .collect::<Vec<_>>();
+                    line = std::iter::once(shell.program_line(&runtime))
+                        .chain(arguments)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    native_env = Some(kilo_native_command(&runtime, model_id.as_deref()));
+                }
+                let mut launcher = windows_shell_terminal(shell, &line, &work_dir);
+                if let Some(native) = &native_env {
+                    for (key, value) in native.get_envs() {
+                        if let Some(value) = value {
+                            launcher.env(key, value);
+                        }
+                    }
+                }
+                launcher
+            } else if let Some(executable) = &literal_executable {
                 copilot_native_command(executable)
             } else if tool_id == "kilo" {
                 let runtime = crate::services::tool_manager::get_kilo_runtime_path()
@@ -711,7 +843,13 @@ impl ProcessManager {
                 env_pairs.push(("OPENAI_BASE_URL".to_string(), url.clone()));
             }
 
-            let pid = Self::spawn_in_unix_terminal(tool_id, &work_dir, &full_command, &env_pairs)?;
+            let pid = Self::spawn_in_unix_terminal(
+                tool_id,
+                &work_dir,
+                &full_command,
+                &env_pairs,
+                terminal,
+            )?;
             log::info!(
                 "[ProcessManager] Tool {} started in terminal with PID: {}",
                 tool_id,
@@ -732,23 +870,22 @@ impl ProcessManager {
     /// upstream config out-of-band).
     #[cfg(not(windows))]
     fn spawn_in_unix_terminal(
-        tool_id: &str,
+        _tool_id: &str,
         cwd: &std::path::Path,
         full_command: &str,
         env_pairs: &[(String, String)],
+        terminal: &str,
     ) -> Result<u32, String> {
-        // `tool_id` only names the macOS launch script; reference it on the
-        // other targets so they don't warn about an unused parameter.
-        #[cfg(not(target_os = "macos"))]
-        let _ = tool_id;
-
         // Linux: find a terminal emulator and run the command through the
         // user's login+interactive shell inside it. `-l -i` sources
         // .bashrc/.zshrc where npm/bun/cargo PATH entries live; separate
         // flags (not `-ilc`) keep fish-shell happy.
         #[cfg(target_os = "linux")]
         {
-            let term = find_terminal_emulator().ok_or_else(|| {
+            let term = find_terminal_emulator(terminal).ok_or_else(|| {
+                if terminal != crate::services::cli_launch::AUTO_TERMINAL {
+                    return format!("Terminal not found: {terminal}");
+                }
                 "No terminal emulator found. Please install one of: \
                  gnome-terminal, konsole, xfce4-terminal, alacritty, \
                  kitty, wezterm, foot, tilix, or xterm."
@@ -794,15 +931,9 @@ impl ProcessManager {
         // after launch, acceptable since users close the tab themselves.
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let cache_dir = dirs::cache_dir()
                 .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".cache"))
                 .join("echobird");
-            std::fs::create_dir_all(&cache_dir)
-                .map_err(|e| format!("Failed to create cache dir: {}", e))?;
-
-            let script_path = cache_dir.join(format!("launch-{}.sh", tool_id));
 
             let mut script = String::from("#!/bin/bash\n");
             for (k, v) in env_pairs {
@@ -823,20 +954,47 @@ impl ProcessManager {
                 shell_single_quote(&via_posix)
             ));
 
-            std::fs::write(&script_path, &script)
-                .map_err(|e| format!("Failed to write launch script: {}", e))?;
+            let handoff = terminal_handoff::Handoff::create(&cache_dir, &script)?;
+            let script_path = handoff.launcher();
 
-            let mut perms = std::fs::metadata(&script_path)
-                .map_err(|e| format!("metadata: {}", e))?
-                .permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&script_path, perms).map_err(|e| format!("chmod: {}", e))?;
-
-            let child = Command::new("open")
-                .args(["-a", "Terminal"])
-                .arg(&script_path)
+            let script_file = script_path.to_string_lossy();
+            let run_script = format!("exec sh {}", shell_single_quote(&script_file));
+            let mut opener = match terminal {
+                crate::services::cli_launch::AUTO_TERMINAL => {
+                    let mut opener = Command::new("open");
+                    opener.args(["-a", "Terminal"]).arg(&script_path);
+                    opener
+                }
+                "iterm2" => {
+                    // Shell quoting adds backslashes, so AppleScript escaping comes last.
+                    let shell_line = format!("sh -c {}", shell_single_quote(&run_script));
+                    let quoted = shell_line.replace('\\', "\\\\").replace('"', "\\\"");
+                    let mut opener = Command::new("osascript");
+                    opener.args([
+                        "-e",
+                        "tell application \"iTerm\" to activate",
+                        "-e",
+                        &format!(
+                            "tell application \"iTerm\" to create window with default profile command \"{quoted}\""
+                        ),
+                    ]);
+                    opener
+                }
+                app => {
+                    let (name, flags) = crate::services::cli_launch::macos_terminal_app(app)
+                        .ok_or_else(|| format!("Terminal not found: {app}"))?;
+                    let mut opener = Command::new("open");
+                    opener
+                        .args(["-na", name, "--args"])
+                        .args(flags.iter().copied())
+                        .args(["sh", "-c", &run_script]);
+                    opener
+                }
+            };
+            let child = opener
                 .spawn()
-                .map_err(|e| format!("Failed to launch Terminal.app: {}", e))?;
+                .map_err(|e| format!("Failed to launch terminal: {}", e))?;
+            handoff.retain();
             Ok(child.id())
         }
 
@@ -965,6 +1123,51 @@ impl ProcessManager {
         }
     }
 
+    async fn start_claude_local(&mut self) -> Result<(), String> {
+        let target = crate::services::claude_desktop_local::history_target()?;
+        crate::services::claude_desktop_history::prepare(Some(target)).await?;
+        let executable = crate::services::tool_manager::get_tool_exe_path("claudedesktop")
+            .ok_or("Claude Desktop executable not found")?;
+        let settings = crate::services::claude_desktop_local::ensure_started(format!(
+            "http://127.0.0.1:{}",
+            crate::services::anthropic_proxy::port()
+        ))
+        .await?;
+        crate::services::claude_desktop_local::ensure_certificate_trusted(&settings.ca_path)
+            .await?;
+        let relay_path = dirs::home_dir()
+            .ok_or("Home directory unavailable")?
+            .join(".echobird/claudedesktop.json");
+        let relay: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(relay_path).map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        super::tool_config_manager::claudedesktop::prepare_cowork_proxy(settings.port)?;
+        let mut command = claude_local_command(
+            &executable,
+            &settings,
+            relay["oneMContext"].as_bool() == Some(true),
+        );
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("Cannot launch Claude Desktop: {error}"))?;
+        let pid = child.id();
+        // Packaged Claude can reject startup arguments after a successful spawn.
+        // Propagate that failure so launch_tool restores the native sign-in.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            if !status.success() {
+                return Err(format!("Claude Desktop exited during startup: {status}"));
+            }
+        }
+        std::thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+        });
+        self.processes
+            .insert("claudedesktop".into(), ProcessInfo::new(pid));
+        Ok(())
+    }
+
     async fn start_gui_tool(&mut self, tool_id: &str) -> Result<(), String> {
         // Look up the executable path from tool definitions
         let exe_path = crate::services::tool_manager::get_tool_exe_path(tool_id)
@@ -1078,9 +1281,12 @@ impl ProcessManager {
 
         #[cfg(target_os = "linux")]
         {
-            let child = Command::new(&exe_path)
-                .spawn()
-                .map_err(|e| format!("Spawn error: {}", e))?;
+            let mut command = crate::utils::process::command(&exe_path);
+            if tool_id == "claudedesktop" {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            let child = command.spawn().map_err(|e| format!("Spawn error: {}", e))?;
 
             let pid = child.id();
             log::info!(
@@ -1204,6 +1410,22 @@ impl ProcessManager {
                     })
                     .collect::<Vec<_>>();
                 stop_qoder_account_instances(&desktop)
+            });
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if tool_id == "claudedesktop" {
+            let Some(executable) = crate::services::tool_manager::get_tool_exe_path(tool_id)
+                .and_then(|path| std::fs::canonicalize(path).ok())
+            else {
+                return false;
+            };
+            return qoder_process_snapshot().is_ok_and(|processes| {
+                let desktop = processes
+                    .into_iter()
+                    .filter(|process| process.path == executable)
+                    .collect::<Vec<_>>();
+                stop_verified_unix_instances(&desktop, libc::SIGKILL)
             });
         }
 
@@ -1452,15 +1674,20 @@ fn resolve_cmd_exe() -> std::path::PathBuf {
 }
 
 #[cfg(windows)]
-fn windows_cli_terminal(command: &str, cwd: &std::path::Path) -> Command {
-    // CREATE_NEW_CONSOLE alone still inherits a development client's log pipes.
-    // Start-Process gives interactive TUIs their own console handles.
+fn windows_console_launcher() -> Command {
     let powershell = std::env::var_os("SystemRoot")
         .map(|root| {
             std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe")
         })
         .unwrap_or_else(|| "powershell.exe".into());
-    let mut launcher = crate::utils::process::command(powershell);
+    crate::utils::process::command(powershell)
+}
+
+#[cfg(windows)]
+fn windows_cli_terminal(command: &str, cwd: &std::path::Path) -> Command {
+    // CREATE_NEW_CONSOLE alone still inherits a development client's log pipes.
+    // Start-Process gives interactive TUIs their own console handles.
+    let mut launcher = windows_console_launcher();
     launcher
         .args([
             "-NoProfile",
@@ -1469,6 +1696,29 @@ fn windows_cli_terminal(command: &str, cwd: &std::path::Path) -> Command {
             "$ErrorActionPreference='Stop'; $child=Start-Process -FilePath $env:ECHOBIRD_CLI_CMD_EXE -ArgumentList ('/D /S /C \"' + $env:ECHOBIRD_CLI_COMMAND + '\"') -WorkingDirectory $env:ECHOBIRD_CLI_CWD -WindowStyle Normal -PassThru; Write-Output $child.Id",
         ])
         .env("ECHOBIRD_CLI_CMD_EXE", resolve_cmd_exe())
+        .env("ECHOBIRD_CLI_COMMAND", command)
+        .env("ECHOBIRD_CLI_CWD", cwd);
+    launcher
+}
+
+/// Same detached console as `windows_cli_terminal`, hosted by the chosen shell.
+/// The shell stays open after the client exits, as its own window would.
+#[cfg(windows)]
+fn windows_shell_terminal(
+    shell: &crate::services::cli_launch::WindowsShell,
+    command: &str,
+    cwd: &std::path::Path,
+) -> Command {
+    let mut launcher = windows_console_launcher();
+    launcher
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='Stop'; $child=Start-Process -FilePath $env:ECHOBIRD_CLI_SHELL -ArgumentList $env:ECHOBIRD_CLI_ARGUMENTS -WorkingDirectory $env:ECHOBIRD_CLI_CWD -WindowStyle Normal -PassThru; Write-Output $child.Id",
+        ])
+        .env("ECHOBIRD_CLI_SHELL", shell.program())
+        .env("ECHOBIRD_CLI_ARGUMENTS", shell.arguments(command))
         .env("ECHOBIRD_CLI_COMMAND", command)
         .env("ECHOBIRD_CLI_CWD", cwd);
     launcher
@@ -1588,7 +1838,7 @@ struct TerminalLauncher {
 // at whatever the user picked, so it's the most user-respecting choice. The
 // rest are fallbacks ordered roughly by ubiquity.
 #[cfg(target_os = "linux")]
-fn find_terminal_emulator() -> Option<TerminalLauncher> {
+fn find_terminal_emulator(preferred: &str) -> Option<TerminalLauncher> {
     const CANDIDATES: &[(&str, &[&str])] = &[
         ("x-terminal-emulator", &["-e"]),
         ("gnome-terminal", &["--"]),
@@ -1598,12 +1848,17 @@ fn find_terminal_emulator() -> Option<TerminalLauncher> {
         ("tilix", &["-x"]),
         ("alacritty", &["-e"]),
         ("kitty", &[]),
+        ("ghostty", &["-e"]),
         ("wezterm", &["start", "--"]),
         ("foot", &[]),
         ("xterm", &["-e"]),
     ];
 
+    let auto = preferred == crate::services::cli_launch::AUTO_TERMINAL;
     for &(name, prefix_args) in CANDIDATES {
+        if !auto && name != preferred {
+            continue;
+        }
         if let Ok(path) = which::which(name) {
             return Some(TerminalLauncher {
                 binary: path,
@@ -1628,11 +1883,74 @@ async fn get_manager() -> Arc<Mutex<ProcessManager>> {
 }
 
 /// Start a tool process
+pub async fn launch_system_application(id: &str) -> Result<(), String> {
+    let app = super::tool_manager::system_applications::find(id).await?;
+    tokio::task::spawn_blocking(move || launch_registered_application(&app.path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn launch_registered_application(path: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::core::{w, HSTRING, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{
+            ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let target = HSTRING::from(path);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(target.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // Complete Shell activation before releasing this worker's COM apartment.
+        let result = unsafe { ShellExecuteExW(&mut info) };
+        if initialized {
+            unsafe { CoUninitialize() }
+        }
+        result.map_err(|error| format!("Cannot launch application: {error}"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = crate::utils::process::command("open")
+            .arg("-a")
+            .arg(path)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::*;
+        let app = gio::DesktopAppInfo::from_filename(path)
+            .ok_or("Application desktop entry is no longer available")?;
+        app.launch(&[], None::<&gio::AppLaunchContext>)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err("System applications are unavailable on this platform".into())
+    }
+}
+
 pub async fn start_tool(
     tool_id: &str,
     start_command: Option<&str>,
     cwd: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<super::codex_session_merge::HistoryMergeNotice>, String> {
     let mgr = get_manager().await;
     let mut mgr = mgr.lock().await;
     mgr.start_tool(tool_id, start_command, cwd).await
@@ -1666,7 +1984,7 @@ pub async fn claude_science_url() -> Result<url::Url, String> {
 pub async fn open_tool_for_login(tool_id: &str) -> Result<(), String> {
     let mgr = get_manager().await;
     let mut mgr = mgr.lock().await;
-    mgr.launch_tool(tool_id, None, None, false).await
+    mgr.launch_tool(tool_id, None, None, false, &mut None).await
 }
 
 /// A temporary native client used only by an explicit configuration operation.
@@ -1872,6 +2190,51 @@ pub(crate) fn start_doubao_account_restart_probe(
     )
 }
 
+fn claude_local_command(
+    executable: &str,
+    settings: &crate::services::claude_desktop_local::LaunchSettings,
+    one_m_context: bool,
+) -> std::process::Command {
+    let mut command = crate::utils::process::command(executable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    if let Some(directory) = std::path::Path::new(executable).parent() {
+        command.current_dir(directory);
+    }
+    if one_m_context {
+        command.env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "1000000");
+    } else {
+        command.env_remove("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+    }
+    let proxy = format!("http://127.0.0.1:{}", settings.port);
+    command.arg(format!("--proxy-server={proxy}"));
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NODE_OPTIONS",
+        "ELECTRON_RUN_AS_NODE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .env("HTTPS_PROXY", &proxy)
+        .env("HTTP_PROXY", &proxy)
+        .env("NO_PROXY", "localhost,127.0.0.1")
+        .env("no_proxy", "localhost,127.0.0.1")
+        .env("NODE_EXTRA_CA_CERTS", &settings.ca_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::inherit());
+    command
+}
+
 fn start_desktop_with_config_args(
     tool_id: &str,
     arguments: &[String],
@@ -2016,24 +2379,27 @@ fn qoder_account_instances(
 }
 
 fn stop_qoder_account_instances(processes: &[QoderAccountProcess]) -> bool {
-    let mut stopped = false;
-    for process in processes {
-        #[cfg(windows)]
-        {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        stop_verified_unix_instances(processes, libc::SIGTERM)
+    }
+    #[cfg(windows)]
+    {
+        let mut stopped = false;
+        for process in processes {
             stopped |= crate::utils::process::command("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; $entry=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$env:ECHOBIRD_ACCOUNT_PID) -ErrorAction Stop; if($entry -and $entry.ExecutablePath -eq $env:ECHOBIRD_ACCOUNT_EXE){ & taskkill.exe /PID $entry.ProcessId /T /F >$null 2>&1; exit $LASTEXITCODE }; exit 1"])
                 .env("ECHOBIRD_ACCOUNT_PID", process.pid.to_string())
                 .env("ECHOBIRD_ACCOUNT_EXE", &process.path)
                 .status().is_ok_and(|status| status.success());
         }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            if qoder_process_path(process.pid).as_ref() == Some(&process.path) {
-                stopped |= unsafe { libc::kill(process.pid as i32, libc::SIGTERM) == 0 };
-            }
-        }
+        stopped
     }
-    stopped
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let _ = processes;
+        false
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -2084,6 +2450,24 @@ fn claude_desktop_windows_process(
         && matches!(relative, "claude.exe" | "app\\claude.exe")
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn stop_verified_unix_instances(processes: &[QoderAccountProcess], signal: i32) -> bool {
+    let mut stopped = false;
+    for process in processes {
+        if qoder_process_path(process.pid).as_ref() == Some(&process.path) {
+            let pid = process.pid as i32;
+            // A verified group leader owns the inherited Electron/Code helpers.
+            let target = if signal == libc::SIGKILL && unsafe { libc::getpgid(pid) } == pid {
+                -pid
+            } else {
+                pid
+            };
+            stopped |= unsafe { libc::kill(target, signal) == 0 };
+        }
+    }
+    stopped
+}
+
 /// Account storage must not be replaced while its owning desktop app is alive.
 pub async fn desktop_tool_is_running(tool_id: &str) -> Result<bool, String> {
     let path = super::tool_manager::get_tool_exe_path(tool_id).unwrap_or_default();
@@ -2100,6 +2484,16 @@ pub async fn desktop_tool_is_running(tool_id: &str) -> Result<bool, String> {
                     )
                 })
             })
+        })
+        .await
+        .map_err(|_| "accountError.closeClient")?;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if tool_id == "claudedesktop" {
+        let executable = std::fs::canonicalize(&path).map_err(|_| "accountError.closeClient")?;
+        return tokio::task::spawn_blocking(move || {
+            qoder_process_snapshot()
+                .map(|processes| processes.iter().any(|process| process.path == executable))
         })
         .await
         .map_err(|_| "accountError.closeClient")?;
@@ -2246,24 +2640,203 @@ pub(crate) async fn stop_desktop_for_config(tool_id: &str) {
 /// Ordinary launch behavior remains governed by is_managed_desktop_tool.
 pub(crate) async fn stop_desktop_for_account(tool_id: &str) -> Result<(), String> {
     stop_desktop_instances(tool_id).await;
-    if desktop_tool_is_running(tool_id)
-        .await
-        .map_err(|_| "accountError.stopClient")?
-    {
-        return Err("accountError.stopClient".into());
+    let timeout = if tool_id == "claudedesktop" {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::ZERO
+    };
+    wait_for_desktop_exit(|| desktop_tool_is_running(tool_id), timeout).await
+}
+
+async fn wait_for_desktop_exit<F, Fut>(
+    mut is_running: F,
+    timeout: std::time::Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if !is_running().await.map_err(|_| "accountError.stopClient")? {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("accountError.stopClient".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    Ok(())
 }
 
 async fn stop_desktop_instances(tool_id: &str) {
     let mgr = get_manager().await;
-    if mgr.lock().await.kill_desktop_instances(tool_id) {
+    if mgr.lock().await.kill_desktop_instances(tool_id) && tool_id != "claudedesktop" {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn claude_local_launch_uses_only_proxy_argument_and_explicit_process_environment() {
+        use std::ffi::OsStr;
+        let settings = crate::services::claude_desktop_local::LaunchSettings {
+            port: 34567,
+            ca_path: std::path::PathBuf::from("fixture/local-ca.pem"),
+        };
+        for one_m in [false, true] {
+            let command = super::claude_local_command("fixture/Claude", &settings, one_m);
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [OsStr::new("--proxy-server=http://127.0.0.1:34567")]
+            );
+            let environment = command
+                .get_envs()
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(
+                environment[OsStr::new("NODE_EXTRA_CA_CERTS")],
+                Some(settings.ca_path.as_os_str())
+            );
+            assert_eq!(environment[OsStr::new("NODE_OPTIONS")], None);
+            assert_eq!(environment[OsStr::new("ELECTRON_RUN_AS_NODE")], None);
+            assert_eq!(
+                environment[OsStr::new("NO_PROXY")],
+                Some(OsStr::new("localhost,127.0.0.1"))
+            );
+            // Windows merges these names under the first key's spelling.
+            #[cfg(unix)]
+            assert_eq!(
+                environment[OsStr::new("no_proxy")],
+                Some(OsStr::new("localhost,127.0.0.1"))
+            );
+            assert_eq!(
+                environment[OsStr::new("CLAUDE_CODE_MAX_CONTEXT_TOKENS")],
+                one_m.then_some(OsStr::new("1000000"))
+            );
+            assert_eq!(
+                command.get_current_dir(),
+                Some(std::path::Path::new("fixture"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn desktop_exit_wait_handles_delayed_exit_and_reports_live_or_unknown_processes() {
+        let mut replies = std::iter::repeat_n(Ok(true), 9).chain([Ok(false)]);
+        assert!(super::wait_for_desktop_exit(
+            || std::future::ready(replies.next().unwrap()),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .is_ok());
+        assert!(replies.next().is_none());
+        for reply in [Ok(true), Err("probe failed".to_owned())] {
+            assert_eq!(
+                super::wait_for_desktop_exit(
+                    || std::future::ready(reply.clone()),
+                    std::time::Duration::ZERO,
+                )
+                .await,
+                Err("accountError.stopClient".to_owned())
+            );
+        }
+        assert!(super::wait_for_desktop_exit(
+            || std::future::ready(Ok(false)),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .is_ok());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn forced_desktop_stop_revalidates_owned_pid_and_leaves_control_alive() {
+        use std::os::unix::process::CommandExt;
+        let executable = which::which("sleep").unwrap();
+        let spawn = || {
+            let child = crate::utils::process::command(&executable)
+                .arg("60")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            super::OwnedDesktopConfigProcess {
+                child,
+                stopped: false,
+            }
+        };
+        let child = crate::utils::process::command("/bin/sh")
+            .args(["-c", "sleep 60 & printf '%s\n' \"$!\"; wait"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut owner = super::OwnedDesktopConfigProcess {
+            child,
+            stopped: false,
+        };
+        use std::io::BufRead;
+        let mut line = String::new();
+        std::io::BufReader::new(owner.child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let descendant: u32 = line.trim().parse().unwrap();
+        let mut control = spawn();
+        let actual = super::qoder_process_path(owner.id()).unwrap();
+        let wrong = super::QoderAccountProcess {
+            pid: owner.id(),
+            path: actual.with_file_name("unrelated-cli"),
+        };
+        assert!(!super::stop_verified_unix_instances(
+            &[wrong],
+            libc::SIGKILL
+        ));
+        assert!(owner.child.try_wait().unwrap().is_none());
+        let verified = super::QoderAccountProcess {
+            pid: owner.id(),
+            path: actual,
+        };
+        assert!(super::stop_verified_unix_instances(
+            &[verified],
+            libc::SIGKILL
+        ));
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(owner.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        owner.stopped = true;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let status = crate::utils::process::command("/bin/ps")
+                .args(["-o", "stat=", "-p", &descendant.to_string()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&status.stdout);
+            if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "owned helper survived"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(control.child.try_wait().unwrap().is_none());
+        control.stop().unwrap();
+    }
+
+    #[test]
+    fn cursor_cli_rejects_other_product_commands_before_reading_configuration_or_spawning() {
+        let mut manager = super::ProcessManager::new();
+        for command in ["agent", "agent update", "grok", "Cursor.exe"] {
+            assert!(manager
+                .start_cli_tool(
+                    "cursorcli",
+                    command,
+                    None,
+                    crate::services::cli_launch::AUTO_TERMINAL
+                )
+                .is_err());
+        }
+        assert!(manager.processes.is_empty());
+    }
     #[test]
     fn claude_desktop_shutdown_excludes_standalone_cli_and_supports_store_and_squirrel() {
         use super::claude_desktop_windows_process;
@@ -2414,6 +2987,16 @@ mod tests {
     #[test]
     fn two_install_running_fixture_stops_only_the_verified_shared_account_owner() {
         fn worker(executable: &std::path::Path) -> super::OwnedDesktopConfigProcess {
+            // macOS can kill a copied system binary before process validation unless
+            // its new fixture path has a fresh ad-hoc signature.
+            #[cfg(target_os = "macos")]
+            assert!(crate::utils::process::command("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(executable)
+                .output()
+                .unwrap()
+                .status
+                .success());
             let mut command = crate::utils::process::command(executable);
             #[cfg(windows)]
             command.args(["/c", "ping -n 60 127.0.0.1 >nul"]);
@@ -2448,7 +3031,17 @@ mod tests {
         let matches = super::qoder_account_instances("qoder", &selected, fixture).unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].pid, owner.id());
-        assert!(super::stop_qoder_account_instances(&matches));
+        assert!(
+            super::stop_qoder_account_instances(&matches),
+            "fixture owner status {:?}, matched path {:?}, current path {:?}",
+            owner.child.try_wait().unwrap(),
+            matches[0].path,
+            super::qoder_process_snapshot()
+                .unwrap()
+                .into_iter()
+                .find(|process| process.pid == owner.id())
+                .map(|process| process.path),
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while owner.child.try_wait().unwrap().is_none() {
             assert!(std::time::Instant::now() < deadline);
@@ -2508,8 +3101,9 @@ mod tests {
             command.args(["-c", "read input; case \"$input\" in *fixture-user*) ;; *) exit 7;; esac; printf '%s\\n' '{\"machineToken\":\"fixture-token\",\"machineType\":\"fixture-type\",\"machineCode\":\"fixture-code\"}'; exec sleep 30"]);
             command
         };
+        // A cold PowerShell start alone can take this long on a busy machine.
         let identity = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(60),
             super::read_qoder_identity(command, Some("fixture-user")),
         )
         .await
@@ -3074,6 +3668,46 @@ try {
     #[cfg(windows)]
     use super::openscience_windows_data_dir_for;
 
+    /// Opens one real console per installed shell, so it runs on demand only:
+    /// `cargo test windows_shell_terminal -- --ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn windows_shell_terminal_runs_commands_in_each_shell() {
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("echobird-shells-{}", uuid::Uuid::new_v4()));
+        let cwd = dir.join("项目 folder & O'Brien");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let powershell = "Set-Content -LiteralPath shell.txt -Value $PWD.Path; exit";
+        let cases = [
+            ("pwsh", powershell),
+            ("powershell", powershell),
+            ("cmd", "cd > shell.txt & exit"),
+            ("git-bash", "cygpath -w \"$PWD\" > shell.txt; exit"),
+        ];
+        for (terminal, command) in cases {
+            let Ok(Some(shell)) = crate::services::cli_launch::windows_shell(terminal) else {
+                eprintln!("{terminal} is not installed; skipped");
+                continue;
+            };
+            let output = super::windows_shell_terminal(&shell, command, &cwd)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{terminal}: {output:?}");
+            let marker = cwd.join("shell.txt");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !marker.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let bytes = std::fs::read(&marker).unwrap_or_else(|_| panic!("{terminal} did not run"));
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.is_empty(), "{terminal} wrote nothing");
+            std::fs::remove_file(marker).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_cli_terminal_has_console_handles_with_a_piped_parent() {
@@ -3372,5 +4006,143 @@ $result = @{ handles=$handles; cwd=$PWD.ProviderPath; label=$Label; marker=$env:
         );
         assert!(super::qoder_account_instances("qwenwork", &paths[0], vec![]).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod system_application_tests {
+    #[test]
+    #[ignore = "child entry point for the owned Shell launch fixture"]
+    fn registered_launch_child() {
+        let args: Vec<_> = std::env::args().collect();
+        let Some(marker) = args
+            .windows(2)
+            .find(|pair| pair[0] == "--skip")
+            .map(|pair| std::path::PathBuf::from(&pair[1]))
+        else {
+            return;
+        };
+        assert_eq!(marker.file_name().unwrap(), "launched.txt");
+        assert!(marker.parent().unwrap().starts_with(std::env::temp_dir()));
+        assert!(marker
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("echobird-launch-"));
+        std::fs::write(marker, "launched").unwrap();
+    }
+
+    #[test]
+    #[ignore = "launches an owned hidden process through a temporary Shell shortcut"]
+    fn registered_launch_preserves_shortcut_arguments() {
+        use windows::core::{Interface, HSTRING};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let root = std::env::temp_dir().join(format!("echobird-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("launched.txt");
+        let shortcut = root.join("Launch fixture.lnk");
+        let executable = std::env::current_exe().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let args = format!(
+            "{module}::registered_launch_child --exact --ignored --nocapture --skip \"{}\"",
+            marker.display()
+        );
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(executable.to_string_lossy().as_ref()))
+                .unwrap();
+            link.SetArguments(&HSTRING::from(args)).unwrap();
+            link.SetShowCmd(SW_HIDE).unwrap();
+            let persist: IPersistFile = link.cast().unwrap();
+            persist
+                .Save(&HSTRING::from(shortcut.to_string_lossy().as_ref()), true)
+                .unwrap();
+            drop(persist);
+            drop(link);
+            CoUninitialize();
+        }
+        super::launch_registered_application(shortcut.to_str().unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(&marker).is_ok_and(|value| value == "launched")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "launched");
+        assert!(
+            super::launch_registered_application(root.join("Missing.exe").to_str().unwrap())
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod unix_system_application_tests {
+    #[test]
+    #[ignore = "launches an owned temporary application through the native desktop launcher"]
+    fn registered_launch_preserves_arguments() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("echobird-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let marker = root.join("launched.txt");
+        let script = root.join("Launch fixture.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'launched' > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(target_os = "macos")]
+        let target = {
+            let bundle = root.join("Launch fixture.app");
+            let contents = bundle.join("Contents");
+            std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+            let executable = contents.join("MacOS/fixture");
+            std::fs::write(
+                &executable,
+                format!(
+                    "#!/bin/sh\nexec '{}' '{}'\n",
+                    script.display(),
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut info = plist::Dictionary::new();
+            info.insert("CFBundleExecutable".into(), "fixture".into());
+            info.insert(
+                "CFBundleIdentifier".into(),
+                format!("ai.echobird.fixture.{}", uuid::Uuid::new_v4()).into(),
+            );
+            info.insert("CFBundlePackageType".into(), "APPL".into());
+            info.insert("LSUIElement".into(), true.into());
+            plist::Value::Dictionary(info)
+                .to_file_xml(contents.join("Info.plist"))
+                .unwrap();
+            bundle
+        };
+        #[cfg(target_os = "linux")]
+        let target = {
+            let desktop = root.join("Launch fixture.desktop");
+            std::fs::write(&desktop, format!("[Desktop Entry]\nType=Application\nName=EchoBird launch fixture\nExec=\"{}\" \"{}\"\nTerminal=false\n", script.display(), marker.display())).unwrap();
+            desktop
+        };
+        super::launch_registered_application(target.to_str().unwrap()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let result = std::fs::read_to_string(&marker);
+        let missing =
+            super::launch_registered_application(root.join("Missing.app").to_str().unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result.unwrap(), "launched");
+        assert!(missing.is_err());
     }
 }

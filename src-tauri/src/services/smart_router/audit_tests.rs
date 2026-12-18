@@ -246,17 +246,17 @@ fn common_error_codes_use_one_failure_policy_without_guessing_unknown_bad_reques
 }
 
 #[tokio::test]
-async fn workbuddy_channel_refusal_switches_candidates_without_cooling_a_valid_account() {
+async fn normalized_plugin_channel_refusal_switches_candidates_without_cooling_a_valid_account() {
     for provider in [
         AccountProvider::WorkBuddy,
         AccountProvider::WorkBuddyAi,
         AccountProvider::Kilo,
     ] {
-        for code in [11128, 99999] {
+        for known in [true, false] {
             let first = Response::builder()
                 .status(400)
                 .body(Body::from(
-                    json!({"code":code,"msg":"Illegal API invocation from an unapproved channel"})
+                    json!({"error":{"code":if known{"request_incompatible"}else{"unknown"},"message":"Unapproved channel"}})
                         .to_string(),
                 ))
                 .unwrap();
@@ -278,7 +278,6 @@ async fn workbuddy_channel_refusal_switches_candidates_without_cooling_a_valid_a
                 vec![candidate, audit_candidate("second")],
             )
             .await;
-            let known = provider != AccountProvider::Kilo && code == 11128;
             assert_eq!(
                 response.status(),
                 if known {
@@ -304,13 +303,13 @@ async fn workbuddy_channel_refusal_switches_candidates_without_cooling_a_valid_a
 }
 
 #[tokio::test]
-async fn typed_workbuddy_channel_refusal_uses_the_same_fallback_policy() {
+async fn typed_plugin_channel_refusal_uses_the_same_fallback_policy() {
     for streaming in [false, true] {
         let mut error = crate::services::account_proxy::ProxyError::new(
             StatusCode::BAD_REQUEST,
             "Illegal API invocation from an unapproved channel",
         );
-        error.error_code = Some("11128".into());
+        error.error_code = Some("request_incompatible".into());
         let first = Response::new(Body::from_stream(stream::once(async move {
             Err::<Bytes, std::io::Error>(std::io::Error::other(error))
         })));
@@ -439,20 +438,21 @@ async fn issue_576_all_incompatible_candidates_are_tried_before_returning_bad_re
 }
 
 #[tokio::test]
-async fn issue_576_workbuddy_reset_uses_the_official_deadline_without_pausing_other_models() {
+async fn plugin_retry_after_keeps_other_models_available() {
     for provider in [AccountProvider::WorkBuddy, AccountProvider::WorkBuddyAi] {
-        for status in [400, 429] {
-            let reset = chrono::Utc::now() + chrono::Duration::days(2);
-            let reset = reset
-                .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string();
-            let deadline = chrono::NaiveDateTime::parse_from_str(&reset, "%Y-%m-%d %H:%M:%S")
-                .unwrap()
-                .and_local_timezone(chrono::FixedOffset::east_opt(8 * 3600).unwrap())
-                .unwrap()
-                .timestamp_millis() as u64;
-            let first = Response::builder().status(status).body(Body::from(json!({"code":6004,"msg":format!("今日使用量已超频次上限，于 {reset} (UTC+8) 可用")}).to_string())).unwrap();
+        for _ in [0] {
+            let deadline = now_ms() + 172800000;
+            let mut first = Response::builder()
+                .status(429)
+                .header(header::RETRY_AFTER, "172800")
+                .body(Body::from(
+                    json!({"error":{"code":"rate_limit_exceeded","message":"Model quota limit","retry_after":"172800"}})
+                        .to_string(),
+                ))
+                .unwrap();
+            first
+                .extensions_mut()
+                .insert(crate::services::account_proxy::ProxyFailureMetadata { model_scope: true });
             let state = audit_fixtures(
                 first,
                 audit_chat_json(
@@ -481,14 +481,14 @@ async fn issue_576_workbuddy_reset_uses_the_official_deadline_without_pausing_ot
                 let memory = state.route_memory.lock().unwrap();
                 let health = &memory.candidates["first"];
                 assert_eq!(health.failure, Some(FailureClass::RateLimit));
-                assert_eq!(health.cooldown_until_ms, Some(deadline));
+                assert!(health.cooldown_until_ms.unwrap().abs_diff(deadline) < 1000);
                 assert!(memory.accounts.is_empty());
-                assert!(!is_cooling_down(&memory, &limited, deadline));
+                assert!(!is_cooling_down(&memory, &limited, deadline + 1000));
                 let restored: RouteMemory =
                     serde_json::from_slice(&serde_json::to_vec(&*memory).unwrap()).unwrap();
                 assert_eq!(
                     restored.candidates["first"].cooldown_until_ms,
-                    Some(deadline)
+                    health.cooldown_until_ms
                 );
             }
             assert!(candidate_is_cooling_down(&state, &limited));
@@ -698,6 +698,173 @@ async fn stream_timeout_after_output_closes_upstream_without_replay_or_binding()
 }
 
 #[tokio::test]
+async fn stream_timeout_gives_the_last_candidate_its_full_first_byte_window() {
+    for protocol in [RouteProtocol::Chat, RouteProtocol::Responses] {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(4);
+        tokio::spawn(async move {
+            tx.send(Ok(Bytes::from(timeout_stream_frame(protocol, "metadata"))))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            tx.send(Ok(Bytes::from(timeout_stream_frame(protocol, "text"))))
+                .await
+                .unwrap();
+            tx.send(Ok(Bytes::from_static(
+                timeout_terminal(protocol).as_bytes(),
+            )))
+            .await
+            .unwrap();
+        });
+        let state = timeout_state(Body::from_stream(ReceiverStream::new(rx)), protocol);
+        let response = route_with_policy(
+            &state,
+            &HeaderMap::new(),
+            json!({"messages":[],"input":"hello","stream":true}),
+            vec![audit_candidate("first")],
+            RoutePolicy {
+                first_content_timeout: Duration::from_millis(30),
+                ..RoutePolicy::default()
+            },
+            protocol,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["X-EchoBird-Routed-Via"],
+            "first/first-model"
+        );
+        let output = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&output).contains("output"));
+        assert!(state.route_memory.lock().unwrap().candidates.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_chat_stream_finishing_with_error_falls_back_before_any_output() {
+    let first = Body::from("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n");
+    let state = timeout_state(first, RouteProtocol::Chat);
+    let response = route_with_policy(
+        &state,
+        &HeaderMap::new(),
+        json!({"messages":[],"stream":true}),
+        vec![audit_candidate("first"), audit_candidate("second")],
+        RoutePolicy::default(),
+        RouteProtocol::Chat,
+    )
+    .await;
+    assert_eq!(
+        response.headers()["X-EchoBird-Routed-Via"],
+        "second/second-model"
+    );
+    response.into_body().collect().await.unwrap();
+    assert_eq!(
+        state.route_memory.lock().unwrap().candidates["first"].failure,
+        Some(FailureClass::Transient)
+    );
+}
+
+#[tokio::test]
+async fn a_chat_stream_finishing_with_error_after_output_is_reported_and_marked() {
+    let first = Body::from_stream(stream::iter([
+        Ok::<_, Infallible>(Bytes::from(timeout_stream_frame(
+            RouteProtocol::Chat,
+            "text",
+        ))),
+        Ok(Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\n",
+        )),
+    ]));
+    let state = timeout_state(first, RouteProtocol::Chat);
+    let response = route_with_policy(
+        &state,
+        &HeaderMap::new(),
+        json!({"messages":[],"stream":true}),
+        vec![audit_candidate("first"), audit_candidate("second")],
+        RoutePolicy::default(),
+        RouteProtocol::Chat,
+    )
+    .await;
+    assert_eq!(
+        response.headers()["X-EchoBird-Routed-Via"],
+        "first/first-model"
+    );
+    let anthropic = openai_stream_to_anthropic(response);
+    let output = anthropic.into_body().collect().await.unwrap().to_bytes();
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("event: error"));
+    assert!(output.contains(UPSTREAM_FINISH_ERROR));
+    assert!(!output.contains("end_turn"));
+    assert_eq!(
+        state.route_memory.lock().unwrap().candidates["first"].failure,
+        Some(FailureClass::Transient)
+    );
+}
+
+#[tokio::test]
+async fn a_chat_reply_finishing_with_error_falls_back_without_streaming() {
+    let first = audit_chat_json(
+        json!({"choices":[{"message":{"role":"assistant","content":"partial"},"finish_reason":"error"}]}),
+    );
+    let second = audit_chat_json(
+        json!({"choices":[{"message":{"role":"assistant","content":"backup"},"finish_reason":"stop"}]}),
+    );
+    let state = audit_fixtures(first, second);
+    let response = route_with_policy(
+        &state,
+        &HeaderMap::new(),
+        json!({"messages":[]}),
+        vec![audit_candidate("first"), audit_candidate("second")],
+        RoutePolicy::default(),
+        RouteProtocol::Chat,
+    )
+    .await;
+    assert_eq!(
+        response.headers()["X-EchoBird-Routed-Via"],
+        "second/second-model"
+    );
+}
+
+#[test]
+fn time_already_waited_shortens_the_next_candidates_window() {
+    let base = UPSTREAM_FIRST_CONTENT_TIMEOUT;
+    let window = |waited| shortened_first_content_timeout(base, Duration::from_secs(waited));
+    assert_eq!(base, Duration::from_secs(20));
+    assert_eq!(window(0), Duration::from_secs(20));
+    assert_eq!(window(2), Duration::from_secs(20));
+    assert_eq!(window(20), Duration::from_secs(15));
+    assert_eq!(window(35), Duration::from_secs(10));
+    assert_eq!(
+        Duration::from_secs(20 + 15 + 10),
+        FALLBACK_TIME_BUDGET,
+        "three silent candidates must each get their window inside the budget"
+    );
+}
+
+#[test]
+fn only_the_claude_subscription_keeps_the_billing_line() {
+    let mut subscription = audit_candidate("subscription");
+    subscription.account_source = Some(crate::models::model::AccountSource {
+        provider: AccountProvider::ClaudeCode,
+        account_id: "fixture".into(),
+    });
+    assert!(!drops_billing_line(&subscription, RouteProtocol::Chat));
+    assert!(drops_billing_line(
+        &audit_candidate("api"),
+        RouteProtocol::Chat
+    ));
+    assert!(!drops_billing_line(
+        &audit_candidate("api"),
+        RouteProtocol::Responses
+    ));
+    let mut other = audit_candidate("other");
+    other.account_source = Some(crate::models::model::AccountSource {
+        provider: AccountProvider::Antigravity,
+        account_id: "fixture".into(),
+    });
+    assert!(drops_billing_line(&other, RouteProtocol::Chat));
+}
+
+#[tokio::test]
 async fn stream_timeout_bound_continuation_never_switches_models() {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(1);
     tx.send(Ok(Bytes::from(timeout_stream_frame(
@@ -720,7 +887,7 @@ async fn stream_timeout_bound_continuation_never_switches_models() {
             json!({"input":"continue","previous_response_id":"resp_previous","stream":true}),
             vec![first, audit_candidate("second")],
             RoutePolicy {
-                first_content_timeout: Duration::from_millis(50),
+                first_byte_timeout: Duration::from_millis(50),
                 ..RoutePolicy::default()
             },
             RouteProtocol::Responses,
@@ -836,12 +1003,12 @@ fn audit_http_candidate(addr: SocketAddr, id: &str) -> Candidate {
     let model_id = format!("{id}-model");
     let base_url = format!("http://{addr}/v1");
     Candidate {
-        anthropic_base: None,
         attempt: None,
         internal_id: id.into(),
         fingerprint: candidate_fingerprint(&model_id, &base_url, "fixture-key"),
         model_id,
         base_url,
+        anthropic_url: None,
         api_key: "fixture-key".into(),
         account_source: None,
     }
@@ -1883,4 +2050,99 @@ fn audit_anthropic_adapter_keeps_refusal_text() {
         .map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
         .collect::<String>();
     assert!(wire.contains("\"text\":\"cannot help\""));
+}
+
+fn zen_refusal(status: StatusCode, kind: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::RETRY_AFTER, "3600")
+        .body(Body::from(
+            json!({"type":"error","error":{"type":kind,"message":"Free usage limit reached."}})
+                .to_string(),
+        ))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_zen_free_refusal_is_named_only_when_every_model_failed() {
+    for (status, kind, named) in [
+        (StatusCode::TOO_MANY_REQUESTS, "FreeUsageLimitError", true),
+        (StatusCode::FORBIDDEN, "FreeTierError", true),
+        (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", false),
+    ] {
+        let state = audit_fixtures(
+            zen_refusal(status, kind),
+            zen_refusal(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+        );
+        let response = route_chat_with_candidates(
+            &state,
+            &HeaderMap::new(),
+            json!({"messages":[]}),
+            vec![audit_candidate("first"), audit_candidate("second")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{kind}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("All Auto Router models failed"),
+            "{message}"
+        );
+        assert_eq!(message.contains("OpenCode Zen"), named, "{kind}: {message}");
+        assert_eq!(body["error"]["attempts"].as_array().unwrap().len(), 2);
+
+        // The next message arrives while both models cool down.
+        let response = route_chat_with_candidates(
+            &state,
+            &HeaderMap::new(),
+            json!({"messages":[]}),
+            vec![audit_candidate("first"), audit_candidate("second")],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{kind}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        assert_eq!(message.contains("OpenCode Zen"), named, "{kind}: {message}");
+        assert_eq!(
+            message.contains("cooling down"),
+            !named,
+            "{kind}: {message}"
+        );
+
+        // A group without the refused model keeps the plain answer.
+        if named {
+            let response = route_chat_with_candidates(
+                &state,
+                &HeaderMap::new(),
+                json!({"messages":[]}),
+                vec![audit_candidate("second")],
+            )
+            .await;
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("cooling down"), "{kind}: {message}");
+        }
+    }
+
+    let state = audit_fixtures(
+        zen_refusal(StatusCode::TOO_MANY_REQUESTS, "FreeUsageLimitError"),
+        audit_chat_json(
+            json!({"choices":[{"message":{"role":"assistant","content":"backup"},"finish_reason":"stop"}]}),
+        ),
+    );
+    let response = route_chat_with_candidates(
+        &state,
+        &HeaderMap::new(),
+        json!({"messages":[]}),
+        vec![audit_candidate("first"), audit_candidate("second")],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["X-EchoBird-Routed-Via"],
+        "second/second-model"
+    );
 }

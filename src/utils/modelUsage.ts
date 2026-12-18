@@ -6,7 +6,27 @@ export const quotaPeriodKeys: Record<NonNullable<UsageQuota['period']>, TKey> = 
   daily: 'model.quota.daily',
   weekly: 'model.quota.weekly',
   monthly: 'model.quota.monthly',
+  billingCycle: 'model.quota.billingCycle',
+  session: 'model.quota.session',
 };
+
+export function balanceLabelKey(quota: UsageQuota): TKey {
+  return quota.spent ? 'model.quota.used' : 'model.balance';
+}
+
+export function quotaAmounts(
+  amounts: NonNullable<UsageQuota['amounts']>,
+  locale: string,
+  t: (key: TKey) => string,
+  compact = false
+): string {
+  const number = new Intl.NumberFormat(locale, {
+    notation: compact && amounts.unit === 'Credits' ? 'compact' : 'standard',
+    maximumFractionDigits: 2,
+  });
+  const unit = amounts.unit === 'Credits' ? t('agent.credits') : amounts.unit;
+  return `${t('model.quota.used')} ${number.format(amounts.used)} · ${t('model.quota.remaining')} ${number.format(amounts.remaining)} ${unit}`;
+}
 
 export function quotaPercent(quota: UsageQuota): number | null {
   if (!Number.isFinite(quota.percentage)) return null;
@@ -27,14 +47,19 @@ export function compactCountdown(resetAt: number, now: number): string {
   return `${minutes}m`;
 }
 
-export function compactModelUsage(usage: ModelUsageData, now: number): string {
+export function primaryQuota(usage: ModelUsageData): UsageQuota | undefined {
   const quotas = usage.quotas.filter((quota) => quota.balance == null);
-  const primary =
+  return (
     quotas.find((quota) => quota.period === 'fiveHour') ??
     quotas.find((quota) => quota.period === 'daily') ??
-    quotas[0];
+    quotas[0]
+  );
+}
+
+export function compactModelUsage(usage: ModelUsageData, now: number): string {
+  const primary = primaryQuota(usage);
   if (!primary) return '';
-  const weekly = quotas.find((quota) => quota.period === 'weekly');
+  const weekly = usage.quotas.find((quota) => quota.balance == null && quota.period === 'weekly');
   // Legacy quotas may carry placeholder reset times without a known period.
   const countdown = primary.period ? compactCountdown(primary.resetAt, now) : '';
   const prefix = primary.period === 'weekly' ? '7d ' : primary.period === 'monthly' ? '1mo ' : '';

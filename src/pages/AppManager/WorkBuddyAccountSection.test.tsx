@@ -1,4 +1,3 @@
-import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { WorkBuddyAccountSection } from './WorkBuddyAccountSection';
@@ -61,10 +60,12 @@ describe('WorkBuddy account card', () => {
   it.each(['体验版', '标准版', '高级版', '旗舰版', 'Free', 'Pro', 'Team', null])(
     'shows the account tier %s above the actions',
     (plan) => {
-      expect(renderAccount({ plan })).toMatch(
-        new RegExp(
-          `>${plan || '—'}</span><span[^>]*><button[^>]*aria-label="agent.dailyCreditsClaimed test@example.com"`
-        )
+      const markup = renderAccount({ plan });
+      const planIndex = markup.indexOf(`>${plan || '—'}</span>`);
+      expect(planIndex).toBeGreaterThan(-1);
+      expect(planIndex).toBeLessThan(markup.indexOf('aria-label="agent.baseCredits"'));
+      expect(markup.indexOf('aria-label="agent.baseCredits"')).toBeLessThan(
+        markup.indexOf('aria-label="agent.dailyCreditsClaimed test@example.com"')
       );
     }
   );
@@ -79,7 +80,7 @@ describe('WorkBuddy account card', () => {
       expect(markup).toContain('agent.rewardCredits');
       expect(markup.includes('agent.dailyCreditsClaimed')).toBe(edition === 'workbuddy');
       expect(markup).toContain('aria-checked="true"');
-      expect(markup).toContain('grid h-12');
+      expect(markup).toContain('grid h-14');
       expect(markup).not.toContain('title=');
       expect(markup).not.toContain('tooltip');
       expect(markup).not.toContain('cursor-');

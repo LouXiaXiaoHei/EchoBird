@@ -4,7 +4,7 @@
 
 <h1 align="center">EchoBird</h1>
 
-<p align="center"><strong>ChatGPT、Codex CLI、Claude Code 多账号切换</strong> · 多模型智能路由与故障自动切换 · AI 工具一键安装</p>
+<p align="center">一站式 AI 桌面应用：一键安装 Claude Code、Codex CLI、DeepSeek 等工具，管理 AI 账号与额度，多模型智能路由并自动故障切换，支持语音输入和运行本地大模型。彩蛋：一只随你使用 AI 而成长的 Token 宠物。</p>
 
 <p align="center">
   <a href="https://github.com/edison7009/EchoBird/releases">
@@ -60,11 +60,11 @@
   </tr>
   <tr>
     <td width="150" align="center">
-      <a href="https://sidrune.ai/register?source=github&amp;campaign=github-echobird&amp;promo=ECHOBIRD"><img src="docs/sponsors/sidrune.png" width="92" alt="Sidrune AI" /></a>
+      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/sponsors/sidrune-white.png"><img src="docs/sponsors/sidrune-black.png" width="92" alt="Sidrune AI" /></picture></a>
     </td>
     <td>
-      <a href="https://sidrune.ai/register?source=github&amp;campaign=github-echobird&amp;promo=ECHOBIRD"><strong>Sidrune AI</strong></a><br/>
-      Sidrune AI中转站帮助个人开发者与企业，通过统一API接入并管理全球主流AI模型；通过多线路动态调度提升可用性，模型表现、响应时间与费用透明可查。使用Fable 5.1时，相较Claude官方API费用，Sidrune AI最高可节省约90%
+      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><strong>Sidrune AI</strong></a><br/>
+      一个入口，接入多种 AI 模型。通过专属链接注册即送$3美元试用额度，限200名新用户，送完即止。CC Max约1.5折（Claude-Max-cc组，仅适用于Claude Code），GPT限时福利组低至0.15折，适用模型与分组以模型广场为准。支持开票及对公转账。
     </td>
   </tr>
 </table>
@@ -77,11 +77,28 @@
 
 很多朋友让我帮他们安装 **Claude Code**、**OpenClaw**、**Hermes Agent**……不但每个人的系统都不一样,甚至有些人还抠门到不愿花钱买大模型,安装和解释起来都特别费劲。于是我开发了这个叫「EchoBird」的 Agent —— 灵感来自《赛博朋克 2077》里那位聪慧过人、总能帮主角搞定一切技术难题的天才女助理 **Songbird**…
 
-<p align="center">
-  <img src="docs/screenshots/app-desktop-overview.webp" alt="EchoBird 应用桌面 — 账号与模型切换" width="820" />
-  <br/>
-  <sub><strong>应用桌面 — 账号与模型切换</strong></sub>
-</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/desktop-cn-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-cn-dark.png">
+          <img alt="应用桌面 — 中文" src="docs/screenshots/desktop-cn-light.png" width="100%">
+        </picture>
+      </a>
+      <br><sub>中文</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/desktop-en-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-en-dark.png">
+          <img alt="应用桌面 — English" src="docs/screenshots/desktop-en-light.png" width="100%">
+        </picture>
+      </a>
+      <br><sub>English</sub>
+    </td>
+  </tr>
+</table>
 
 ## 亮点
 
@@ -91,7 +108,7 @@ EchoBird 提供 **4 大场景**,共享一个 **模型数据中枢** —— **一
 
 - **安装与修复** —— 让 AI 帮你安装与修复主流 AI 工具(Claude Code、OpenClaw、Hermes Agent 等);本地与远程都支持
 - **一键本地大模型** —— 内置 vLLM / SGLang / llama.cpp 三引擎,选好量化版本按下 START 就能跑
-- **我的 AI 项目** —— 你自己 Vibe Coding 的应用或游戏,在 EchoBird 里统一接入与管理
+- **插件 Hub（开发者预览）** —— 安装已审核的社区插件，或从仓库、本地目录添加自定义扩展
 - **应用管理** —— 所有跟 AI / Agent 有关的应用或游戏一键启动与管理
 
 ### 共享地基
@@ -122,7 +139,7 @@ EchoBird 的**智能路由（Smart Router）**用一个本地 API 汇总多个�
 
 智能路由切换的是已配置的模型 API，不会自动轮换已保存的登录账号。ChatGPT / Codex CLI 接入第三方模型需要 **Responses API**，当前智能路由尚未提供此接口；这两个工具请使用账号切换，或直接接入支持 Responses 的服务商。
 
-[在官网了解多账号切换与智能路由](https://echobird.ai/#accounts-and-routing)。
+[在官网了解多账号切换与智能路由](https://echobird.ai/zh/#smart-access)。
 
 ## 支持的工具 —— 一键安装、一键切换模型
 
@@ -163,11 +180,11 @@ Gemini Desktop · Coffee CLI
   <img alt="模型中心" src="docs/screenshots/model-cn-light.png" width="100%">
 </picture>
 
-### 应用管理 —— 所有 AI / Agent 应用一键启动与管理
+### 应用桌面 —— 所有 AI / Agent 应用一键启动与管理
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-cn-dark.png">
-  <img alt="应用管理" src="docs/screenshots/app-cn-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-cn-dark.png">
+  <img alt="应用桌面" src="docs/screenshots/desktop-cn-light.png" width="100%">
 </picture>
 
 ### 本地大模型 —— 在自己机器上跑

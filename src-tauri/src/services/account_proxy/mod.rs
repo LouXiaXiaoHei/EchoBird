@@ -1,37 +1,52 @@
 //! Account credentials stay in the backend. These adapters never switch native clients.
 
+pub(crate) mod antigravity_voice;
+pub(crate) mod audio_format;
 mod bridge;
+pub(crate) mod claude_voice;
 mod cline;
 mod codearts;
+pub(crate) mod codearts_voice;
+pub(crate) mod codex_voice;
+pub(crate) mod cursor_voice;
 mod devin;
+pub(crate) mod devin_voice;
 mod doubao;
+pub(crate) mod doubao_voice;
+pub(crate) mod dumate_voice;
 mod grok;
+pub(crate) mod grokbot_voice;
+pub(crate) mod kilo_voice;
 mod kiro;
 mod minimax;
+pub(crate) mod minimax_voice;
 mod protocol;
 mod providers;
 mod qoder;
+pub(crate) mod qoder_voice;
+pub(crate) mod qwenwork_voice;
 mod responses;
-mod signatures;
 mod tools;
 mod trae;
+pub(crate) mod trae_global_voice;
+pub(crate) mod trae_voice;
+pub(crate) mod voice;
+pub(crate) mod workbuddy_voice;
 mod zcode;
 
-use axum::{
-    body::Body,
-    http::{header, HeaderValue, StatusCode},
-    response::Response,
-};
-use serde_json::{json, Value};
+use axum::{http::StatusCode, response::Response};
+use serde_json::Value;
 
 use crate::models::model::AccountProvider;
 
 pub(crate) use codearts::signed_headers as codearts_signed_headers;
+pub(crate) use zcode::bind_session as bind_zcode_session;
 
 pub(crate) fn connection_base(
     provider: AccountProvider,
     metadata: &Value,
 ) -> Result<String, ProxyError> {
+    require_text_provider(provider)?;
     use AccountProvider::*;
     match provider {
         ClaudeCode => Ok("https://api.anthropic.com".into()),
@@ -70,22 +85,27 @@ pub(crate) use providers::{context_limit_error, stream_error};
 pub use responses::{chat_to_responses, chat_to_responses_with_tools, responses_to_chat};
 pub(crate) use responses::{normalize_responses_tool_rounds, GoogleThought};
 
-pub(crate) fn chat_request_to_responses(body: &Value, model: &str) -> Value {
-    protocol::chat_to_responses(body, model)
+pub(crate) fn declares_hosted_tools(body: &Value) -> bool {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|tool| tools::is_hosted(tool["type"].as_str().unwrap_or_default()))
 }
 
 pub(crate) async fn convert_public_model_stream(
     response: reqwest::Response,
     model: &str,
     streaming: bool,
-    responses: bool,
 ) -> Result<Response, ProxyError> {
-    let protocol = if responses {
-        protocol::WireProtocol::Responses
-    } else {
-        protocol::WireProtocol::Chat
-    };
-    providers::converted(response, protocol, model, streaming, true).await
+    providers::converted(
+        response,
+        protocol::WireProtocol::Chat,
+        model,
+        streaming,
+        true,
+    )
+    .await
 }
 
 pub(crate) fn forget_preparation_metadata(provider: AccountProvider, account_id: &str) {
@@ -159,65 +179,28 @@ pub fn strip_response_metadata(body: &mut Value) {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ProxyError {
-    pub status: StatusCode,
-    pub message: String,
-    pub error_code: Option<String>,
-    pub error_type: Option<String>,
-    pub retry_after: Option<HeaderValue>,
-    pub model_scope: bool,
+// The error type and its response helpers live in the shared `echo-gateway` crate.
+pub(crate) use echo_gateway::error::{json_response, stream_response};
+pub use echo_gateway::error::{ProxyError, ProxyFailureMetadata};
+
+pub(crate) fn require_text_provider(provider: AccountProvider) -> Result<(), ProxyError> {
+    if matches!(
+        provider,
+        AccountProvider::QwenWork
+            | AccountProvider::QwenWorkCn
+            | AccountProvider::Cursor
+            | AccountProvider::GrokBot
+    ) {
+        return Err(ProxyError::new(
+            StatusCode::BAD_REQUEST,
+            "This account source only supports speech transcription",
+        ));
+    }
+    Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ProxyFailureMetadata {
-    pub model_scope: bool,
-}
-
-impl std::fmt::Display for ProxyError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ProxyError {}
-
-impl ProxyError {
-    pub(crate) fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self {
-            status,
-            message: message.into(),
-            error_code: None,
-            error_type: None,
-            retry_after: None,
-            model_scope: false,
-        }
-    }
-
-    pub fn into_response(self) -> Response {
-        let mut error = json!({"message":self.message,"type":self.error_type.as_deref().unwrap_or("upstream_error")});
-        if let Some(code) = self.error_code {
-            error["code"] = json!(code);
-        }
-        let mut response = json_response(&json!({"error":error}));
-        *response.status_mut() = self.status;
-        if let Some(retry_after) = self.retry_after {
-            response
-                .headers_mut()
-                .insert(header::RETRY_AFTER, retry_after);
-        }
-        response.extensions_mut().insert(ProxyFailureMetadata {
-            model_scope: self.model_scope,
-        });
-        response
-    }
-
-    pub(crate) fn upstream(error: impl std::fmt::Display) -> Self {
-        Self::new(
-            StatusCode::BAD_GATEWAY,
-            format!("Account upstream failed: {error}"),
-        )
-    }
+pub(crate) async fn warm_up_claude(credentials: &Value, executable: &str) -> Result<(), String> {
+    bridge::warm_up(credentials, executable).await
 }
 
 pub async fn route(
@@ -227,6 +210,7 @@ pub async fn route(
     body: Value,
     client: &reqwest::Client,
 ) -> Result<Response, ProxyError> {
+    require_text_provider(provider)?;
     if matches!(
         provider,
         AccountProvider::DoubaoWork | AccountProvider::Dola
@@ -262,6 +246,7 @@ pub async fn route_responses(
     body: Value,
     client: &reqwest::Client,
 ) -> Result<Option<Response>, ProxyError> {
+    require_text_provider(provider)?;
     if provider == AccountProvider::Grok {
         return grok::route_responses(credentials, model, body, client)
             .await
@@ -275,6 +260,7 @@ pub async fn list_models(
     credentials: Value,
     client: &reqwest::Client,
 ) -> Result<Vec<String>, ProxyError> {
+    require_text_provider(provider)?;
     if matches!(
         provider,
         AccountProvider::DoubaoWork | AccountProvider::Dola
@@ -305,24 +291,56 @@ pub async fn list_models(
     }
 }
 
-pub(crate) fn json_response(value: &Value) -> Response {
-    Response::builder()
-        .header("content-type", "application/json")
-        .body(Body::from(value.to_string()))
-        .expect("fixed response headers")
-}
-
-pub(crate) fn stream_response(body: Body) -> Response {
-    Response::builder()
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .body(body)
-        .expect("fixed response headers")
-}
-
 #[cfg(test)]
 mod connection_tests {
     use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn speech_only_sources_never_enter_text_gateways() {
+        let client = reqwest::Client::new();
+        for provider in [
+            AccountProvider::QwenWork,
+            AccountProvider::QwenWorkCn,
+            AccountProvider::Cursor,
+            AccountProvider::GrokBot,
+        ] {
+            assert_eq!(
+                connection_base(provider, &Value::Null).unwrap_err().status,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                list_models(provider, Value::Null, &client)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                route(provider, Value::Null, "model", Value::Null, &client)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(
+                route_responses(provider, Value::Null, "model", Value::Null, &client)
+                    .await
+                    .unwrap_err()
+                    .status,
+                StatusCode::BAD_REQUEST
+            );
+            assert!(crate::services::account_model_sources::list_models(
+                &crate::models::model::AccountSource {
+                    provider,
+                    account_id: "not-saved".into(),
+                }
+            )
+            .await
+            .unwrap_err()
+            .contains("only supports speech"));
+        }
+    }
 
     #[test]
     fn connection_targets_cover_all_providers_and_saved_regions_without_authentication() {

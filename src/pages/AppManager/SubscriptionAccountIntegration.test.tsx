@@ -142,6 +142,9 @@ beforeEach(() => {
     ['get_tool_install_index', () => '{"ids":[]}'],
     ['list_minimax_accounts', () => [mini, miniGlobal]],
     ['list_qoder_accounts', (args) => [qoder(args.edition as 'qoder' | 'qodercn')]],
+    // Claiming everything reaches the other provider's rows as well.
+    ['claim_minimax_daily_credits', (args) => (args.accountId === mini.id ? mini : miniGlobal)],
+    ['claim_qoder_daily_credits', (args) => qoder(args.edition as 'qoder' | 'qodercn')],
   ]);
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
     handlers.get(command)?.(args ?? {})
@@ -429,7 +432,7 @@ it.each(tools)(
     const applied = calls(minimax ? 'switch_minimax_account' : 'switch_qoder_account');
     expect(applied).toHaveLength(1);
     expect(applied[0][1].toolId).toBe(tool);
-    expect(calls('start_tool')).toHaveLength(minimax ? 0 : 1);
+    expect(calls('start_tool')).toHaveLength(0);
     expect(calls('apply_model_to_tool')).toHaveLength(0);
     expect(state.isLaunching).toBe(false);
   }
@@ -451,6 +454,31 @@ it('MiniMax CLI selects the common working directory before applying an account'
     cwd: 'E:/fixture-project',
   });
   expect(state.isLaunching).toBe(false);
+});
+
+it('a fixed launch folder skips the picker and leaves the folder to the backend', async () => {
+  await mount('minimaxcode');
+  handlers.set('get_cli_launch_settings', () => ({
+    minimaxcode: { preset: '', directoryMode: 'fixed', directory: 'D:/work', terminal: 'auto' },
+  }));
+  await act(async () => {
+    await state.handleLaunch();
+  });
+  expect(folderPicker).not.toHaveBeenCalled();
+  expect(calls('switch_minimax_account')).toHaveLength(1);
+  expect(calls('start_tool')[0][1]).toMatchObject({ toolId: 'minimaxcode', cwd: null });
+});
+
+it('unreadable launch settings fall back to asking for a folder', async () => {
+  await mount('minimaxcode');
+  handlers.set('get_cli_launch_settings', () => {
+    throw new Error('unreadable');
+  });
+  await act(async () => {
+    await state.handleLaunch();
+  });
+  expect(folderPicker).toHaveBeenCalledTimes(1);
+  expect(calls('start_tool')[0][1]).toMatchObject({ cwd: 'E:/fixture-project' });
 });
 
 it('MiniMax CLI cancellation prevents both account apply and launch', async () => {

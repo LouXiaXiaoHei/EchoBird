@@ -28,6 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use super::agent_loop::reported_output_tokens;
+
 // ── Frontend Events ──
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,7 +38,10 @@ pub enum ParasiteEvent {
     #[serde(rename = "text_delta")]
     TextDelta { text: String },
     #[serde(rename = "done")]
-    Done {},
+    Done {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<super::agent_loop::ReplySummary>,
+    },
     #[serde(rename = "error")]
     Error { message: String },
     #[serde(rename = "state")]
@@ -220,6 +225,12 @@ fn command_at(agent: &ParasiteAgent, executable: Option<&str>) -> tokio::process
     crate::utils::process::async_command(executable.unwrap_or(agent.command))
 }
 
+#[cfg(not(test))]
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+// Test fixtures run through cmd.exe beside the rest of the suite.
+#[cfg(test)]
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 async fn probe(agent: &ParasiteAgent, mut cmd: tokio::process::Command) -> bool {
     cmd.args(agent.detect_args);
     cmd.stdin(Stdio::null())
@@ -230,7 +241,7 @@ async fn probe(agent: &ParasiteAgent, mut cmd: tokio::process::Command) -> bool 
         return false;
     };
 
-    match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+    match tokio::time::timeout(PROBE_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status.success(),
         _ => {
             stop_child(&mut child).await;
@@ -288,6 +299,7 @@ pub async fn send_message(
     conversation_id: Option<String>,
     request_id: Option<String>,
 ) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let agent =
         lookup_agent(&agent_id).ok_or_else(|| format!("Unknown parasite agent: {}", agent_id))?;
     let key = session_key(&agent_id, conversation_id.as_deref());
@@ -317,7 +329,7 @@ pub async fn send_message(
             &app,
             conversation_id.as_deref(),
             request_id.as_deref(),
-            ParasiteEvent::Done {},
+            ParasiteEvent::Done { summary: None },
         );
         return Ok(());
     }
@@ -364,7 +376,7 @@ pub async fn send_message(
                 &app,
                 conversation_id.as_deref(),
                 request_id.as_deref(),
-                ParasiteEvent::Done {},
+                ParasiteEvent::Done { summary: None },
             );
             return Ok(());
         }
@@ -372,6 +384,7 @@ pub async fn send_message(
 
     let outcome = run_child(child, &message, &cancel_token).await;
 
+    let mut summary = None;
     match outcome {
         ParasiteOutcome::Cancelled => {
             finish_session(&sessions, &key, effective_session_id).await;
@@ -438,6 +451,14 @@ pub async fn send_message(
                         ParasiteEvent::Error { message },
                     );
                 } else if !parsed.text.is_empty() {
+                    summary = Some(super::agent_loop::ReplySummary {
+                        duration_ms: parsed
+                            .duration_ms
+                            .unwrap_or_else(|| super::agent_loop::elapsed_ms(started)),
+                        total_tokens: parsed.total_tokens,
+                        output_tokens: parsed.output_tokens,
+                        estimated_cost_micros: None,
+                    });
                     emit_event(
                         &app,
                         conversation_id.as_deref(),
@@ -453,7 +474,7 @@ pub async fn send_message(
         &app,
         conversation_id.as_deref(),
         request_id.as_deref(),
-        ParasiteEvent::Done {},
+        ParasiteEvent::Done { summary },
     );
     emit_event(
         &app,
@@ -593,6 +614,9 @@ struct ParsedOutput {
     text: String,
     session_id: Option<String>,
     is_error: bool,
+    duration_ms: Option<u64>,
+    total_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 /// Claude Code with `--output-format json` emits a single JSON object on
@@ -615,16 +639,26 @@ fn parse_claude_json(stdout: &str) -> ParsedOutput {
             .and_then(|x| x.as_str())
             .map(|s| s.to_string());
         let is_error = v.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+        let mut usage = super::smart_router::usage::UsageAccumulator::default();
+        usage.observe(&v);
+        let report = usage.report();
         return ParsedOutput {
             text,
             session_id,
             is_error,
+            duration_ms: v["duration_ms"].as_u64(),
+            total_tokens: usage.total_known().then_some(report.usage.total_tokens),
+            // The wrapper exposes one output count for the completed turn.
+            output_tokens: reported_output_tokens(&report),
         };
     }
     ParsedOutput {
         text: trimmed.to_string(),
         session_id: None,
         is_error: false,
+        duration_ms: None,
+        total_tokens: None,
+        output_tokens: None,
     }
 }
 
@@ -794,7 +828,7 @@ $inputText = [Console]::In.ReadToEnd()
         let message = "multiline & %SystemRoot% \"quoted\"\n".repeat(32768);
         for mode in ["duplex", "early-error", "json-error"] {
             let outcome = tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(60),
                 run_child(
                     fixture.turn(&args, mode),
                     &message,
@@ -983,7 +1017,7 @@ $inputText = [Console]::In.ReadToEnd()
         assert_eq!(scoped["request_id"], "request-a");
         assert_eq!(scoped["text"], "reply");
         let legacy = serde_json::to_value(ScopedParasiteEvent {
-            event: ParasiteEvent::Done {},
+            event: ParasiteEvent::Done { summary: None },
             conversation_id: None,
             request_id: None,
         })

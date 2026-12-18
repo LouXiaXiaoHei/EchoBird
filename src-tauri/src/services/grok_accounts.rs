@@ -9,6 +9,7 @@ use std::{
 };
 
 pub(crate) mod proxy;
+mod quota;
 mod storage;
 
 static PENDING: OnceLock<Mutex<Option<Pending>>> = OnceLock::new();
@@ -23,6 +24,8 @@ pub struct Account {
     pub id: String,
     pub email: String,
     pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<quota::Quota>,
     pub active: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -91,6 +94,7 @@ fn summary(key: &str, auth: &Value, active: bool) -> Result<Account, String> {
         id,
         email,
         plan: None,
+        quota: None,
         active,
     })
 }
@@ -99,10 +103,10 @@ fn save(key: &str, auth: &Value) -> Result<Account, String> {
     if row["oidc_issuer"] != "https://auth.x.ai"
         || row["user_id"]
             .as_str()
-            .map_or(true, |id| id.trim().is_empty())
+            .is_none_or(|id| id.trim().is_empty())
         || row["key"]
             .as_str()
-            .map_or(true, |token| token.trim().is_empty())
+            .is_none_or(|token| token.trim().is_empty())
     {
         return Err("accountError.invalidAccount".into());
     }
@@ -125,6 +129,7 @@ fn save_at(dir: &std::path::Path, key: &str, auth: &Value) -> Result<Account, St
     if path.exists() {
         let previous: Saved = super::cursor_auth::read(&path)?;
         a.plan = previous.summary.plan;
+        a.quota = previous.summary.quota;
     }
     let saved = Saved {
         summary: a.clone(),
@@ -136,6 +141,20 @@ fn save_at(dir: &std::path::Path, key: &str, auth: &Value) -> Result<Account, St
     super::cursor_auth::write(&path, &saved)?;
     proxy::forget_pending(&path);
     Ok(a)
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    let account: Account =
+        serde_json::from_value(value["summary"].clone()).map_err(|_| "backupError.format")?;
+    let key = value["key"].as_str().ok_or("backupError.format")?;
+    let auth: Value = serde_json::from_str(value["auth"].as_str().ok_or("backupError.format")?)
+        .map_err(|_| "backupError.format")?;
+    let summary = summary(key, &serde_json::json!({key:auth}), false)?;
+    let legacy = format!("{:x}", Sha256::digest(key));
+    if account.id != summary.id && account.id != legacy {
+        return Err("backupError.format".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -281,6 +300,7 @@ pub async fn refresh(id: &str) -> Result<Account, String> {
             native.as_deref(),
             SETTINGS_URL,
             TOKEN_URL,
+            Some(quota::URL),
         )
         .await
     })
@@ -386,13 +406,14 @@ async fn refresh_at(
     settings_url: &str,
     token_url: &str,
 ) -> Result<Account, String> {
-    refresh_with_native(path, Some(native_path), settings_url, token_url).await
+    refresh_with_native(path, Some(native_path), settings_url, token_url, None).await
 }
 async fn refresh_with_native(
     path: &Path,
     native_path: Option<&Path>,
     settings_url: &str,
     token_url: &str,
+    quota_url: Option<&str>,
 ) -> Result<Account, String> {
     let mut session = proxy::Session::open(path, native_path).await?;
     let client = proxy::client()?;
@@ -417,16 +438,60 @@ async fn refresh_with_native(
         .map(str::trim)
         .filter(|plan| !plan.is_empty())
         .ok_or("accountError.format")?;
+    let quota = if let (Some(url), Some(key)) = (quota_url, session.saved.auth["key"].as_str()) {
+        quota::read(&client, url, key).await
+    } else {
+        None
+    };
     let _store = ACCOUNT_LOCK.lock().map_err(|_| "accountError.busy")?;
     let mut latest = proxy::current(path)?;
     if latest.auth != session.saved.auth {
         return Err("accountError.cancelled".into());
+    }
+    if quota.is_some() || latest.summary.plan.as_deref() != Some(plan) {
+        latest.summary.quota = quota;
     }
     latest.summary.plan = Some(plan.into());
     super::cursor_auth::write(path, &latest)?;
     proxy::forget_pending(path);
     Ok(latest.summary)
 }
+pub(crate) fn import_native() -> Result<super::auto_import::native::Counts, String> {
+    let path = auth_path()?;
+    if !path.exists() {
+        return Ok(Default::default());
+    }
+    let auth: Value = super::cursor_auth::read(&path)?;
+    let object = auth.as_object().ok_or("accountError.format")?;
+    let _guard = ACCOUNT_LOCK.lock().map_err(|_| "accountError.busy")?;
+    let dir = store()?;
+    let mut existing = list_at(&dir, Path::new(""))?;
+    let mut counts = super::auto_import::native::Counts::default();
+    for (key, row) in object {
+        counts.record((|| {
+            if row["oidc_issuer"] != "https://auth.x.ai"
+                || row["key"].as_str().is_none_or(str::is_empty)
+            {
+                return Err("accountError.invalidAccount".into());
+            }
+            let account = summary(key, &auth, false)?;
+            if existing.iter().any(|s| {
+                super::auto_import::native::same_account(
+                    &account.id,
+                    &account.email,
+                    &s.id,
+                    &s.email,
+                )
+            }) {
+                return Ok(Some(false));
+            }
+            existing.push(save_at(&dir, key, &auth)?);
+            Ok(Some(true))
+        })());
+    }
+    Ok(counts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

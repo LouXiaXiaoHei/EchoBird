@@ -1,3 +1,14 @@
+import { BrandEmpty } from '../../components/BrandEmpty';
+import { BrandDeckCard } from '../../components/BrandDeckCard';
+import { useBrandColour } from '../../utils/brandColour';
+import { groupSavedModels, sameKeyModels, savedSiblings } from './savedModelGroups';
+import { ModelQuotaSummary } from '../../components/ModelQuotaSummary';
+import type { ModelConfig } from '../../api/types';
+import type { ModelUsageData } from '../../api/models';
+import type { TKey } from '../../i18n';
+import '../../components/brandCards.css';
+import { QuickAddAccounts } from './QuickAddAccounts';
+import { ScanProgress } from '../../components/ScanProgress';
 import {
   useCallback,
   useContext,
@@ -9,8 +20,10 @@ import {
   type ComponentPropsWithRef,
   type RefObject,
   type PointerEventHandler,
+  type CSSProperties,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { accountProxySources } from '../../hooks/useAccountCapability';
 import {
   DndContext,
   DragOverlay,
@@ -38,14 +51,11 @@ import { CSS } from '@dnd-kit/utilities';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import {
   Box,
-  Check,
-  CircleHelp,
-  ExternalLink,
   KeyRound,
   GripVertical,
   LayoutGrid,
   List,
-  Plus,
+  Terminal,
   RefreshCw,
   SquarePen,
   Waypoints,
@@ -55,7 +65,7 @@ import {
 import * as api from '../../api/tauri';
 import * as modelApi from '../../api/models';
 import {
-  accountProxyProviders,
+  accountProviderIconSrc,
   accountModelPickerOptions,
   cacheAccountProxyModels,
   getAccountProxyModels,
@@ -66,7 +76,6 @@ import {
 import type { AccountSource } from '../../api/types';
 import type { FreeModelEntry } from '../../api/freeModels';
 import { getModelIcon } from '../../components';
-import { ModelListCard } from '../../components/ModelListCard';
 import { LatencyIndicator } from '../../components/LatencyIndicator';
 import { RoutingToggle } from '../../components/RoutingToggle';
 import { ModelIdCombobox } from '../../components/ModelIdCombobox';
@@ -79,7 +88,7 @@ import { useI18n } from '../../hooks/useI18n';
 import { useDocumentVisible } from '../../hooks/useDocumentVisible';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { ACCOUNT_NAME_MASK, useAccountPrivacyStore } from '../../stores/accountPrivacyStore';
-import { AccountProxyPanel, openAccountModelForm } from './AccountProxyPanel';
+import { AccountProxyPanel } from './AccountProxyPanel';
 import { modelLatencyColor } from '../../utils/modelLatency';
 import { useModelNexus } from '../ModelNexus/context';
 import { accountProxyIdentityLabel, accountProxyPlanLabel } from '../AppManager/accountPlanLabel';
@@ -88,12 +97,14 @@ import { AppManagerContext } from '../AppManager/context';
 import './FreeModels.css';
 import { type RouteModelNode, providerRank, useFreeModels } from './provider';
 import { useRouteResponseTests } from './useRouteResponseTests';
+import { RouterTerminal } from './RouterTerminal';
 import { RouterGroups } from './RouterGroups';
 export { FreeModelsProvider, useFreeModels } from './provider';
 
 const NODE_COLUMN_GAP = 24;
+const NODE_MIN_WIDTH = 240;
 
-const NODE_ROW_GAP = 36;
+const NODE_ROW_GAP = NODE_COLUMN_GAP;
 
 const NODE_SIDE_PADDING = 0;
 
@@ -108,8 +119,6 @@ const HUB_ARROW_LINE_GAP = 2;
 const ROUTER_ACTIVITY_POLL_MS = 750;
 
 const ROUTER_ACTIVITY_GRACE_MS = 2200;
-
-const ACCOUNT_PROXY_RISK_ACKNOWLEDGED_KEY = 'echobird-account-proxy-risk-acknowledged';
 
 const ROUTER_REMOVE_DROP_ID = 'router-remove-drop-zone';
 
@@ -165,6 +174,8 @@ export function FreeModelsTitleActions() {
   const { t } = useI18n();
   const { layout, setLayout, activeDragId } = useFreeModels();
   const [showHelp, setShowHelp] = useState(false);
+  const smartAccessTab = useNavigationStore((state) => state.smartAccessTab);
+  const setSmartAccessTab = useNavigationStore((state) => state.setSmartAccessTab);
 
   useEffect(() => {
     if (!showHelp) return;
@@ -177,45 +188,71 @@ export function FreeModelsTitleActions() {
 
   return (
     <div className="flex shrink-0 items-center gap-3">
-      <AccountPrivacyButton />
-      <ViewModeTabGroup
-        role="group"
-        aria-label={t('freeModels.layout.label')}
-        className="view-mode-tabs flex h-9 overflow-hidden rounded-button border border-cyber-border"
-      >
-        {(['cards', 'list'] as const).map((mode) => {
-          const Icon = mode === 'cards' ? LayoutGrid : List;
-          return (
-            <button
-              key={mode}
-              type="button"
-              aria-label={t(
-                mode === 'cards' ? 'freeModels.layout.cards' : 'freeModels.layout.list'
-              )}
-              aria-pressed={layout === mode}
-              disabled={activeDragId !== null}
-              onClick={() => setLayout(mode)}
-              className={`view-mode-tab flex w-9 items-center justify-center transition-[color] ${layout === mode ? 'bg-cyber-elevated text-cyber-text' : 'text-cyber-text-secondary hover:text-cyber-text'}`}
-            >
-              <Icon size={16} aria-hidden="true" />
-            </button>
-          );
-        })}
-      </ViewModeTabGroup>
-      <PageActionButton icon={CircleHelp} onClick={() => setShowHelp(true)} className="font-mono">
-        {t('freeModels.help')}
-      </PageActionButton>
+      <div className="flex items-center gap-2">
+        {smartAccessTab === 'configuration' && (
+          <>
+            <QuickAddAccounts />
+            <AccountPrivacyButton />
+          </>
+        )}
+        <ViewModeTabGroup
+          role="group"
+          aria-label={t('freeModels.layout.label')}
+          className="view-mode-tabs view-mode-dividers flex h-9 overflow-hidden rounded-button border border-cyber-border"
+        >
+          {(['cards', 'list', 'terminal'] as const).map((mode) => {
+            const Icon = mode === 'cards' ? LayoutGrid : mode === 'list' ? List : Terminal;
+            return (
+              <button
+                key={mode}
+                type="button"
+                aria-label={t(
+                  mode === 'cards'
+                    ? 'freeModels.layout.cards'
+                    : mode === 'list'
+                      ? 'freeModels.layout.list'
+                      : 'freeModels.layout.terminal'
+                )}
+                aria-pressed={smartAccessTab === 'configuration' && layout === mode}
+                disabled={activeDragId !== null}
+                onClick={() => {
+                  setSmartAccessTab('configuration');
+                  setLayout(mode);
+                }}
+                className={`view-mode-tab flex w-9 items-center justify-center transition-[color] ${smartAccessTab === 'configuration' && layout === mode ? 'bg-cyber-elevated text-cyber-text' : 'text-cyber-text-secondary hover:text-cyber-text'}`}
+              >
+                <Icon size={16} aria-hidden="true" />
+              </button>
+            );
+          })}
+        </ViewModeTabGroup>
+      </div>
+      <div className="flex items-center gap-2">
+        <ViewModeTabGroup className="view-mode-tabs h-9 overflow-hidden rounded-button border border-cyber-border">
+          <PageActionButton
+            onClick={() => setSmartAccessTab('statistics')}
+            aria-pressed={smartAccessTab === 'statistics'}
+            className="view-mode-tab"
+            style={{ borderWidth: 0, height: '100%' }}
+          >
+            {t('developer.statistics')}
+          </PageActionButton>
+        </ViewModeTabGroup>
+        <PageActionButton onClick={() => setShowHelp(true)}>
+          {t('freeModels.help')}
+        </PageActionButton>
+      </div>
 
       {showHelp && (
         <div className="fixed inset-0 z-[9998] flex items-center justify-center">
-          <div className="absolute inset-0 bg-black/60" onClick={() => setShowHelp(false)} />
+          <div className="absolute inset-0" onClick={() => setShowHelp(false)} />
           <div className="relative w-[520px] max-w-[90vw] border border-cyber-border/30 bg-cyber-surface shadow-2xl rounded-xl overflow-hidden">
             <div className="h-px w-full bg-cyber-border" />
             <button
               type="button"
               onClick={() => setShowHelp(false)}
               aria-label={t('btn.close')}
-              className="absolute right-5 top-5 text-cyber-text-secondary hover:text-cyber-text transition-colors"
+              className="absolute right-5 top-5 text-cyber-text-secondary close-button transition-colors"
             >
               <X size={18} />
             </button>
@@ -336,7 +373,7 @@ function RouteModelCard({
   const cardRef = useRef<HTMLDivElement>(null);
   const dragPointerDown: PointerEventHandler<HTMLElement> | undefined =
     dragHandleProps?.onPointerDown;
-  const accountProvider = accountProxyProviders.find((p) => p.id === model.accountSource?.provider);
+  const accountProvider = accountProxySources().find((p) => p.id === model.accountSource?.provider);
   const accountProviderName = accountProvider?.name ?? model.provider;
   const displayName = model.accountSource
     ? hideAccountNames
@@ -347,7 +384,7 @@ function RouteModelCard({
     : model.provider;
   const displayPlan = account ? accountProxyPlanLabel(account, t).trim() : '';
   const iconSrc = accountProvider
-    ? `/icons/tools/${accountProvider.icon}`
+    ? accountProviderIconSrc(accountProvider.icon)
     : providerIconSrc !== undefined
       ? providerIconSrc
       : getModelIcon(model.provider, model.modelId);
@@ -370,6 +407,7 @@ function RouteModelCard({
     >
       <ModelIdCombobox
         compact
+        showSelectedFreeLabel
         selectOnly
         value={model.modelId}
         options={modelIdOptions}
@@ -420,6 +458,13 @@ function RouteModelCard({
       className={`absolute inset-0 rounded-card ${list ? 'touch-pan-y' : 'touch-none'} focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-cyber-accent`}
     />
   );
+
+  // Cards on the route take their model's colour, as on the model page.
+  const colour = useBrandColour(iconSrc);
+  const brandStyle = {
+    '--brand': iconSrc ? colour.from : 'rgb(var(--accent-rgb))',
+  } as CSSProperties;
+  const neutral = !!iconSrc && colour.neutral;
 
   if (list) {
     return (
@@ -553,7 +598,8 @@ function RouteModelCard({
     <div
       ref={cardRef}
       aria-hidden={overlay || undefined}
-      className={`free-model-route-node relative min-h-[80px] rounded-card p-3 flex items-center ${hasModelPicker ? 'has-model-picker' : ''} ${active ? 'is-active' : ''} ${paused ? 'is-paused' : ''} ${overlay ? 'is-dragging shadow-2xl' : ''}`}
+      style={brandStyle}
+      className={`free-model-route-node brand-slot is-filled${neutral ? ' is-neutral' : ''} relative min-h-[80px] rounded-card flex items-center ${hasModelPicker ? 'has-model-picker' : ''} ${active ? 'is-active' : ''} ${paused ? 'is-paused' : ''} ${overlay ? 'is-dragging shadow-2xl' : ''}`}
     >
       <div
         aria-hidden="true"
@@ -568,7 +614,11 @@ function RouteModelCard({
       {activator}
       <div className="relative z-10 pointer-events-none flex w-full items-center gap-2.5">
         {iconSrc ? (
-          <img src={iconSrc} alt="" className="h-12 w-12 shrink-0 object-contain" />
+          <img
+            src={iconSrc}
+            alt=""
+            className={`h-12 w-12 shrink-0 object-contain${neutral && colour.glyph ? ' brand-slot-logo' : ''}`}
+          />
         ) : (
           <Box size={48} className="shrink-0 text-cyber-text-secondary" aria-hidden="true" />
         )}
@@ -727,15 +777,17 @@ function routeCatalogBinding(model: RouteModelNode) {
 }
 
 export function FreeModelsMain() {
-  const { activeRouterId } = useFreeModels();
+  const { layout } = useFreeModels();
   const routerFocusRef = useRef(false);
   const routerTabPositionRef = useRef<ViewModeTabPosition | null>(null);
   return (
-    <FreeModelsContent
-      key={activeRouterId}
-      routerFocusRef={routerFocusRef}
-      routerTabPositionRef={routerTabPositionRef}
-    />
+    <>
+      <FreeModelsContent
+        routerFocusRef={routerFocusRef}
+        routerTabPositionRef={routerTabPositionRef}
+      />
+      {layout === 'terminal' && <RouterTerminal />}
+    </>
   );
 }
 
@@ -746,13 +798,15 @@ function FreeModelsContent({
   routerFocusRef: { current: boolean };
   routerTabPositionRef: { current: ViewModeTabPosition | null };
 }) {
-  const activePage = useNavigationStore((state) => state.activePage);
+  const configurationActive = useNavigationStore(
+    (state) => state.activePage === 'freeModels' && state.smartAccessTab === 'configuration'
+  );
   const appManager = useContext(AppManagerContext);
   const { t } = useI18n();
   const docVisible = useDocumentVisible();
   const { showToast } = useToast();
   const confirm = useConfirm();
-  const { updateUserModel, handleCardEdit } = useModelNexus();
+  const { updateUserModel, handleCardEdit, userModels = [] } = useModelNexus();
   const {
     layout,
     activeDragId,
@@ -767,6 +821,7 @@ function FreeModelsContent({
     removeSelectedModel,
     reorderSelectedModel,
     changeSelectedModel,
+    replaceSelectedModel,
     savingModelIds,
     pausedIds,
     candidateTogglePending,
@@ -774,8 +829,17 @@ function FreeModelsContent({
   } = useFreeModels();
   const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set());
   const removalRequests = useRef(new Set<string>());
+  const currentRouterScope = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    currentRouterScope.current = {};
+    return () => {
+      currentRouterScope.current = null;
+    };
+  }, [activeRouterId]);
   const autoToggleRef = useRef(new Map<string, 'pause' | 'resume'>());
   const removeFromList = async (id: string) => {
+    const scope = currentRouterScope.current;
+    if (!scope) return;
     if (removalRequests.current.has(id)) return;
     removalRequests.current.add(id);
     setRemovingIds(new Set(removalRequests.current));
@@ -787,10 +851,12 @@ function FreeModelsContent({
         cancelText: t('btn.cancel'),
         type: 'danger',
       });
-      if (accepted) await removeSelectedModel(id);
+      if (accepted && currentRouterScope.current === scope) await removeSelectedModel(id);
     } finally {
-      removalRequests.current.delete(id);
-      setRemovingIds(new Set(removalRequests.current));
+      if (currentRouterScope.current === scope) {
+        removalRequests.current.delete(id);
+        setRemovingIds(new Set(removalRequests.current));
+      }
     }
   };
   const [routeCatalogs, setRouteCatalogs] = useState<Map<string, RouteModelCatalog>>(
@@ -801,6 +867,15 @@ function FreeModelsContent({
   const catalogRequests = useRef(new Map<string, object>());
   const catalogRevisions = useRef(new Map<string, number>());
   const loadedCatalogs = useRef(new Set<string>());
+  // Keep the router chrome mounted, but discard group-scoped view state before
+  // rendering another group. In-flight catalog replies are invalidated below.
+  const [viewRouterId, setViewRouterId] = useState(activeRouterId);
+  if (viewRouterId !== activeRouterId) {
+    setViewRouterId(activeRouterId);
+    setRemovingIds(new Set());
+    setRouteCatalogs(new Map());
+    setRefreshingCatalogs(new Set());
+  }
   const catalogBindingsKey = JSON.stringify(
     [
       ...new Set(
@@ -856,7 +931,13 @@ function FreeModelsContent({
       requests.clear();
       setRefreshingCatalogs(new Set());
     };
-  }, [catalogBindingsKey]);
+  }, [catalogBindingsKey, activeRouterId]);
+
+  useEffect(() => {
+    removalRequests.current.clear();
+    autoToggleRef.current.clear();
+    loadedCatalogs.current.clear();
+  }, [activeRouterId]);
 
   const refreshRouteCatalog = async (model: RouteModelNode) => {
     const binding = routeCatalogBinding(model);
@@ -984,8 +1065,19 @@ function FreeModelsContent({
     const provider = freeModels.find((entry) => entry.baseUrl === model.baseUrl);
     return provider ? getModelIcon(provider.provider, '') : undefined;
   };
+  // Saved models of the same key that are not on the route yet: the route card
+  // switches to one of them instead of rewriting the saved model.
+  const keySiblingsFor = (model: RouteModelNode) =>
+    savedSiblings(userModels, model.id).filter(
+      (sibling) => !selectedIds.has(sibling.internalId) && sibling.modelId
+    );
   const modelIdOptionsFor = (model: RouteModelNode) => {
     if (model.id === 'local-server') return [];
+    const siblings = keySiblingsFor(model);
+    if (siblings.length)
+      return [
+        ...new Set([model.modelId, ...siblings.map((sibling) => sibling.modelId ?? '')]),
+      ].filter(Boolean);
     if (model.accountSource) {
       const cached = getCachedAccountProxyModels(model.accountSource);
       const catalog = routeCatalogFor(model);
@@ -998,22 +1090,28 @@ function FreeModelsContent({
           : cached) ??
         fetchedModels ??
         [];
+      const options = accountModelPickerOptions(
+        models,
+        model.modelId,
+        accountFor(model)?.modelLabels
+      );
       return [
-        ...new Set([
-          model.modelId,
-          ...accountModelPickerOptions(models, model.modelId, accountFor(model)?.modelLabels),
-        ]),
+        ...new Set([...(options.includes(model.modelId) ? [] : [model.modelId]), ...options]),
       ].filter(Boolean);
     }
     const catalog = routeCatalogFor(model);
+    const options = catalog
+      ? catalog.models.map((entry) => entry.id)
+      : freeModels.filter((entry) => entry.baseUrl === model.baseUrl).map((entry) => entry.modelId);
+    // A smart-router copy of a saved key also offers that key's saved model IDs.
+    const keyIds = userModels.some((entry) => entry.internalId === model.id)
+      ? []
+      : sameKeyModels(userModels, model).map((entry) => entry.modelId ?? '');
     return [
       ...new Set([
-        model.modelId,
-        ...(catalog
-          ? catalog.models.map((entry) => entry.id)
-          : freeModels
-              .filter((entry) => entry.baseUrl === model.baseUrl)
-              .map((entry) => entry.modelId)),
+        ...(options.includes(model.modelId) ? [] : [model.modelId]),
+        ...keyIds,
+        ...options,
       ]),
     ].filter(Boolean);
   };
@@ -1026,6 +1124,25 @@ function FreeModelsContent({
       !modelIdOptionsFor(model).includes(modelId)
     )
       return;
+    const sibling = keySiblingsFor(model).find((entry) => entry.modelId === modelId);
+    if (sibling) {
+      try {
+        await replaceSelectedModel(id, {
+          internalId: sibling.internalId,
+          name: sibling.name,
+          baseUrl: sibling.baseUrl,
+          anthropicUrl: sibling.anthropicUrl,
+          apiKey: sibling.apiKey,
+          modelId: sibling.modelId ?? modelId,
+          accountSource: sibling.accountSource,
+          scope: sibling.scope,
+        });
+      } catch (error) {
+        console.error('Switch smart router model failed:', error);
+        showToast('error', t('error.requestFailed'));
+      }
+      return;
+    }
     try {
       const updated = await changeSelectedModel(id, modelId);
       if (!updated) return;
@@ -1051,7 +1168,7 @@ function FreeModelsContent({
   }, [customModels, selectedIds]);
   const responseTests = useRouteResponseTests(
     selectedModels,
-    activePage === 'freeModels' && layout === 'list',
+    configurationActive && layout === 'list',
     activeRouterId
   );
   const accountStatusByModel = useMemo(() => {
@@ -1105,7 +1222,10 @@ function FreeModelsContent({
     candidateTogglePending,
     setCandidateEnabled,
   ]);
-  useEffect(() => () => setActiveDragId(null), [setActiveDragId, activePage]);
+  useEffect(
+    () => () => setActiveDragId(null),
+    [setActiveDragId, configurationActive, activeRouterId]
+  );
   const activeDragModel = selectedModels.find((model) => model.id === activeDragId);
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -1144,10 +1264,11 @@ function FreeModelsContent({
       ? savedActivity
       : { candidateId: null, active: false, sequence: 0, updatedAtMs: 0 };
   const [activityObservedAtMs, setActivityObservedAtMs] = useState(0);
+  const showRouteActivity = layout !== 'terminal';
 
   useEffect(() => {
     let cancelled = false;
-    if (!routerEnabled || !docVisible || activePage !== 'freeModels') return;
+    if (!showRouteActivity || !routerEnabled || !docVisible || !configurationActive) return;
     let pending = false;
     let errorReported = false;
     const pollActivity = async () => {
@@ -1176,7 +1297,7 @@ function FreeModelsContent({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [routerEnabled, docVisible, activePage, activeRouterId]);
+  }, [showRouteActivity, routerEnabled, docVisible, configurationActive, activeRouterId]);
 
   const setNodeRef = useCallback((id: string, node: HTMLDivElement | null) => {
     if (node) nodeRefs.current.set(id, node);
@@ -1192,11 +1313,9 @@ function FreeModelsContent({
     setNodeColumns(
       Math.max(
         1,
-        Math.min(
-          3,
-          Math.floor(
-            (stageBox.width - NODE_SIDE_PADDING * 2 + NODE_COLUMN_GAP) / (160 + NODE_COLUMN_GAP)
-          )
+        Math.floor(
+          (stageBox.width - NODE_SIDE_PADDING * 2 + NODE_COLUMN_GAP) /
+            (NODE_MIN_WIDTH + NODE_COLUMN_GAP)
         )
       )
     );
@@ -1332,7 +1451,7 @@ function FreeModelsContent({
   }, [pausedIds]);
 
   useLayoutEffect(() => {
-    if (layout === 'list') return;
+    if (layout !== 'cards' || !docVisible || !configurationActive) return;
     const frame = requestAnimationFrame(updatePaths);
     const stage = stageRef.current;
     if (!stage) return () => cancelAnimationFrame(frame);
@@ -1343,7 +1462,7 @@ function FreeModelsContent({
       cancelAnimationFrame(frame);
       observer.disconnect();
     };
-  }, [selectedModels, nodeColumns, updatePaths, layout]);
+  }, [selectedModels, nodeColumns, updatePaths, layout, docVisible, configurationActive]);
 
   const activityIsVisible =
     routerActivity.candidateId !== null &&
@@ -1367,6 +1486,8 @@ function FreeModelsContent({
       56 +
       24
   );
+
+  if (layout === 'terminal') return null;
 
   return (
     <div
@@ -1413,7 +1534,7 @@ function FreeModelsContent({
         )}
 
         <RouterGroups
-          key={activePage}
+          key={String(configurationActive)}
           hubRef={hubRef}
           restoreFocusRef={routerFocusRef}
           tabPositionRef={routerTabPositionRef}
@@ -1427,7 +1548,7 @@ function FreeModelsContent({
                 }
                 aria-label={t('btn.pingAll')}
                 aria-busy={responseTests.isTesting || undefined}
-                className="free-model-router-list-button relative rounded-button px-3 font-mono text-xs text-cyber-text-muted disabled:opacity-50"
+                className={`free-model-router-list-button relative rounded-button px-3 font-mono text-xs text-cyber-text-muted ${selectedModels.length === 0 ? 'disabled:opacity-50' : ''}`}
               >
                 <span className={`relative top-px${responseTests.isTesting ? ' invisible' : ''}`}>
                   {t('btn.pingAll')}
@@ -1448,19 +1569,16 @@ function FreeModelsContent({
           <div
             className={`absolute inset-x-0 bottom-0 ${layout === 'cards' ? 'top-[196px]' : 'top-24'} z-10 flex items-center justify-center text-center pointer-events-none`}
           >
-            <div>
-              <div className="font-medium text-sm text-cyber-text">
-                {t('freeModels.router.emptyTitle')}
-              </div>
-              <div className="mt-2 text-xs text-cyber-text-muted">
-                {t('freeModels.router.emptyDesc')}
-              </div>
-            </div>
+            <BrandEmpty
+              icon={<Waypoints size={30} aria-hidden="true" />}
+              title={t('freeModels.router.emptyTitle')}
+              hint={t('freeModels.router.emptyDesc')}
+            />
           </div>
         ) : (
           <>
             <DndContext
-              key={activePage === 'freeModels' ? 'active' : 'hidden'}
+              key={`${activeRouterId}:${configurationActive ? 'active' : 'hidden'}`}
               sensors={sensors}
               modifiers={layout === 'list' ? [restrictRouteToVerticalAxis] : undefined}
               collisionDetection={routeCollisionDetection}
@@ -1633,78 +1751,58 @@ function FreeModelProviderRow({
   const { t } = useI18n();
   const iconSrc = getModelIcon(group.name, '');
   const keyless = group.models.every(isKeylessFreeModel);
-  const hostname = (() => {
-    try {
-      return new URL(group.baseUrl).hostname;
-    } catch {
-      return group.baseUrl;
-    }
-  })();
   const websiteUrl = group.models[0]?.websiteUrl || group.docsUrl;
   const openDocs = () => shellOpen(websiteUrl).catch(() => window.open(websiteUrl, '_blank'));
 
   return (
-    <div className="relative flex items-stretch rounded overflow-hidden bg-cyber-surface/60">
-      <button
-        type="button"
-        onClick={onAdd}
-        aria-label={`${t('freeModels.addToRouter')}: ${group.name}`}
-        aria-pressed={selected}
-        className="group/left flex-1 min-h-[64px] bg-gradient-to-r from-transparent to-transparent hover:from-cyber-text/15 hover:to-transparent transition-[background-image] duration-200"
-      />
-      <button
-        type="button"
-        onClick={openDocs}
-        aria-label={`${t('freeModels.docs')}: ${group.name}`}
-        className="group/right flex-1 min-h-[64px] bg-gradient-to-l from-transparent to-transparent hover:from-cyber-text/15 hover:to-transparent transition-[background-image] duration-200"
-      />
+    <BrandDeckCard
+      name={group.name}
+      iconSrc={iconSrc}
+      label={`${t('freeModels.addToRouter')}: ${group.name}`}
+      onClick={onAdd}
+      pressed={selected}
+      picked={selected}
+      extra={
+        keyless && (
+          <span className="brand-deck-note">
+            <KeylessModelLabel />
+          </span>
+        )
+      }
+      open={{ onClick: () => void openDocs(), label: `${t('freeModels.docs')}: ${group.name}` }}
+    />
+  );
+}
 
-      <div className="pointer-events-none absolute inset-0 flex items-center gap-3 px-3">
-        {selected ? (
-          <Check
-            size={22}
-            strokeWidth={2.5}
-            className="flex-shrink-0 text-cyber-accent group-hover/left:scale-110 transition-all"
-          />
-        ) : (
-          <Plus
-            size={22}
-            strokeWidth={2.5}
-            className="flex-shrink-0 text-cyber-text-muted group-hover/left:text-cyber-text group-hover/left:scale-110 transition-all"
-          />
-        )}
-        <div className="flex-shrink-0">
-          {iconSrc ? (
-            <img
-              src={iconSrc}
-              alt=""
-              className="w-6 h-6"
-              onError={(event) => {
-                (event.target as HTMLImageElement).style.display = 'none';
-              }}
-            />
-          ) : (
-            <div className="w-6 h-6 flex items-center justify-center text-cyber-text">
-              <Box size={22} />
-            </div>
-          )}
-        </div>
-        <div className="flex-1 min-w-0 flex flex-col justify-center">
-          <div className="flex min-w-0 items-center gap-2 text-sm font-bold leading-none">
-            <span className="min-w-0 truncate">{group.name}</span>
-            {keyless && <KeylessModelLabel />}
-          </div>
-          <div className="text-[10px] text-cyber-text-secondary truncate leading-tight mt-1 opacity-70">
-            {hostname}
-          </div>
-        </div>
-        <ExternalLink
-          size={18}
-          strokeWidth={2.25}
-          className="flex-shrink-0 text-cyber-text-muted group-hover/right:text-cyber-text group-hover/right:scale-110 transition-all"
-        />
-      </div>
-    </div>
+/** A saved key as a deck card: one more card on the route for each click. */
+function SavedKeyCard({
+  model,
+  label,
+  usage,
+  onAdd,
+  t,
+}: {
+  model: ModelConfig;
+  label: string;
+  usage?: ModelUsageData;
+  onAdd: () => void;
+  t: (key: TKey) => string;
+}) {
+  return (
+    <BrandDeckCard
+      name={model.name}
+      iconSrc={getModelIcon('', model.modelId || '') || getModelIcon(model.name, '')}
+      label={label}
+      onClick={onAdd}
+      addMark
+      extra={
+        usage && (
+          <span className="brand-deck-note">
+            <ModelQuotaSummary usage={usage} t={t} inheritColor />
+          </span>
+        )
+      }
+    />
   );
 }
 
@@ -1712,24 +1810,10 @@ export function FreeModelsPanel() {
   const { t, locale } = useI18n();
   const compactTabs = locale === 'en' || locale === 'ja';
   const { showToast } = useToast();
-  const confirm = useConfirm();
   const [activeTab, setActiveTab] = useState<'saved' | 'account' | 'free'>('saved');
-  const [accountRiskAcknowledged, setAccountRiskAcknowledged] = useState(() => {
-    try {
-      return localStorage.getItem(ACCOUNT_PROXY_RISK_ACKNOWLEDGED_KEY) === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const acknowledgeAccountRisk = (acknowledged: boolean) => {
-    setAccountRiskAcknowledged(acknowledged);
-    try {
-      localStorage.setItem(ACCOUNT_PROXY_RISK_ACKNOWLEDGED_KEY, String(acknowledged));
-    } catch {
-      // Keep the current choice if local storage is unavailable.
-    }
-  };
-  const [addingId, setAddingId] = useState<string | null>(null);
+  // One addition at a time for the whole list. A ref, not state: locking the
+  // list must not re-render or restyle the cards mid-click.
+  const adding = useRef(false);
   const setActivePage = useNavigationStore((state) => state.setActivePage);
   const modelContext = useModelNexus();
   const {
@@ -1741,26 +1825,17 @@ export function FreeModelsPanel() {
     scanProgress,
     refresh,
     addSelectedModel,
-    removeSelectedModel,
   } = useFreeModels();
   const {
     userModels,
     isLoadingModels,
     modelUsageData,
-    refreshingUsageIds,
-    isRefreshingUsage,
-    refreshSingleUsage,
-    volcAkSkMissingIds,
-    openAkskModal,
-    handleCardEdit,
-    handleCardDelete,
     setNewModelForm,
     setEditingModelId,
     setModelModalDestination,
     setShowAddModelModal,
-    setKeyDestroyed,
-    setShowApiKey,
   } = modelContext;
+  const savedGroups = useMemo(() => groupSavedModels(userModels), [userModels]);
   const providerGroups = useMemo(() => {
     const groups = new Map<string, FreeModelProviderGroup>();
     models.forEach((model) => {
@@ -1803,34 +1878,33 @@ export function FreeModelsPanel() {
     [setEditingModelId, setModelModalDestination, setNewModelForm, setShowAddModelModal]
   );
 
-  const openCustomModel = () => {
-    setNewModelForm({ name: '', baseUrl: '', anthropicUrl: '', apiKey: '', modelId: '' });
-    setEditingModelId(null);
-    setKeyDestroyed(false);
-    setShowApiKey(false);
-    setModelModalDestination('freeRouter');
-    setShowAddModelModal(true);
-  };
-
-  const addSavedModel = async (model: (typeof userModels)[number]) => {
-    if (addingId || selectedIds.has(model.internalId)) return;
-    setAddingId(model.internalId);
+  // Every click puts one more card on the route: the key's next saved model ID
+  // while one is left, then a smart-router copy of the key (as free and account
+  // models are added), whose model ID is switched on its route card.
+  const addSavedKey = async (models: (typeof userModels)[number][]) => {
+    const next = models.find((model) => !selectedIds.has(model.internalId));
+    const model = next ?? models[0];
+    if (adding.current || !model) return;
+    adding.current = true;
     try {
-      await addSelectedModel({
-        internalId: model.internalId,
-        name: model.name,
-        baseUrl: model.baseUrl,
-        anthropicUrl: model.anthropicUrl,
-        apiKey: model.apiKey,
-        modelId: model.modelId ?? '',
-        accountSource: model.accountSource,
-        scope: model.scope,
-      });
+      await addSelectedModel(
+        {
+          internalId: model.internalId,
+          name: model.name,
+          baseUrl: model.baseUrl,
+          anthropicUrl: model.anthropicUrl,
+          apiKey: model.apiKey,
+          modelId: model.modelId ?? '',
+          accountSource: model.accountSource,
+          scope: model.scope,
+        },
+        { copy: !next }
+      );
     } catch (error) {
       console.error('Add saved model to smart router failed:', error);
       showToast('error', t('freeModels.saved.addFailed'));
     } finally {
-      setAddingId(null);
+      adding.current = false;
     }
   };
 
@@ -1839,7 +1913,7 @@ export function FreeModelsPanel() {
       <div className="h-10 shrink-0 px-2 mb-2 flex items-center justify-between gap-2">
         <ViewModeTabGroup
           role="tablist"
-          className={`view-mode-tabs min-w-0 flex border border-cyber-border rounded-button overflow-hidden ${compactTabs ? 'flex-1' : ''}`}
+          className={`view-mode-tabs min-w-0 flex border border-cyber-border rounded-button overflow-hidden flex-1`}
         >
           {(['saved', 'account', 'free'] as const).map((tab, index, tabs) => (
             <button
@@ -1867,8 +1941,8 @@ export function FreeModelsPanel() {
                   );
                 tabButtons?.[next]?.focus();
               }}
-              className={`view-mode-tab min-w-0 whitespace-nowrap py-1.5 transition-[color] ${
-                compactTabs ? 'flex-auto px-[2px] text-[12px] font-sans' : 'px-3 text-sm font-mono'
+              className={`view-mode-tab cjk-btn flex-1 min-w-0 whitespace-nowrap py-1.5 transition-[color] ${
+                compactTabs ? 'px-[2px] text-[12px]' : 'px-3 text-sm'
               } ${
                 activeTab === tab
                   ? 'bg-cyber-elevated text-cyber-text'
@@ -1885,19 +1959,6 @@ export function FreeModelsPanel() {
             </button>
           ))}
         </ViewModeTabGroup>
-        <button
-          type="button"
-          disabled={activeTab === 'account' && !accountRiskAcknowledged}
-          onClick={() => {
-            if (activeTab === 'account') {
-              if (accountRiskAcknowledged) openAccountModelForm('codex', modelContext);
-            } else openCustomModel();
-          }}
-          aria-label={t('freeModels.customAdd')}
-          className="w-9 h-9 shrink-0 flex items-center justify-center border border-cyber-border rounded-button text-cyber-text-secondary enabled:hover:text-cyber-text enabled:hover:bg-cyber-elevated disabled:opacity-40 transition-colors"
-        >
-          <Plus size={16} />
-        </button>
       </div>
       <div
         role="tabpanel"
@@ -1907,7 +1968,9 @@ export function FreeModelsPanel() {
       >
         {activeTab === 'saved' ? (
           <div className="flex-1 px-2 pt-0.5 pb-2 overflow-y-auto">
-            {isLoadingModels ? (
+            {/* Only the first load shows the spinner; later reloads (after an
+                addition) keep the cards in place instead of blanking the list. */}
+            {isLoadingModels && userModels.length === 0 ? (
               <div className="h-full flex items-center justify-center" aria-busy="true">
                 <RefreshCw size={18} className="animate-spin text-cyber-text-muted" />
               </div>
@@ -1923,62 +1986,19 @@ export function FreeModelsPanel() {
                 </button>
               </div>
             ) : (
-              <div className="space-y-2">
-                {userModels.map((model) => {
-                  const selected = selectedIds.has(model.internalId);
-                  const adding = addingId === model.internalId;
+              // One card per key: model IDs saved with the same key share a card,
+              // and the route card picks among them.
+              <div className="brand-deck">
+                {savedGroups.map((group) => {
+                  // Every click adds one more card; its model ID is chosen on the route.
+                  const shown = group.models[0];
                   return (
-                    <ModelListCard
-                      key={model.internalId}
-                      model={model}
-                      onSelect={() => void addSavedModel(model)}
-                      selectionDisabled={selected || Boolean(addingId)}
-                      selectionLabel={`${t(selected ? 'freeModels.saved.added' : 'freeModels.addToRouter')}: ${model.name} — ${model.modelId ?? ''}`}
-                      selection={
-                        adding ? (
-                          <RefreshCw
-                            size={22}
-                            className="shrink-0 animate-spin text-cyber-text-muted"
-                          />
-                        ) : selected ? (
-                          <Check
-                            size={22}
-                            strokeWidth={2.5}
-                            className="shrink-0 text-cyber-accent"
-                          />
-                        ) : (
-                          <Plus
-                            size={22}
-                            strokeWidth={2.5}
-                            className="shrink-0 text-cyber-text-muted"
-                          />
-                        )
-                      }
-                      usage={modelUsageData[model.internalId]}
-                      refreshing={isRefreshingUsage || refreshingUsageIds.has(model.internalId)}
-                      onRefreshUsage={(modelId) =>
-                        volcAkSkMissingIds.has(modelId)
-                          ? openAkskModal(modelId)
-                          : refreshSingleUsage(modelId)
-                      }
-                      onEditModel={handleCardEdit}
-                      onDeleteModel={async (modelId) => {
-                        const ok = await confirm({
-                          title: t('model.deleteTitle'),
-                          message: t('model.deleteConfirm'),
-                          confirmText: t('btn.delete'),
-                          cancelText: t('btn.cancel'),
-                          type: 'danger',
-                        });
-                        if (!ok) return;
-                        try {
-                          await handleCardDelete(modelId);
-                          if (selectedIds.has(modelId)) await removeSelectedModel(modelId);
-                        } catch (error) {
-                          console.error('Delete saved router model failed:', error);
-                          showToast('error', t('error.requestFailed'));
-                        }
-                      }}
+                    <SavedKeyCard
+                      key={group.key}
+                      model={shown}
+                      label={`${t('freeModels.addToRouter')}: ${shown.name}`}
+                      usage={modelUsageData[shown.internalId]}
+                      onAdd={() => void addSavedKey(group.models)}
                       t={t}
                     />
                   );
@@ -1987,10 +2007,7 @@ export function FreeModelsPanel() {
             )}
           </div>
         ) : activeTab === 'account' ? (
-          <AccountProxyPanel
-            acknowledged={accountRiskAcknowledged}
-            onAcknowledgedChange={acknowledgeAccountRisk}
-          />
+          <AccountProxyPanel />
         ) : (
           <div className="flex-1 min-h-0 flex flex-col overflow-y-auto">
             <div className="h-10 shrink-0 px-2 flex items-center">
@@ -2010,29 +2027,19 @@ export function FreeModelsPanel() {
             </div>
             {refreshing && (
               <div className="px-2 pb-2">
-                <div className="h-1 rounded-full overflow-hidden bg-cyber-border/30">
-                  <div
-                    className="free-model-scan-progress h-full rounded-full bg-cyber-accent"
-                    style={{ width: `${Math.max(scanProgress, 0.04) * 100}%` }}
-                  />
-                </div>
-                <div className="mt-2 text-[11px] text-cyber-text-secondary truncate">
-                  {scanProvider ? (
-                    <>
-                      {t('freeModels.scanning')}
-                      {scanProvider}
-                    </>
-                  ) : (
-                    <>
-                      {t('freeModels.scanConnecting')}
-                      <span className="free-model-scan-dots" aria-hidden="true">
-                        <span>.</span>
-                        <span>.</span>
-                        <span>.</span>
-                      </span>
-                    </>
-                  )}
-                </div>
+                <ScanProgress
+                  progress={scanProgress}
+                  ariaLabel={t('freeModels.scanning')}
+                  label={
+                    scanProvider ? (
+                      <>
+                        {t('freeModels.scanning')}
+                        {scanProvider}
+                      </>
+                    ) : null
+                  }
+                  connectingLabel={t('freeModels.scanConnecting')}
+                />
               </div>
             )}
             <div className="flex-1 p-2">
@@ -2045,7 +2052,7 @@ export function FreeModelsPanel() {
                   )}
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="brand-deck">
                   {providerGroups.map((group) => (
                     <FreeModelProviderRow
                       key={group.id}

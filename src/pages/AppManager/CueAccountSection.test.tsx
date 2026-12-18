@@ -1,4 +1,3 @@
-import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ManusAccountSection } from './ManusAccountSection';
@@ -67,9 +66,8 @@ describe('Manus and Cue subscription countdown', () => {
       const markup = JSON.stringify(renderer!.toJSON());
       const displayed = hasExpiry && plan.toLowerCase() !== 'free';
       expect(markup.includes('30d0h')).toBe(displayed);
-      expect(markup).toContain(
-        displayed ? 'grid-cols-[16px_minmax(0,1fr)_100px]' : 'grid-cols-[16px_minmax(0,1fr)_44px]'
-      );
+      expect(markup).toContain('auto-rows-[16px] content-center');
+      expect(markup).not.toContain('grid-cols-[minmax(0,1fr)_100px]');
       if (tool === 'cue') {
         expect(markup).toContain('3h0m');
         expect(markup).toContain('80%');

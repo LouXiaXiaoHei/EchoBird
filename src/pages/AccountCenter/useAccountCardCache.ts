@@ -3,7 +3,7 @@ import type { AccountCardData, AccountMetric, AccountProvider } from './accountC
 
 const CACHE_KEY = 'echobird_account_card_cache';
 
-type CachedAccount = Pick<
+export type CachedAccount = Pick<
   AccountCardData,
   | 'id'
   | 'identity'
@@ -14,6 +14,7 @@ type CachedAccount = Pick<
   | 'authorizationFailed'
   | 'claimDisabled'
   | 'dailyClaimedAt'
+  | 'deviceClaimedAt'
   | 'dailyClaimed'
   | 'claimStatusExpiresAt'
   | 'showUnclaimed'
@@ -44,6 +45,7 @@ function validAccount(value: CachedAccount): boolean {
     optionalBoolean(value.dailyClaimed) &&
     optionalBoolean(value.showUnclaimed) &&
     optionalNumber(value.dailyClaimedAt) &&
+    optionalNumber(value.deviceClaimedAt) &&
     optionalNumber(value.claimStatusExpiresAt) &&
     Array.isArray(value.metrics) &&
     value.metrics.every(
@@ -82,6 +84,10 @@ function readSnapshot(locale: string): Snapshot | null {
   return null;
 }
 
+export function readCachedAccounts(locale: string): Record<string, CachedAccount[]> {
+  return readSnapshot(locale)?.providers ?? {};
+}
+
 function summarize(account: AccountCardData): CachedAccount {
   return {
     id: account.id,
@@ -104,6 +110,7 @@ function summarize(account: AccountCardData): CachedAccount {
     claimable: Boolean(account.claim),
     claimDisabled: account.claimDisabled,
     dailyClaimedAt: account.dailyClaimedAt,
+    deviceClaimedAt: account.deviceClaimedAt,
     dailyClaimed: account.dailyClaimed,
     claimStatusExpiresAt: account.claimStatusExpiresAt,
     showUnclaimed: account.showUnclaimed,
@@ -187,20 +194,44 @@ export function useAccountCardCache(
     }
   }, [active, locale, pending, providers, snapshot]);
 
+  // Clearing a row only tidies the page: the plugin keeps its saved account,
+  // so reinstalling the plugin shows it again.
+  const forget = (providerId: string, accountId: string) => {
+    setSaved((previous) => {
+      if (!previous?.providers[providerId]) return previous;
+      const next: Snapshot = {
+        ...previous,
+        providers: {
+          ...previous.providers,
+          [providerId]: previous.providers[providerId].filter(({ id }) => id !== accountId),
+        },
+      };
+      try {
+        localStorage.setItem(CACHE_KEY, JSON.stringify(next));
+      } catch {
+        // The row stays cleared for this session.
+      }
+      return next;
+    });
+  };
+
   return {
     loading: pending || !snapshot,
     providers: providers.map((provider) => ({
       ...provider,
       accounts: (snapshot?.providers[provider.id] ?? []).map((summary): AccountCardData => {
         const live = provider.accounts.find((account) => account.id === summary.id);
+        const cachedOnly = !live && Boolean(provider.pluginMissing);
         return {
           ...summary,
           pending: !live,
+          cachedOnly,
           refreshing: live?.refreshing ?? false,
           authorizationFailed: live?.authorizationFailed ?? summary.authorizationFailed,
           refresh: live?.refresh ?? idleAction,
-          remove: live?.remove ?? idleAction,
+          remove: live?.remove ?? (cachedOnly ? () => forget(provider.id, summary.id) : idleAction),
           claim: summary.claimable ? (live?.claim ?? idleAction) : undefined,
+          warmUp: live?.warmUp,
         };
       }),
     })),

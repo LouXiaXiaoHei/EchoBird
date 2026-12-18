@@ -1,15 +1,20 @@
 import { isSmartRouterId } from '../../utils/smartRouter';
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react';
-import { ArrowUp, ChevronDown, Square } from 'lucide-react';
+import { ArrowDown, ArrowUp, Square } from 'lucide-react';
+import claudeCodeIcon from '../../../public/icons/tools/claude.svg?inline';
 import { RemoteModelSelector, type ModelOption } from '../../components/RemoteModelSelector';
 import { getModelIcon } from '../../components/cards/ModelCard';
 import { ChatBubble, ToolCallCard } from '../../components/chat';
+import { CHAT_CONTEXT_OPTIONS } from '../../hooks/useChatPersistence';
 import { useI18n } from '../../hooks/useI18n';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { useMotherAgent } from './context';
+import { MessageNavigation } from './MessageNavigation';
 import { QuickCommandChips } from './QuickCommandChips';
 import { ReasoningControl } from './ReasoningControl';
 import { MA_PAGE_SIZE, type ChatMessage } from './types';
+
+const PROMPT_SCROLL_INSET = 16;
 
 function isVisibleMessage(message: ChatMessage) {
   return message.type !== 'tool_call' || !message.name.startsWith('memory_');
@@ -26,14 +31,15 @@ export function MotherAgentMain() {
     setChatInput,
     chatOutput,
     isProcessing,
+    turnStartedAt,
     isResetting,
     agentModelData: _agentModelData,
     reasoningLevels,
     reasoningEffort,
     setReasoningEffort,
     agentState: _agentState,
-    chatEndRef,
     chatInputRef,
+    chatPrefillRef,
     handleChatSend,
 
     sshServers: _sshServers,
@@ -45,13 +51,34 @@ export function MotherAgentMain() {
     parasiteAgent,
     setParasiteAgent,
     parasiteAvailable,
+    contextSize,
+    contextSizeEditable,
+    setContextSize,
   } = useMotherAgent();
+  const composingRef = useRef(false);
   // A first-visit chunk can arrive after the provider's prefill focus timer.
   const initialInput = useRef(chatInput);
   useLayoutEffect(() => {
     if (initialInput.current) chatInputRef.current?.focus();
   }, [chatInputRef]);
+  useLayoutEffect(() => {
+    const input = chatInputRef.current;
+    const prefill = chatPrefillRef?.current;
+    if (input && !isProcessing && prefill && prefill.text === chatInput) {
+      input.focus();
+      input.setSelectionRange(prefill.cursor, prefill.cursor);
+      chatPrefillRef.current = null;
+    }
+  }, [chatInput, chatInputRef, chatPrefillRef, isProcessing]);
   const visibleChatOutput = React.useMemo(() => chatOutput.filter(isVisibleMessage), [chatOutput]);
+
+  const prompts = React.useMemo(
+    () =>
+      visibleChatOutput.flatMap((message, index) =>
+        message.type === 'user' ? [{ index, message }] : []
+      ),
+    [visibleChatOutput]
+  );
 
   // Build model list for RemoteModelSelector (with icons)
   const modelList: ModelOption[] = React.useMemo(
@@ -61,12 +88,13 @@ export function MotherAgentMain() {
         name: m.name,
         icon: getModelIcon('', m.modelId),
         iconKind: isSmartRouterId(m.internalId) ? ('router' as const) : undefined,
+        routerIcon: m.routerIcon,
       })),
     [models]
   );
 
   // Estimated UTF-8 byte footprint of the current chat — shown in the
-  // "?" hint so users can see how close they are to the
+  // usage ring so users can see how close they are to the
   // agent_loop trim threshold (MAX_CONTEXT_BYTES in echobird_core).
   // estimateContextBytes re-encodes the whole transcript; recomputing it on
   // every streamed token is O(n^2) and only updates a coarse usage estimate, so
@@ -84,10 +112,15 @@ export function MotherAgentMain() {
   const chatContainerRef = useRef<HTMLDivElement>(null!);
   const stickToBottomRef = useRef(true);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
-  const PAGE_SIZE = MA_PAGE_SIZE;
-  const [displayCount, setDisplayCount] = useState(PAGE_SIZE);
+  const [retainedHistoryStart, setRetainedHistoryStart] = useState<number>();
   const [showSkeleton, setShowSkeleton] = useState(false);
   const paginationGenerationRef = useRef(0);
+  const pendingPromptRef = useRef<ChatMessage | null>(null);
+  const [readingPromptIndex, setReadingPromptIndex] = useState<number>();
+  const activePromptIndex =
+    (showScrollBtn ? readingPromptIndex : undefined) ?? prompts[prompts.length - 1]?.index;
+  const latestPageStart = Math.max(0, visibleChatOutput.length - MA_PAGE_SIZE);
+  const firstRenderedIndex = Math.min(latestPageStart, retainedHistoryStart ?? latestPageStart);
 
   // Re-snap to bottom every time the user opens this page — not just on first
   // hydration (the component stays mounted via CSS hidden, so a one-shot
@@ -101,15 +134,45 @@ export function MotherAgentMain() {
     setShowScrollBtn(false);
   }, []);
 
+  // Fit drafts before paint, including prefills and clearing after send.
+  useLayoutEffect(() => {
+    const input = chatInputRef.current;
+    if (!input || !isMotherActive) return;
+    const resize = (contentChanged: boolean) => {
+      const previousScrollTop = input.scrollTop;
+      input.style.height = 'auto';
+      input.style.height = `${input.scrollHeight}px`;
+      const followCaret =
+        contentChanged &&
+        document.activeElement === input &&
+        input.selectionStart === input.value.length &&
+        input.selectionEnd === input.value.length;
+      input.scrollTop = followCaret ? input.scrollHeight : previousScrollTop;
+      if (stickToBottomRef.current) snapToBottom();
+    };
+    resize(true);
+    // Side panels and window resizing can change wrapping without editing the draft.
+    let width = input.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (input.clientWidth === width) return;
+      width = input.clientWidth;
+      resize(false);
+    });
+    observer.observe(input);
+    return () => observer.disconnect();
+  }, [chatInput, chatInputRef, isMotherActive, snapToBottom]);
+
   // Reset pagination + re-arm sticky when the conversation changes
   useEffect(() => {
     paginationGenerationRef.current += 1;
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setDisplayCount(PAGE_SIZE);
+    setRetainedHistoryStart(undefined);
     setShowSkeleton(false);
+    setReadingPromptIndex(undefined);
+    pendingPromptRef.current = null;
     stickToBottomRef.current = true;
     requestAnimationFrame(snapToBottom);
-  }, [selectedServerId, activeConversationId, snapToBottom, PAGE_SIZE]);
+  }, [selectedServerId, activeConversationId, snapToBottom]);
 
   // Re-arm sticky + snap whenever the page becomes active
   useEffect(() => {
@@ -124,7 +187,7 @@ export function MotherAgentMain() {
   useLayoutEffect(() => {
     if (!stickToBottomRef.current) return;
     snapToBottom();
-  }, [chatOutput, displayCount, isProcessing, snapToBottom]);
+  }, [chatOutput, firstRenderedIndex, isProcessing, snapToBottom]);
 
   // ResizeObserver safety net — catches async growth (markdown re-render,
   // image loads, code-block syntax highlighting) that bypasses React state.
@@ -138,6 +201,39 @@ export function MotherAgentMain() {
     return () => ro.disconnect();
   }, [snapToBottom]);
 
+  const scrollToPrompt = useCallback((index: number) => {
+    const container = chatContainerRef.current;
+    const target = container?.querySelector<HTMLElement>(`[data-prompt-anchor="${index}"]`);
+    if (!target) return;
+    container.scrollTop = target.offsetTop - PROMPT_SCROLL_INSET;
+    stickToBottomRef.current =
+      container.scrollHeight - container.scrollTop - container.clientHeight < 80;
+    setShowScrollBtn(!stickToBottomRef.current);
+    setReadingPromptIndex(index);
+  }, []);
+
+  const jumpToPrompt = (message: ChatMessage, index: number) => {
+    // A pending prepend must not restore the previous scroll position after a jump.
+    paginationGenerationRef.current += 1;
+    // Keep the expanded rows mounted as more replies arrive at the end.
+    setRetainedHistoryStart(Math.min(firstRenderedIndex, index));
+    if (index >= firstRenderedIndex && !showSkeleton) {
+      scrollToPrompt(index);
+      return;
+    }
+    pendingPromptRef.current = message;
+    stickToBottomRef.current = false;
+    setShowSkeleton(false);
+  };
+
+  useLayoutEffect(() => {
+    const pending = pendingPromptRef.current;
+    if (!pending) return;
+    pendingPromptRef.current = null;
+    const index = visibleChatOutput.indexOf(pending);
+    if (index >= firstRenderedIndex) scrollToPrompt(index);
+  }, [firstRenderedIndex, scrollToPrompt, showSkeleton, visibleChatOutput]);
+
   const handleScroll = async () => {
     const container = chatContainerRef.current;
     if (!container) return;
@@ -150,17 +246,32 @@ export function MotherAgentMain() {
     stickToBottomRef.current = isNearBottom;
     setShowScrollBtn(!isNearBottom && visibleChatOutput.length > 0);
 
-    if (container.scrollTop !== 0) return;
+    if (!isNearBottom && prompts.length > 1) {
+      // Each anchor is positioned relative to the scroll viewport.
+      const anchors = container.querySelectorAll<HTMLElement>('[data-prompt-anchor]');
+      const readingTop = container.scrollTop + PROMPT_SCROLL_INSET + 4;
+      let low = 0;
+      let high = anchors.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (anchors[middle].offsetTop <= readingTop) low = middle + 1;
+        else high = middle;
+      }
+      const index = anchors[Math.max(0, low - 1)]?.dataset.promptAnchor;
+      setReadingPromptIndex(index === undefined ? undefined : Number(index));
+    }
+
+    if (container.scrollTop !== 0 || showSkeleton) return;
     const generation = paginationGenerationRef.current;
 
     // Phase 1: more in-memory messages to show
-    if (displayCount < visibleChatOutput.length) {
+    if (firstRenderedIndex > 0) {
       setShowSkeleton(true);
       const prevScrollHeight = container.scrollHeight;
       setTimeout(() => {
         if (generation !== paginationGenerationRef.current) return;
         setShowSkeleton(false);
-        setDisplayCount((c) => Math.min(c + PAGE_SIZE, visibleChatOutput.length));
+        setRetainedHistoryStart(Math.max(0, firstRenderedIndex - MA_PAGE_SIZE));
         requestAnimationFrame(() => {
           if (generation === paginationGenerationRef.current && chatContainerRef.current) {
             chatContainerRef.current.scrollTop =
@@ -190,7 +301,7 @@ export function MotherAgentMain() {
       }
       setShowSkeleton(false);
       if (visibleLoaded === 0) return;
-      setDisplayCount((c) => c + visibleLoaded);
+      setRetainedHistoryStart(0);
       requestAnimationFrame(() => {
         if (generation === paginationGenerationRef.current && chatContainerRef.current) {
           chatContainerRef.current.scrollTop =
@@ -203,13 +314,17 @@ export function MotherAgentMain() {
     }
   };
 
-  const scrollToBottom = useCallback(() => {
+  const scrollToBottom = () => {
+    paginationGenerationRef.current += 1;
+    pendingPromptRef.current = null;
+    setShowSkeleton(false);
     stickToBottomRef.current = true;
-    setShowScrollBtn(false);
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatEndRef]);
+    snapToBottom();
+  };
 
+  const showWorkingMark = isProcessing && !isResetting;
   const showWelcome = visibleChatOutput.length === 0 && !isProcessing;
+  const lastVisibleOutput = visibleChatOutput[visibleChatOutput.length - 1];
 
   return (
     <div className="flex flex-col h-full">
@@ -218,7 +333,7 @@ export function MotherAgentMain() {
         <div
           ref={chatContainerRef}
           onScroll={handleScroll}
-          className={`absolute inset-0 overflow-y-auto slim-scroll ${showWelcome ? 'py-4' : 'p-4'}`}
+          className="absolute inset-0 overflow-y-auto slim-scroll py-4"
         >
           {showWelcome ? (
             <div className="grid min-h-full grid-rows-[minmax(0,0.35fr)_auto_minmax(0,0.65fr)]">
@@ -241,23 +356,17 @@ export function MotherAgentMain() {
               </div>
             </div>
           ) : (
-            /* Chat messages — markdown stream */
-            <div className="pt-2 pb-2">
+            <div className="mother-transcript py-2">
               {/* Skeleton placeholders — shown briefly when lazy-loading older messages */}
               {showSkeleton &&
-                [0, 1, 2].map((i) => (
-                  <ChatBubble key={`sk-${i}`} role="skeleton" content="" variant="mother" />
-                ))}
-              {visibleChatOutput.slice(-displayCount).map((msg, i, arr) => {
+                [0, 1, 2].map((i) => <ChatBubble key={`sk-${i}`} role="skeleton" content="" />)}
+              {visibleChatOutput.slice(firstRenderedIndex).map((msg, offset) => {
+                const i = firstRenderedIndex + offset;
                 if (msg.type === 'user') {
                   return (
-                    <ChatBubble
-                      key={i}
-                      role="user"
-                      content={msg.text}
-                      variant="mother"
-                      chips={msg.chips}
-                    />
+                    <div key={i} data-prompt-anchor={i}>
+                      <ChatBubble role="user" content={msg.text} chips={msg.chips} />
+                    </div>
                   );
                 }
                 if (msg.type === 'tool_call') {
@@ -267,21 +376,24 @@ export function MotherAgentMain() {
                       name={msg.name}
                       args={msg.args}
                       status={msg.status}
+                      liveOutput={msg.liveOutput}
                       output={msg.output}
                     />
                   );
                 }
                 if (msg.type === 'assistant') {
-                  const isLast = arr.slice(i + 1).every((m) => m.type !== 'assistant');
-                  const lastOutput = visibleChatOutput[visibleChatOutput.length - 1];
-                  const isCurrentResponse = isLast && lastOutput?.type === 'assistant';
+                  const isCurrentResponse = msg === lastVisibleOutput;
+                  const nextMessage = visibleChatOutput[i + 1];
+                  const legacyReply =
+                    !msg.incomplete && (!nextMessage || nextMessage.type === 'user');
                   return (
                     <ChatBubble
-                      key={i}
+                      key={msg.messageId}
                       role="assistant"
                       content={msg.text}
-                      variant="mother"
                       isStreaming={isProcessing && isCurrentResponse}
+                      workingStartedAt={isCurrentResponse ? turnStartedAt : undefined}
+                      replySummary={msg.replySummary ?? (legacyReply ? null : undefined)}
                     />
                   );
                 }
@@ -299,44 +411,76 @@ export function MotherAgentMain() {
                   const text = msg.i18nKey
                     ? t(msg.i18nKey as import('../../i18n/types').TKey)
                     : msg.text;
-                  return <ChatBubble key={i} role="error" content={text} variant="mother" />;
+                  return <ChatBubble key={i} role="error" content={text} />;
                 }
                 return null;
               })}
-              {/* Typing indicator — show when processing and no new assistant response has started */}
-              {isProcessing &&
-                (visibleChatOutput.length === 0 ||
-                  visibleChatOutput[visibleChatOutput.length - 1]?.type !== 'assistant') && (
-                  <ChatBubble role="assistant" content="" variant="mother" isStreaming={true} />
-                )}
-              <div ref={chatEndRef} />
+              {turnStartedAt !== undefined && lastVisibleOutput?.type !== 'assistant' && (
+                <ChatBubble role="working" content="" workingStartedAt={turnStartedAt} />
+              )}
             </div>
           )}
         </div>
-        {/* Scroll to bottom button */}
-        {showScrollBtn && (
+        {prompts.length > 0 && (
+          <MessageNavigation
+            key={activeConversationId}
+            prompts={prompts}
+            activeIndex={activePromptIndex}
+            active={isMotherActive}
+            onJump={jumpToPrompt}
+          />
+        )}
+        {showScrollBtn && isMotherActive && (
           <button
+            type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-3 right-3 w-7 h-7 flex items-center justify-center bg-cyber-bg/90 border border-cyber-border/50 rounded text-cyber-text-secondary hover:text-cyber-text hover:border-cyber-border/50 transition-colors z-10"
+            aria-label={t('mother.scrollToLatest')}
+            className="mother-scroll-latest"
+            data-working={showWorkingMark ? 'true' : undefined}
           >
-            <ChevronDown className="w-4 h-4" />
+            {showWorkingMark && (
+              <picture className="mother-scroll-latest-bird" aria-hidden="true">
+                <source
+                  media="(prefers-reduced-motion: no-preference)"
+                  srcSet="/brand/animations/echobird-flight-loop.webp"
+                />
+                <img src="/brand/bird.png" alt="" draggable={false} />
+              </picture>
+            )}
+            <ArrowDown className="mother-scroll-latest-arrow" size={16} aria-hidden="true" />
           </button>
         )}
       </div>
 
       {/* Rich input area — Claude-style elevated rounded card */}
       <div className="flex-shrink-0 mt-1 mb-1">
-        <div className="bg-cyber-elevated/75 rounded-2xl p-2.5">
+        <div className="mother-composer rounded-[26px] p-2.5">
           <textarea
             ref={chatInputRef}
             value={chatInput}
-            onChange={(e) => setChatInput(e.target.value)}
+            onChange={(e) => {
+              if (chatPrefillRef) chatPrefillRef.current = null;
+              setChatInput(e.target.value);
+            }}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
+            onBlur={() => {
+              composingRef.current = false;
+            }}
             onKeyDown={(e) => {
-              // IME guard: while a Chinese/Japanese/Korean IME composition is
-              // active, Enter only confirms the candidate — it must never send.
-              // Safari reports keyCode 229 with isComposing already false, so
-              // both checks are required.
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              // WebKit can end composition before the confirming Enter keydown.
+              // Its legacy 229 code still identifies that IME event.
+              if (
+                composingRef.current ||
+                e.nativeEvent?.isComposing ||
+                e.nativeEvent?.keyCode === 229
+              ) {
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 if (!isProcessing) handleChatSend();
@@ -345,20 +489,12 @@ export function MotherAgentMain() {
             placeholder={t('mother.enterMessage')}
             disabled={isProcessing}
             rows={2}
+            style={{ minHeight: 48, maxHeight: 'max(48px, calc(50vh - 60px))', overflowY: 'auto' }}
             className="w-full bg-transparent px-2 py-1 text-sm text-cyber-text font-sans font-medium outline-none placeholder:text-cyber-text-muted disabled:opacity-30 resize-none"
           />
-          <div className="flex items-center justify-end gap-1.5">
-            {/* Soft nudge sits LEFT of the model selector so it doesn't
-                interrupt the natural "pick model → send" action flow on the
-                right. Hidden once the user is already in parasite mode. */}
-            {parasiteAgent !== PARASITE_CLAUDE_ID && (
-              <ParasiteHint
-                ccInstalled={parasiteAvailable.includes(PARASITE_CLAUDE_ID)}
-                contextBytes={contextBytes}
-                contextMaxBytes={MA_CONTEXT_MAX_BYTES}
-              />
-            )}
+          <div className="mother-composer-controls flex items-center justify-end gap-1">
             <RemoteModelSelector
+              showMenuIcons
               models={modelList}
               currentModelId={parasiteAgent || agentModel}
               loading={false}
@@ -378,11 +514,7 @@ export function MotherAgentMain() {
                 {
                   id: PARASITE_CLAUDE_ID,
                   name: 'Claude Code',
-                  // CLI-style blocky icon — deliberately different from
-                  // claudecode.svg (the Anthropic star logo used by the
-                  // claude-opus-* models) so the parasite engine row is
-                  // visually distinct from regular Claude models.
-                  icon: '/icons/tools/claude.svg',
+                  icon: claudeCodeIcon,
                   disabled: !parasiteAvailable.includes(PARASITE_CLAUDE_ID),
                   disabledLabel: t('status.notInstalled'),
                 },
@@ -404,6 +536,15 @@ export function MotherAgentMain() {
               disabled={isResetting || !isMotherActive}
               onChange={setReasoningEffort}
             />
+            {/* This estimate belongs to EchoBird's own context loop. */}
+            {parasiteAgent !== PARASITE_CLAUDE_ID && (
+              <ContextUsage
+                contextBytes={contextBytes}
+                contextSize={contextSize}
+                editable={contextSizeEditable}
+                onContextSizeChange={setContextSize}
+              />
+            )}
             {isProcessing ? (
               <button
                 onClick={() => abortAgent()}
@@ -462,57 +603,144 @@ function estimateContextBytes(messages: readonly ChatMessage[]): number {
   return total;
 }
 
-// ===== Parasite Hint =====
-// Themed "?" glyph next to the model selector that nudges the user toward
-// Claude Code when they're chatting with EchoBird's own short-memory loop.
-// Tooltip copy adapts to whether CC is already installed (action: switch)
-// vs not installed (action: install first). Matches the visual pattern of
-// AppManager's relay-mode "?" — bottom-anchored caret since we live in the
-// bottom toolbar.
-
-interface ParasiteHintProps {
-  ccInstalled: boolean;
+// ===== Context usage =====
+interface ContextUsageProps {
   contextBytes: number;
-  contextMaxBytes: number;
+  contextSize?: number;
+  editable: boolean;
+  onContextSizeChange: (size: number) => void;
 }
 
-function ParasiteHint({ ccInstalled, contextBytes, contextMaxBytes }: ParasiteHintProps) {
+function ContextUsage({
+  contextBytes,
+  contextSize,
+  editable,
+  onContextSizeChange,
+}: ContextUsageProps) {
   const { t } = useI18n();
-  const baseTip = ccInstalled
-    ? t('mother.parasiteTipInstalled')
-    : t('mother.parasiteTipNotInstalled');
-  const ratio = contextBytes / contextMaxBytes;
-  const pct = Math.min(100, Math.round(ratio * 100));
+  const [open, setOpen] = useState(false);
+  const canEdit = editable && contextSize !== undefined;
+  const contextMaxBytes = contextSize ? contextSize * 4 : MA_CONTEXT_MAX_BYTES;
+  const ratio = Math.max(0, Math.min(1, contextBytes / contextMaxBytes));
+  const pct = Math.round(ratio * 100);
+  const formatSize = (size: number) =>
+    size >= 1_048_576 ? `${size / 1_048_576}M` : `${size / 1024}K`;
+  const totalLabel = contextSize
+    ? formatSize(contextSize)
+    : `${Math.round(contextMaxBytes / 1024)}K`;
+  const contextIndex = Math.max(
+    0,
+    CHAT_CONTEXT_OPTIONS.findIndex((size) => size === contextSize)
+  );
+  const contextProgress = `calc(9px + (100% - 18px) * ${contextIndex / (CHAT_CONTEXT_OPTIONS.length - 1)})`;
+  const contextColorClass =
+    ratio === 0
+      ? 'text-cyber-text-secondary'
+      : ratio <= 0.7
+        ? 'text-green-500'
+        : ratio <= 0.9
+          ? 'text-cyber-warning'
+          : 'text-cyber-error';
   const usageLine = t('mother.contextUsage')
     .replace('{used}', Math.round(contextBytes / 1024).toString())
-    .replace('{total}', Math.round(contextMaxBytes / 1024).toString())
+    .replace('{total}', totalLabel)
     .replace('{pct}', pct.toString());
-  const ariaLabel = `${baseTip} ${usageLine}`;
-
+  useEffect(() => {
+    if (!open) return;
+    const close = (event: MouseEvent) => {
+      if (!(event.target as HTMLElement).closest('[data-context-usage]')) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', close);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('mousedown', close);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [open]);
   return (
-    <span className="group relative inline-flex h-8 shrink-0 items-center cursor-default">
+    <span
+      data-context-usage
+      className="group relative inline-flex h-8 shrink-0 items-center cursor-default"
+    >
       <span
-        aria-label={ariaLabel}
-        className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-cyber-elevated font-sans text-xs font-medium leading-none text-cyber-text-secondary select-none hover:bg-cyber-accent/15 hover:text-cyber-accent transition-colors"
+        onClick={() => canEdit && setOpen((value) => !value)}
+        onKeyDown={(event) => {
+          if (canEdit && (event.key === 'Enter' || event.key === ' ')) {
+            event.preventDefault();
+            setOpen((value) => !value);
+          }
+        }}
+        role="progressbar"
+        aria-label={usageLine}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        tabIndex={0}
+        aria-haspopup={canEdit ? 'dialog' : undefined}
+        aria-expanded={canEdit ? open : undefined}
+        data-open={canEdit && open ? true : undefined}
+        className="composer-tool-trigger inline-flex h-8 w-8 min-w-8 shrink-0 items-center justify-center rounded-button p-0 text-cyber-text-secondary focus-visible:outline focus-visible:outline-2 focus-visible:outline-cyber-accent"
       >
-        ?
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <circle cx="10" cy="10" r="7" stroke="currentColor" strokeWidth="2" opacity="0.2" />
+          <circle
+            cx="10"
+            cy="10"
+            r="7"
+            pathLength="100"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeDasharray={`${ratio * 100} 100`}
+            transform="rotate(-90 10 10)"
+            className={contextColorClass}
+          />
+        </svg>
       </span>
       <span
         role="tooltip"
-        className="pointer-events-none absolute right-0 bottom-full z-[100] mb-2 w-64 rounded border border-cyber-accent/40 bg-cyber-elevated px-3 py-2 text-[11px] leading-relaxed text-cyber-text shadow-cyber-card backdrop-blur-sm opacity-0 group-hover:opacity-100 transition-opacity"
+        className={`app-tooltip mother-context-popover absolute right-0 bottom-full z-[100] mb-2 rounded-md border px-2.5 py-1.5 text-xs leading-relaxed shadow-lg transition-opacity ${canEdit && open ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}`}
       >
-        {/* Caret — rotated square poking down out of the tooltip's bottom edge,
-            aligned roughly above the ? glyph at the right side (tooltip
-            extends leftward into the textarea's empty space, since right
-            of the ? is where the model selector + send button live). */}
-        <span
-          aria-hidden="true"
-          className="absolute -bottom-1 right-2 h-2 w-2 rotate-45 border-b border-r border-cyber-accent/40 bg-cyber-elevated"
-        />
-        <span className="block">{baseTip}</span>
-        <span className="mt-1 block border-t border-cyber-border/40 pt-1 text-cyber-text-secondary">
-          {usageLine}
-        </span>
+        <span className="block">{usageLine}</span>
+        {canEdit && open && (
+          <div
+            className="relative mt-1 h-8"
+            style={{ '--context-progress': contextProgress } as React.CSSProperties}
+          >
+            <div aria-hidden="true" className="mother-reasoning-track">
+              <div className="mother-context-fill" />
+              {CHAT_CONTEXT_OPTIONS.map((size, position) => (
+                <span
+                  key={size}
+                  className="mother-reasoning-stop"
+                  style={{
+                    left: `calc(9px + (100% - 18px) * ${position / (CHAT_CONTEXT_OPTIONS.length - 1)})`,
+                  }}
+                />
+              ))}
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={CHAT_CONTEXT_OPTIONS.length - 1}
+              step={1}
+              value={contextIndex}
+              aria-label={t('mother.contextSize')}
+              aria-valuetext={formatSize(contextSize!)}
+              onChange={(event) =>
+                onContextSizeChange(
+                  CHAT_CONTEXT_OPTIONS[Number(event.currentTarget.value)] ?? CHAT_CONTEXT_OPTIONS[0]
+                )
+              }
+              className="mother-reasoning-slider mother-context-slider relative block w-full"
+            />
+          </div>
+        )}
+        {!canEdit && (
+          <span className="mt-1 block text-white/60">{t('mother.contextSizeLocked')}</span>
+        )}
       </span>
     </span>
   );

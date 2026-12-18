@@ -1,4 +1,3 @@
-import React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadLocale, translate, type TKey } from '../../i18n';
@@ -11,6 +10,8 @@ import { ChatBubble, ToolCallCard } from '../../components/chat';
 import { RemoteModelSelector } from '../../components/RemoteModelSelector';
 import { ViewModeTabs } from '../../components/ViewModeTabs';
 import type { MotherAgentCtx } from './types';
+
+const transcriptViewportClass = 'absolute inset-0 overflow-y-auto slim-scroll py-4';
 
 let state: Partial<MotherAgentCtx>;
 let locale = 'en';
@@ -66,7 +67,7 @@ beforeEach(() => {
         sessionKey: 'first',
         messages: [
           { type: 'user', text: 'Check it' },
-          { type: 'assistant', text: 'Done' },
+          { type: 'assistant', messageId: 'conversation-done', text: 'Done' },
           { type: 'tool_call', id: 'tool', name: 'check', args: '{}', status: 'done' },
           { type: 'error', text: 'An earlier failure' },
         ],
@@ -93,7 +94,6 @@ beforeEach(() => {
     models: [],
     chatInput: '',
     chatOutput: [],
-    chatEndRef: { current: null },
     chatInputRef: { current: null },
     parasiteAgent: 'claudecode',
     parasiteAvailable: [],
@@ -109,11 +109,191 @@ it('focuses an existing prefill when the first-visit input mounts late', () => {
   state = { ...state, chatInput: 'Install the selected application' };
   act(() => {
     renderer = create(<MotherAgentMain />, {
-      createNodeMock: (element) => (element.type === 'textarea' ? { focus } : null),
+      createNodeMock: (element) => (element.type === 'textarea' ? { focus, style: {} } : null),
     });
   });
   expect(focus).toHaveBeenCalledOnce();
   expect(state.handleChatSend).toBeUndefined();
+});
+
+it.each([false, true])(
+  'places the question caret before the selected text after mounting (busy=%s)',
+  (busy) => {
+    const focus = vi.fn();
+    const setSelectionRange = vi.fn();
+    const draft = '提问：\n划词内容：Selected text 😀';
+    const pending = {
+      current: { text: draft, cursor: 3 } as { text: string; cursor: number } | null,
+    };
+    state = {
+      ...state,
+      chatInput: draft,
+      chatPrefillRef: pending,
+      isProcessing: busy,
+      handleChatSend: vi.fn(),
+    };
+    act(() => {
+      renderer = create(<MotherAgentMain />, {
+        createNodeMock: (element) =>
+          element.type === 'textarea' ? { focus, setSelectionRange, style: {} } : null,
+      });
+    });
+    if (busy) {
+      expect(setSelectionRange).not.toHaveBeenCalled();
+      state = { ...state, isProcessing: false };
+      act(() => renderer!.update(<MotherAgentMain />));
+    }
+    expect(setSelectionRange).toHaveBeenCalledExactlyOnceWith(3, 3);
+    expect(pending.current).toBeNull();
+    state = { ...state, chatInput: '提问：My question\n划词内容：Selected text 😀' };
+    act(() => renderer!.update(<MotherAgentMain />));
+    expect(setSelectionRange).toHaveBeenCalledTimes(1);
+    expect(state.handleChatSend).not.toHaveBeenCalled();
+  }
+);
+
+describe('composer IME confirmation', () => {
+  beforeEach(() => {
+    state = { ...state, chatInput: 'zhongwen', handleChatSend: vi.fn() };
+    act(() => {
+      renderer = create(<MotherAgentMain />);
+    });
+  });
+
+  it.each(['lifecycle', 'native', 'webkit'])(
+    'does not send or consume the confirming Enter (%s)',
+    (source) => {
+      const input = renderer!.root.findByType('textarea');
+      if (source === 'lifecycle' || source === 'webkit') {
+        act(() => input.props.onCompositionStart());
+      }
+      if (source === 'webkit') act(() => input.props.onCompositionEnd());
+      const preventDefault = vi.fn();
+      act(() =>
+        input.props.onKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          nativeEvent: {
+            isComposing: source === 'native',
+            keyCode: source === 'webkit' ? 229 : 13,
+          },
+          preventDefault,
+        })
+      );
+      expect(preventDefault).not.toHaveBeenCalled();
+      expect(state.handleChatSend).not.toHaveBeenCalled();
+      expect(state.setChatInput).not.toHaveBeenCalled();
+      act(() => {
+        input.props.onCompositionEnd();
+        input.props.onChange({ target: { value: '中文' } });
+      });
+      expect(state.setChatInput).toHaveBeenCalledWith('中文');
+      state = { ...state, chatInput: '中文' };
+      act(() => renderer!.update(<MotherAgentMain />));
+      act(() =>
+        renderer!.root.findByType('textarea').props.onKeyDown({
+          key: 'Enter',
+          shiftKey: false,
+          nativeEvent: { isComposing: false, keyCode: 13 },
+          preventDefault,
+        })
+      );
+      expect(preventDefault).toHaveBeenCalledOnce();
+      expect(state.handleChatSend).toHaveBeenCalledOnce();
+    }
+  );
+
+  it('preserves Shift+Enter and the pending-send guard', () => {
+    const preventDefault = vi.fn();
+    act(() =>
+      renderer!.root.findByType('textarea').props.onKeyDown({
+        key: 'Enter',
+        shiftKey: true,
+        nativeEvent: {},
+        preventDefault,
+      })
+    );
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(state.handleChatSend).not.toHaveBeenCalled();
+    state = { ...state, isProcessing: true };
+    act(() => renderer!.update(<MotherAgentMain />));
+    act(() =>
+      renderer!.root.findByType('textarea').props.onKeyDown({
+        key: 'Enter',
+        shiftKey: false,
+        nativeEvent: {},
+        preventDefault,
+      })
+    );
+    expect(state.handleChatSend).not.toHaveBeenCalled();
+  });
+
+  it('resets an interrupted composition on blur', () => {
+    const input = renderer!.root.findByType('textarea');
+    act(() => {
+      input.props.onCompositionStart();
+      input.props.onBlur();
+      input.props.onKeyDown({
+        key: 'Enter',
+        shiftKey: false,
+        nativeEvent: {},
+        preventDefault: vi.fn(),
+      });
+    });
+    expect(state.handleChatSend).toHaveBeenCalledOnce();
+  });
+});
+
+it('fits typed and prefilled drafts, shrinks after clearing, and resizes on return', () => {
+  let notifyResize: () => void = () => {};
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(callback: () => void) {
+        notifyResize = callback;
+      }
+      observe() {}
+      disconnect() {}
+    }
+  );
+  const input = {
+    style: { height: '' },
+    scrollHeight: 48,
+    scrollTop: 0,
+    clientWidth: 400,
+  };
+  act(() => {
+    renderer = create(<MotherAgentMain />, {
+      createNodeMock: (element) => (element.type === 'textarea' ? input : null),
+    });
+  });
+  expect(input.style.height).toBe('48px');
+  input.scrollHeight = 168;
+  state = { ...state, chatInput: 'A long multiline draft' };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(input.style.height).toBe('168px');
+  input.clientWidth = 240;
+  input.scrollHeight = 208;
+  input.scrollTop = 12;
+  act(() => notifyResize());
+  expect(input.style.height).toBe('208px');
+  expect(input.scrollTop).toBe(12);
+  input.scrollHeight = 48;
+  state = { ...state, chatInput: '' };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(input.style.height).toBe('48px');
+  activePage = 'settings';
+  act(() => renderer!.update(<MotherAgentMain />));
+  input.scrollHeight = 128;
+  state = { ...state, chatInput: 'Prefilled while hidden' };
+  act(() => renderer!.update(<MotherAgentMain />));
+  activePage = 'mother';
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(input.style.height).toBe('128px');
+  expect(state.setChatInput).not.toHaveBeenCalled();
+  expect(renderer!.root.findByType('textarea').props.style.maxHeight).toBe(
+    'max(48px, calc(50vh - 60px))'
+  );
 });
 
 it('keeps automatic memory operations out of the visible conversation', () => {
@@ -137,7 +317,7 @@ it('keeps automatic memory operations out of the visible conversation', () => {
         output: 'verified',
         status: 'done',
       },
-      { type: 'assistant', text: 'Task completed' },
+      { type: 'assistant', messageId: 'completed', text: 'Task completed' },
     ],
   };
   act(() => {
@@ -152,6 +332,166 @@ it('keeps automatic memory operations out of the visible conversation', () => {
   ]);
   expect(state.chatOutput).toHaveLength(38);
   expect(JSON.stringify(renderer!.toJSON())).not.toContain('internal note');
+});
+
+it('navigates only between user messages and expands an earlier turn before scrolling to it', () => {
+  state = {
+    ...state,
+    chatOutput: [
+      { type: 'user', text: 'Earlier request\nwith details' },
+      ...Array.from({ length: 34 }, (_, index) => ({
+        type: 'assistant' as const,
+        messageId: `reply-${index}`,
+        text: 'Answer',
+      })),
+      { type: 'user', text: 'Recent request' },
+    ],
+  };
+  const anchors = () =>
+    renderer!.root
+      .findAll((node) => typeof node.props['data-prompt-anchor'] === 'number')
+      .map((node) => ({
+        offsetTop: node.props['data-prompt-anchor'] === 0 ? 24 : 940,
+        dataset: { promptAnchor: String(node.props['data-prompt-anchor']) },
+      }));
+  const container = {
+    scrollTop: 0,
+    scrollHeight: 2400,
+    clientHeight: 300,
+    children: [],
+    querySelector: (selector: string) =>
+      anchors().find(
+        (anchor) => selector === `[data-prompt-anchor="${anchor.dataset.promptAnchor}"]`
+      ),
+    querySelectorAll: anchors,
+  };
+  act(() => {
+    renderer = create(<MotherAgentMain />, {
+      createNodeMock: (element) => {
+        if (element.props.className === transcriptViewportClass) return container;
+        if (element.props.className?.includes('overscroll-contain')) {
+          return { scrollTop: 0, querySelector: () => null };
+        }
+        return null;
+      },
+    });
+  });
+  const nav = renderer!.root.findByType('nav');
+  const buttons = nav.findAllByType('button');
+  expect(nav.props['aria-label']).toBe('Your messages');
+  expect(buttons.map((button) => button.props['aria-label'])).toEqual([
+    '1. Earlier request with details',
+    '2. Recent request',
+  ]);
+  expect(buttons[1].props['aria-current']).toBe('location');
+  expect(anchors()).toHaveLength(1);
+
+  act(() =>
+    buttons[0].props.onPointerEnter({
+      pointerType: 'mouse',
+      currentTarget: { offsetTop: 0, offsetHeight: 16 },
+    })
+  );
+  expect(buttons.map((button) => button.props['data-preview-distance'])).toEqual([0, 1]);
+  expect(nav.find((node) => node.props.style?.top === 8).children).toEqual([
+    'Earlier request with details',
+  ]);
+  act(() => nav.props.onPointerLeave());
+  expect(buttons.map((button) => button.props['data-preview-distance'])).toEqual([
+    undefined,
+    undefined,
+  ]);
+
+  act(() => buttons[0].props.onClick());
+  expect(anchors()).toHaveLength(2);
+  expect(container.scrollTop).toBe(8);
+  expect(buttons[0].props['aria-current']).toBe('location');
+
+  state = {
+    ...state,
+    chatOutput: [
+      ...state.chatOutput!,
+      { type: 'assistant', messageId: 'new-reply', text: 'New reply' },
+    ],
+  };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(anchors()).toHaveLength(2);
+  expect(container.scrollTop).toBe(8);
+
+  const scrollArea = renderer!.root.findByProps({ className: transcriptViewportClass });
+  container.scrollTop = 930;
+  act(() => void scrollArea.props.onScroll());
+  expect(buttons[1].props['aria-current']).toBe('location');
+
+  state = {
+    ...state,
+    selectedServerId: 'remote',
+    activeConversationId: 'second',
+    chatOutput: [{ type: 'user', text: 'Different conversation' }],
+  };
+  act(() => renderer!.update(<MotherAgentMain />));
+  const currentConversationNav = renderer!.root.findByType('nav');
+  expect(currentConversationNav.findAllByType('button')).toHaveLength(1);
+  expect(currentConversationNav.findByType('button').props['aria-label']).toBe(
+    '1. Different conversation'
+  );
+  state = { ...state, chatOutput: [] };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(renderer!.root.findAllByType('nav')).toHaveLength(0);
+  expect(state.loadOlderChat).not.toHaveBeenCalled();
+});
+
+it('shows the flying logo while working and resumes following the latest reply on click', () => {
+  state = { ...state, chatOutput: [{ type: 'user', text: 'Earlier request' }] };
+  const container = {
+    scrollTop: 0,
+    scrollHeight: 1000,
+    clientHeight: 300,
+    children: [],
+  };
+  act(() => {
+    renderer = create(<MotherAgentMain />, {
+      createNodeMock: (element) =>
+        element.props.className === transcriptViewportClass ? container : null,
+    });
+  });
+
+  const buttons = () => renderer!.root.findAllByProps({ 'aria-label': 'Jump to latest message' });
+  const scrollArea = renderer!.root.findByProps({ className: transcriptViewportClass });
+  expect(buttons()).toHaveLength(0);
+
+  container.scrollTop = 400;
+  act(() => void scrollArea.props.onScroll());
+  expect(buttons()).toHaveLength(1);
+  expect(buttons()[0].findAllByType('picture')).toHaveLength(0);
+
+  state = { ...state, isProcessing: true };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(container.scrollTop).toBe(400);
+  expect(buttons()[0].findByType('source').props.srcSet).toBe(
+    '/brand/animations/echobird-flight-loop.webp'
+  );
+
+  state = { ...state, isProcessing: false };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(buttons()[0].findAllByType('picture')).toHaveLength(0);
+  state = { ...state, isProcessing: true };
+  act(() => renderer!.update(<MotherAgentMain />));
+
+  act(() => buttons()[0].props.onClick());
+  expect(container.scrollTop).toBe(1000);
+  expect(buttons()).toHaveLength(0);
+  container.scrollHeight = 1800;
+  state = {
+    ...state,
+    chatOutput: [
+      ...state.chatOutput!,
+      { type: 'assistant', messageId: 'streaming', text: 'Streaming reply' },
+    ],
+  };
+  act(() => renderer!.update(<MotherAgentMain />));
+  expect(container.scrollTop).toBe(1800);
+  expect(buttons()).toHaveLength(0);
 });
 
 describe('Mother Agent visible history pagination', () => {
@@ -169,14 +509,21 @@ describe('Mother Agent visible history pagination', () => {
       .filter((bubble) => bubble.props.role !== 'skeleton')
       .map((bubble) => bubble.props.content);
   const mountScrollable = async () => {
-    const container = { scrollTop: 0, scrollHeight: 1000, clientHeight: 300, children: [] };
+    const container = {
+      scrollTop: 0,
+      scrollHeight: 1000,
+      clientHeight: 300,
+      children: [],
+      querySelectorAll: () => [],
+    };
     await act(async () => {
       renderer = create(<MotherAgentMain />, {
-        createNodeMock: (element) => (element.props.onScroll ? container : null),
+        createNodeMock: (element) =>
+          element.props.className === transcriptViewportClass ? container : null,
       });
     });
     container.scrollTop = 0;
-    return renderer!.root.find((node) => typeof node.props.onScroll === 'function');
+    return renderer!.root.findByProps({ className: transcriptViewportClass });
   };
 
   it('windows and expands visible history while preserving the raw message count', async () => {
@@ -194,17 +541,38 @@ describe('Mother Agent visible history pagination', () => {
     expect(contents()).toEqual(messages.map((message) => message.text));
     expect(state.chatOutput).toHaveLength(75);
     expect(state.loadOlderChat).not.toHaveBeenCalled();
-    expect(scrollArea.props.className).toBe('absolute inset-0 overflow-y-auto slim-scroll p-4');
+  });
+
+  it('keeps the same reply row when expanding a window of identical answers', async () => {
+    const messages = Array.from({ length: 40 }, (_, index) => ({
+      type: 'assistant' as const,
+      messageId: `reply-${index}`,
+      text: 'Same answer',
+    }));
+    state = { ...state, chatOutput: messages, maDiskTotal: messages.length };
+    const scrollArea = await mountScrollable();
+    const replyRows = () =>
+      renderer!.root
+        .findAllByType(ChatBubble)
+        .filter((bubble) => bubble.props.role === 'assistant');
+    const originalLastReply = replyRows()[29];
+    expect(replyRows()).toHaveLength(30);
+    act(() => void scrollArea.props.onScroll());
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(replyRows()).toHaveLength(40);
+    expect(replyRows()[39]).toBe(originalLastReply);
   });
 
   it('loads through hidden-only older chunks to reach visible history using raw disk progress', async () => {
     const recent = [
       { type: 'user' as const, text: 'Recent request' },
-      { type: 'assistant' as const, text: 'Recent answer' },
+      { type: 'assistant' as const, messageId: 'recent-answer', text: 'Recent answer' },
     ];
     const earlier = [
       { type: 'user' as const, text: 'Earlier request' },
-      { type: 'assistant' as const, text: 'Earlier answer' },
+      { type: 'assistant' as const, messageId: 'earlier-answer', text: 'Earlier answer' },
     ];
     const chunks = [hidden(35), hidden(20), earlier];
     const load = vi.fn(async () => {
@@ -294,6 +662,13 @@ it('changes model selection without clear advice or a legacy clear-chat listener
     renderer = create(<MotherAgentMain />);
   });
   const selector = renderer!.root.findByType(RemoteModelSelector);
+  expect(selector.props.showMenuIcons).toBe(true);
+  expect(selector.props.extras).toContainEqual(
+    expect.objectContaining({
+      id: 'claudecode',
+      icon: expect.stringMatching(/^data:image\/svg\+xml[;,]/),
+    })
+  );
   act(() => selector.props.onSelect('anthropic-model'));
   expect(state.setAgentModel).toHaveBeenCalledExactlyOnceWith('anthropic-model');
   expect(state.setParasiteAgent).toHaveBeenCalledExactlyOnceWith(null);
@@ -415,7 +790,7 @@ describe('Mother Agent conversation list', () => {
     const markup = JSON.stringify(renderer!.toJSON());
     expect(buttons[1].props['aria-current']).toBe('true');
     expect(markup).toContain('Fix my environment');
-    expect(markup).toContain('2 messages');
+    expect(markup).toContain('1 message');
     expect(markup).toContain('1 day ago');
     expect(markup).toContain('0 messages');
     expect(markup).toContain('Just now');
@@ -448,7 +823,7 @@ describe('Mother Agent conversation list', () => {
     act(() => {
       renderer = create(<ConversationList />);
     });
-    expect(JSON.stringify(renderer!.toJSON())).toContain('2 条消息');
+    expect(JSON.stringify(renderer!.toJSON())).toContain('1 条消息');
     expect(JSON.stringify(renderer!.toJSON())).toContain('1天前');
     act(() => {
       vi.advanceTimersByTime(60_000);
@@ -491,6 +866,75 @@ describe('Mother Agent welcome screen', () => {
     expect(button.props.className).not.toContain('cursor-');
   });
 
+  it.each(['zh-Hans', 'zh-Hant', 'en', 'ja'])(
+    'puts cleanup and disk analysis side by side in row four and only prefills localized labels (%s)',
+    async (language) => {
+      locale = language;
+      await loadLocale(locale);
+      state = { ...state, parasiteAgent: null, sendMessage: vi.fn(), handleChatSend: vi.fn() };
+      vi.mocked(api.getMotherHints).mockResolvedValueOnce(
+        JSON.stringify({
+          hints: [
+            { action: 'install', agent: 'ChatGPT' },
+            { action: 'install', agent: 'Claude Code' },
+            { action: 'installGit' },
+            { action: 'showSpecs' },
+            { action: 'networkInfo' },
+            { action: 'securityAudit' },
+            { action: 'uninstall', agent: 'OpenClaw' },
+            { action: 'troubleshoot', agent: 'OpenClaw' },
+            { action: 'install', agent: 'Hermes Desktop' },
+          ],
+        })
+      );
+      await act(async () => {
+        renderer = create(<QuickCommandChips />);
+      });
+      const rows = renderer!.root
+        .findAllByType('div')
+        .filter(
+          (node) =>
+            node.findAllByType('button').length &&
+            node.parent?.props.className?.includes('max-w-[720px]')
+        );
+      expect(rows).toHaveLength(4);
+      const last = renderer!.root.findByProps({ 'data-command-row': '4' });
+      expect(last.findAllByType('button')).toHaveLength(2);
+      const label = translate('mother.hintAnalyzeResiduals', locale);
+      expect(last.findAllByType('button')[0].children).toEqual([label]);
+      const diskLabel = translate('mother.hintAnalyzeDiskSpace', locale);
+      expect(last.findAllByType('button')[1].children).toEqual([diskLabel]);
+      act(() => last.findAllByType('button')[0].props.onClick());
+      expect(state.setChatInput).toHaveBeenCalledExactlyOnceWith(label);
+      act(() => last.findAllByType('button')[1].props.onClick());
+      expect(state.setChatInput).toHaveBeenLastCalledWith(diskLabel);
+      expect(state.sendMessage).not.toHaveBeenCalled();
+      expect(state.handleChatSend).not.toHaveBeenCalled();
+    }
+  );
+
+  it('keeps row four visible in Claude Code mode without changing its send behavior', async () => {
+    state = { ...state, parasiteAgent: 'claudecode' };
+    await act(async () => {
+      renderer = create(<QuickCommandChips />);
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-command-row': '4' }).findAllByType('button')
+    ).toHaveLength(2);
+    expect(JSON.stringify(renderer!.toJSON())).toContain('Show local machine specs');
+  });
+
+  it('keeps the native cleanup entry available when the bundled hints request fails', async () => {
+    state = { ...state, parasiteAgent: null };
+    vi.mocked(api.getMotherHints).mockRejectedValueOnce(new Error('Hints unavailable'));
+    await act(async () => {
+      renderer = create(<QuickCommandChips />);
+    });
+    expect(
+      renderer!.root.findByProps({ 'data-command-row': '4' }).findAllByType('button')
+    ).toHaveLength(2);
+  });
+
   it('shows the existing logo and commands for an empty conversation and keeps the input', async () => {
     await act(async () => {
       renderer = create(<MotherAgentMain />);
@@ -517,13 +961,15 @@ describe('Mother Agent welcome screen', () => {
       scrollHeight: 1000,
       clientHeight: 300,
       children: [],
+      querySelectorAll: () => [],
     };
     await act(async () => {
       renderer = create(<MotherAgentMain />, {
-        createNodeMock: (element) => (element.props.onScroll ? scrollContainer : null),
+        createNodeMock: (element) =>
+          element.props.className === transcriptViewportClass ? scrollContainer : null,
       });
     });
-    const scrollArea = renderer!.root.find((node) => typeof node.props.onScroll === 'function');
+    const scrollArea = renderer!.root.findByProps({ className: transcriptViewportClass });
     scrollContainer.scrollTop = 0;
     act(() => void scrollArea.props.onScroll());
     state = { ...state, activeConversationId: 'second' };
@@ -536,4 +982,32 @@ describe('Mother Agent welcome screen', () => {
     );
     expect(api.getMotherHints).not.toHaveBeenCalled();
   });
+});
+
+it('opens the context slider by keyboard, changes its value, and hides it for a locked conversation', () => {
+  state = {
+    ...state,
+    parasiteAgent: null,
+    contextSize: 32768,
+    contextSizeEditable: true,
+    setContextSize: vi.fn(),
+  };
+  act(() => {
+    renderer = create(<MotherAgentMain />);
+  });
+  const ring = () => renderer!.root.findByProps({ role: 'progressbar' });
+  expect(ring().props['aria-valuenow']).toBe(0);
+  expect(renderer!.root.findAllByProps({ type: 'range' })).toHaveLength(0);
+  act(() => {
+    ring().props.onKeyDown({ key: 'Enter', preventDefault: vi.fn() });
+  });
+  const slider = renderer!.root.findByProps({ type: 'range' });
+  act(() => slider.props.onChange({ currentTarget: { value: '4' } }));
+  expect(state.setContextSize).toHaveBeenCalledExactlyOnceWith(131072);
+  state = { ...state, contextSize: 131072, contextSizeEditable: false };
+  act(() => {
+    renderer!.update(<MotherAgentMain />);
+  });
+  expect(renderer!.root.findAllByProps({ type: 'range' })).toHaveLength(0);
+  expect(ring().props['aria-haspopup']).toBeUndefined();
 });

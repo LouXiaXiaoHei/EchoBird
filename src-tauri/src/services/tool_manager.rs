@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub mod system_applications;
+
 use crate::models::tool::{
     ConfigMapping, DetectedTool, InstallHints, PathsConfig, ToolCategory, ToolDefinition,
 };
@@ -387,6 +389,99 @@ fn load_tool_definitions() -> Vec<ToolDefinition> {
     load_tool_definitions_with_overrides(true)
 }
 
+/// Parse one catalog directory, shared by built-in and plugin applications.
+fn load_tool_directory(
+    tool_id: String,
+    path: &Path,
+    user_overrides: &HashMap<String, Vec<String>>,
+) -> Option<ToolDefinition> {
+    let paths_file = path.join("paths.json");
+    // Prefer models.json (canonical name for the model-field mapping file).
+    // Fall back to config.json so legacy bundled or user-installed tools
+    // that haven't migrated still load.
+    let models_file = path.join("models.json");
+    let config_file = if models_file.exists() {
+        models_file
+    } else {
+        path.join("config.json")
+    };
+
+    if !paths_file.exists() || !config_file.exists() {
+        return None;
+    }
+
+    // Parse paths.json
+    let mut paths_config: PathsConfig = match fs::read_to_string(&paths_file) {
+        Ok(content) => match serde_json::from_str(&content) {
+            Ok(pc) => pc,
+            Err(e) => {
+                log::warn!(
+                    "[ToolManager] Failed to parse {}/paths.json: {}",
+                    tool_id,
+                    e
+                );
+                return None;
+            }
+        },
+        Err(e) => {
+            log::warn!("[ToolManager] Failed to read {}/paths.json: {}", tool_id, e);
+            return None;
+        }
+    };
+
+    // Merge any user-supplied custom paths for this tool (current OS) on
+    // top of the bundled defaults, so an install at a non-default location
+    // is still detected. See load_user_path_overrides.
+    if let Some(extra) = user_overrides.get(&tool_id) {
+        apply_user_path_overrides(&mut paths_config, extra);
+    }
+
+    // Parse models.json (or config.json fallback — `config_file` already
+    // points at whichever one we found above).
+    let mut config_mapping: ConfigMapping = match fs::read_to_string(&config_file) {
+        Ok(content) => match serde_json::from_str(&content) {
+            Ok(cm) => cm,
+            Err(e) => {
+                let fname = config_file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("models.json");
+                log::warn!("[ToolManager] Failed to parse {}/{}: {}", tool_id, fname, e);
+                return None;
+            }
+        },
+        Err(e) => {
+            let fname = config_file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("models.json");
+            log::warn!("[ToolManager] Failed to read {}/{}: {}", tool_id, fname, e);
+            return None;
+        }
+    };
+
+    // Auto-fill the parts of models.json a Vibe-Coding user shouldn't have
+    // to type. The loader lets them author just the `write` block (5
+    // lines for the canonical OpenAI / Anthropic shape); we infer
+    // everything else from paths.json + the write map itself.
+    backfill_config_mapping(&mut config_mapping, &paths_config);
+
+    log::info!(
+        "[ToolManager] Loaded tool: {} ({}) | start_command={:?}, command={}",
+        tool_id,
+        paths_config.name,
+        paths_config.start_command,
+        paths_config.command
+    );
+
+    Some(ToolDefinition {
+        id: tool_id,
+        paths_config,
+        config_mapping,
+        tool_dir: path.to_string_lossy().to_string(),
+    })
+}
+
 /// Core loader. `apply_overrides` gates the user `~/.echobird/tool-paths.json`
 /// merge: scanning and launching want it ON (via the cached `get_definitions`),
 /// while `default_override_seed` wants it OFF — the seed must reflect PURE
@@ -420,98 +515,14 @@ fn load_tool_definitions_with_overrides(apply_overrides: bool) -> Vec<ToolDefini
         if !path.is_dir() {
             continue;
         }
-
-        let tool_id = match path.file_name().and_then(|n| n.to_str()) {
-            Some(name) => name.to_string(),
-            None => continue,
-        };
-
-        let paths_file = path.join("paths.json");
-        // Prefer models.json (canonical name for the model-field mapping file).
-        // Fall back to config.json so legacy bundled or user-installed tools
-        // that haven't migrated still load. The new name is documented in
-        // the "我的AI项目" / Vibe Coding flow as the file users author.
-        let models_file = path.join("models.json");
-        let config_file = if models_file.exists() {
-            models_file
-        } else {
-            path.join("config.json")
-        };
-
-        if !paths_file.exists() || !config_file.exists() {
+        let Some(tool_id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
             continue;
-        }
-
-        // Parse paths.json
-        let mut paths_config: PathsConfig = match fs::read_to_string(&paths_file) {
-            Ok(content) => match serde_json::from_str(&content) {
-                Ok(pc) => pc,
-                Err(e) => {
-                    log::warn!(
-                        "[ToolManager] Failed to parse {}/paths.json: {}",
-                        tool_id,
-                        e
-                    );
-                    continue;
-                }
-            },
-            Err(e) => {
-                log::warn!("[ToolManager] Failed to read {}/paths.json: {}", tool_id, e);
-                continue;
-            }
         };
-
-        // Merge any user-supplied custom paths for this tool (current OS) on
-        // top of the bundled defaults, so an install at a non-default location
-        // is still detected. See load_user_path_overrides.
-        if let Some(extra) = user_overrides.get(&tool_id) {
-            apply_user_path_overrides(&mut paths_config, extra);
-        }
-
-        // Parse models.json (or config.json fallback — `config_file` already
-        // points at whichever one we found above).
-        let mut config_mapping: ConfigMapping = match fs::read_to_string(&config_file) {
-            Ok(content) => match serde_json::from_str(&content) {
-                Ok(cm) => cm,
-                Err(e) => {
-                    let fname = config_file
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("models.json");
-                    log::warn!("[ToolManager] Failed to parse {}/{}: {}", tool_id, fname, e);
-                    continue;
-                }
-            },
-            Err(e) => {
-                let fname = config_file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("models.json");
-                log::warn!("[ToolManager] Failed to read {}/{}: {}", tool_id, fname, e);
-                continue;
-            }
-        };
-
-        // Auto-fill the parts of models.json a Vibe-Coding user shouldn't have
-        // to type. The loader lets them author just the `write` block (5
-        // lines for the canonical OpenAI / Anthropic shape); we infer
-        // everything else from paths.json + the write map itself.
-        backfill_config_mapping(&mut config_mapping, &paths_config);
-
-        log::info!(
-            "[ToolManager] Loaded tool: {} ({}) | start_command={:?}, command={}",
-            tool_id,
-            paths_config.name,
-            paths_config.start_command,
-            paths_config.command
-        );
-
-        definitions.push(ToolDefinition {
-            id: tool_id,
-            paths_config,
-            config_mapping,
-            tool_dir: path.to_string_lossy().to_string(),
-        });
+        definitions.extend(load_tool_directory(tool_id, &path, &user_overrides));
     }
 
     log::info!(
@@ -730,6 +741,9 @@ fn scan_windows_registry(hints: &InstallHints) -> Option<String> {
         .map(|s| s.to_lowercase())
         .collect();
     let publisher_filter = hints.windows_publisher.as_ref().map(|p| p.to_lowercase());
+    // The executable name can differ from the product name (Dola ships Cici.exe);
+    // the caller then resolves this directory against the catalog's paths.
+    let mut install_dir_hit = None;
 
     let entries = SCAN_DISCOVERY
         .try_with(|snapshot| snapshot.registry.clone())
@@ -828,8 +842,14 @@ fn scan_windows_registry(hints: &InstallHints) -> Option<String> {
                 return Some(exe);
             }
         }
+        install_dir_hit = install_dir_hit.or_else(|| {
+            install_dir_candidates
+                .iter()
+                .find(|dir| dir.is_dir())
+                .map(|dir| dir.to_string_lossy().into_owned())
+        });
     }
-    None
+    install_dir_hit
 }
 
 /// Read a GUI installer's DisplayVersion using the same name/publisher
@@ -885,6 +905,17 @@ fn scan_windows_registry_version(hints: &InstallHints) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+pub(super) fn spotlight_output(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut command = crate::utils::process::command("mdfind");
+    command.args(args);
+    let result = platform::bounded_process_output(command, std::time::Duration::from_secs(3));
+    if let Err(error) = &result {
+        log::warn!("[ToolManager] Spotlight lookup skipped: {:?}", error.kind());
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
 fn scan_macos_applications(hints: &InstallHints) -> Option<String> {
     let app_name = hints.macos_app_name.as_ref()?;
     let normalized = if app_name.ends_with(".app") {
@@ -920,10 +951,7 @@ fn scan_macos_applications(hints: &InstallHints) -> Option<String> {
             .map(|path| path.to_string_lossy().into_owned());
     }
     // Fallback: mdfind covers non-/Applications installs (e.g. ~/Tools/Foo.app).
-    if let Ok(out) = crate::utils::process::command("mdfind")
-        .args(["-name", &normalized])
-        .output()
-    {
+    if let Ok(out) = spotlight_output(&["-name", &normalized]) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout.lines() {
             let p = line.trim();
@@ -1096,6 +1124,17 @@ fn valid_executable(pc: &PathsConfig, path: &Path) -> bool {
             }
             "Devin" => devin_desktop_identity(path),
             "Devin CLI" => !devin_desktop_identity(path),
+            "Cursor CLI" => fs::canonicalize(path).ok().is_some_and(|resolved| {
+                resolved
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cursor-agent"))
+                    && !resolved.components().any(|part| {
+                        part.as_os_str()
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(".grok")
+                    })
+            }),
             _ => true,
         }
 }
@@ -1170,13 +1209,30 @@ fn find_tool_executable(pc: &PathsConfig, include_hints: bool) -> Option<String>
         .find_map(|p| resolve(p))
         .or_else(|| {
             include_hints
-                .then(|| scan_install_hints(pc))
+                .then(|| system_applications::executable(pc))
                 .flatten()
-                .and_then(|p| resolve(&p))
         })
         .or_else(|| {
-            // Hermes' CLI has the same leaf name as its Linux/macOS GUI.
-            if !include_hints || pc.name == "Hermes Desktop" {
+            include_hints
+                .then(|| scan_install_hints(pc))
+                .flatten()
+                .and_then(|hit| {
+                    // An install root can hold a launcher above the declared runtime.
+                    #[cfg(windows)]
+                    if Path::new(&hit).is_file() {
+                        if let Some(found) = Path::new(&hit)
+                            .parent()
+                            .and_then(Path::to_str)
+                            .and_then(resolve)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    resolve(&hit)
+                })
+        })
+        .or_else(|| {
+            if !include_hints || !searches_path(&pc.name) {
                 return None;
             }
             filenames_of(&paths).iter().find_map(|name| {
@@ -1204,6 +1260,12 @@ fn find_tool_executable(pc: &PathsConfig, include_hints: bool) -> Option<String>
                 .filter(|p| p.is_file())
                 .map(|p| p.to_string_lossy().into_owned())
         })
+}
+
+/// PATH holds command-line tools. Hermes' and Claude's CLIs have the same leaf
+/// name as their desktop apps, so a PATH hit would be the wrong program.
+fn searches_path(tool_name: &str) -> bool {
+    !matches!(tool_name, "Hermes Desktop" | "Claude Desktop")
 }
 
 fn devin_resources(executable: &Path) -> Option<PathBuf> {
@@ -1494,7 +1556,11 @@ async fn kilo_desktop_stub_file_and_directory_resolve_to_the_same_native_version
 async fn detect_tool(pc: &PathsConfig) -> Option<String> {
     // 0. Built-in tools (always installed)
     if pc.always_installed {
-        return Some("built-in".to_string());
+        return pc
+            .store_app_id
+            .as_deref()
+            .is_none_or(super::builtin_apps::is_acquired)
+            .then(|| "built-in".to_string());
     }
 
     // Both applications use the devin leaf name; PATH alone cannot identify the GUI.
@@ -1528,21 +1594,17 @@ async fn detect_tool(pc: &PathsConfig) -> Option<String> {
 
     // 2. Check PATH for command
     if !pc.command.is_empty() {
-        let found_in_path = platform::command_exists(&pc.command).await;
-        if found_in_path {
-            if pc.require_config_file {
-                if config_file_exists(pc) {
-                    let path = platform::get_command_path(&pc.command).await;
-                    return path.or(Some(pc.command.clone()));
-                }
-                log::info!(
-                    "[{}] Command found in PATH but config file missing",
-                    pc.name
-                );
-            } else {
-                let path = platform::get_command_path(&pc.command).await;
-                return path.or(Some(pc.command.clone()));
+        if let Some(path) = platform::get_command_path(&pc.command).await {
+            if pc.name == "Cursor CLI" {
+                return valid_executable(pc, Path::new(&path)).then_some(path);
             }
+            if !pc.require_config_file || config_file_exists(pc) {
+                return Some(path);
+            }
+            log::info!(
+                "[{}] Command found in PATH but config file missing",
+                pc.name
+            );
         }
     }
 
@@ -1920,6 +1982,26 @@ struct DiscoverySnapshot {
 
 tokio::task_local! { static SCAN_DISCOVERY: Arc<DiscoverySnapshot>; }
 
+/// Reuse discovery across an explicit account import, including nested provider reads.
+/// On a stalled Spotlight query, retain standard paths without retrying Spotlight per app.
+pub(crate) async fn with_account_import_discovery<F: std::future::Future>(
+    run: F,
+) -> Result<F::Output, String> {
+    let definitions = get_definitions();
+    let snapshot = tokio::task::spawn_blocking(move || {
+        #[allow(unused_mut)]
+        let mut snapshot = DiscoverySnapshot::capture(&definitions);
+        #[cfg(target_os = "macos")]
+        if snapshot.applications.is_none() {
+            snapshot.applications = Some(Arc::new(Vec::new()));
+        }
+        Arc::new(snapshot)
+    })
+    .await
+    .map_err(|_| "Installation discovery failed")?;
+    Ok(SCAN_DISCOVERY.scope(snapshot, run).await)
+}
+
 impl DiscoverySnapshot {
     fn capture(_definitions: &[ToolDefinition]) -> Self {
         Self {
@@ -1935,19 +2017,19 @@ impl DiscoverySnapshot {
             #[cfg(target_os = "linux")]
             desktop: Arc::new(read_desktop_entries()),
             #[cfg(target_os = "macos")]
-            applications: crate::utils::process::command("mdfind")
-                .arg("kMDItemContentType == 'com.apple.application-bundle'")
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| {
-                    Arc::new(
-                        String::from_utf8_lossy(&output.stdout)
-                            .lines()
-                            .map(PathBuf::from)
-                            .collect(),
-                    )
-                }),
+            applications: spotlight_output(&[
+                "kMDItemContentType == 'com.apple.application-bundle'",
+            ])
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                Arc::new(
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(PathBuf::from)
+                        .collect(),
+                )
+            }),
         }
     }
 }
@@ -2064,6 +2146,17 @@ pub fn merge_override_seed(
     }
 }
 
+/// Catalog entries with a model configuration surface, as in the app desktop.
+pub(super) fn model_config_tools() -> Vec<ToolDefinition> {
+    get_definitions()
+        .iter()
+        .filter(|def| {
+            !def.paths_config.no_model_config && !def.paths_config.api_protocol.is_empty()
+        })
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn model_config_paths() -> (Vec<PathBuf>, Vec<String>) {
     let mut paths = Vec::new();
     let mut errors = Vec::new();
@@ -2137,7 +2230,102 @@ pub fn get_tool_start_command(tool_id: &str) -> Option<String> {
 pub fn get_tool_exe_path(tool_id: &str) -> Option<String> {
     let defs = get_definitions();
     let def = defs.iter().find(|d| d.id == tool_id)?;
-    find_tool_executable(&def.paths_config, true)
+    let executable = find_tool_executable(&def.paths_config, true);
+    #[cfg(windows)]
+    if executable.is_none() && tool_id == "claudedesktop" {
+        let configured = def.paths_config.launch_uri.as_deref()?;
+        let uri = super::msix::resolve_launch_uri(configured)?;
+        let (root, _) = super::msix::application_location(&uri)?;
+        return claude_package_executable(&root, &get_platform_paths(&def.paths_config.paths));
+    }
+    executable
+}
+
+#[cfg(windows)]
+fn claude_package_executable(root: &Path, paths: &[String]) -> Option<String> {
+    // Store releases put Electron under app/, while older packages used the root.
+    // Use the catalog's executable names inside the registered package only.
+    resolve_install_directory(&root.join("app"), paths)
+        .or_else(|| resolve_install_directory(root, paths))
+}
+
+#[cfg(windows)]
+#[test]
+fn claude_store_package_resolves_current_and_legacy_layouts() {
+    let root = std::env::temp_dir().join(format!("claude-package-{}", uuid::Uuid::new_v4()));
+    let config: PathsConfig =
+        serde_json::from_str(include_str!("../../../tools/claudedesktop/paths.json")).unwrap();
+    let paths = get_platform_paths(&config.paths);
+    fs::create_dir_all(root.join("app")).unwrap();
+    assert!(claude_package_executable(&root, &paths).is_none());
+    let legacy = root.join("Claude.exe");
+    fs::write(&legacy, b"fixture").unwrap();
+    assert_eq!(
+        claude_package_executable(&root, &paths),
+        Some(legacy.to_string_lossy().into_owned())
+    );
+    let current = root.join("app").join("Claude.exe");
+    fs::write(&current, b"fixture").unwrap();
+    assert_eq!(
+        claude_package_executable(&root, &paths),
+        Some(current.to_string_lossy().into_owned())
+    );
+    fs::remove_file(&legacy).unwrap();
+    assert!(claude_package_executable(&root, &paths).is_some());
+    fs::remove_file(&current).unwrap();
+    assert!(claude_package_executable(&root, &paths).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "read-only probe requiring an installed Store Claude Desktop"]
+fn installed_claude_store_executable_probe() {
+    let configured = get_definitions()
+        .iter()
+        .find(|def| def.id == "claudedesktop")
+        .unwrap()
+        .paths_config
+        .launch_uri
+        .clone()
+        .unwrap();
+    let uri = super::msix::resolve_launch_uri(&configured).unwrap();
+    let (root, _) = super::msix::application_location(&uri).unwrap();
+    let executable = PathBuf::from(get_tool_exe_path("claudedesktop").unwrap());
+    assert!(executable.is_file());
+    assert!(executable.starts_with(&root));
+    assert_eq!(executable.file_name().unwrap(), "Claude.exe");
+    println!(
+        "Resolved installed Claude Desktop: {}",
+        executable.display()
+    );
+}
+
+/// Whether any of the clients is installed, by executable or Store package.
+/// Account reads use it so an uninstalled client's leftover files stay unread.
+pub(crate) fn any_tool_installed(tool_ids: &[&str]) -> bool {
+    tool_ids
+        .iter()
+        .any(|id| get_tool_exe_path(id).is_some() || store_package_installed(id))
+}
+
+/// A configured launch URI alone is not an installation; the Store package must
+/// resolve. (`get_tool_launch_uri` falls back to the configured value.)
+fn store_package_installed(tool_id: &str) -> bool {
+    #[cfg(windows)]
+    {
+        get_definitions()
+            .iter()
+            .find(|d| d.id == tool_id)
+            .and_then(|d| d.paths_config.launch_uri.as_deref())
+            .and_then(super::msix::resolve_launch_uri)
+            .is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tool_id;
+        false
+    }
 }
 
 pub(crate) struct QoderCampaignRuntime {
@@ -2474,7 +2662,16 @@ fn resolve_install_directory(hit_path: &Path, platform_paths: &[String]) -> Opti
                 names.push(name.to_owned());
             }
         }
-        for name in names {
+        // Keep each declared `<directory>\<executable>` tail ahead of bare file
+        // names, so a runtime in `app\` wins over its launcher in the install root.
+        let declared_tails = platform_paths.iter().filter_map(|path| {
+            let path = Path::new(path);
+            Some(Path::new(path.parent()?.file_name()?).join(path.file_name()?))
+        });
+        let candidates: Vec<PathBuf> = declared_tails
+            .chain(names.iter().map(PathBuf::from))
+            .collect();
+        for name in candidates {
             let candidate = root.join(&name);
             if candidate.is_file() {
                 log::info!(
@@ -2617,6 +2814,19 @@ fn resolve_tool_website(website: Option<&str>, install_ref: Option<&str>) -> Opt
     url
 }
 
+/// Resolve launch-only catalog aliases before associating them with OS applications.
+/// Keep other tools' displayed discovery paths and executable lookup unchanged.
+fn system_catalog_detected_path(tool_id: &str, path: String) -> String {
+    let path = if matches!(tool_id, "coffeecli" | "clashverge") {
+        fs::canonicalize(&path)
+            .map(|resolved| resolved.to_string_lossy().into_owned())
+            .unwrap_or(path)
+    } else {
+        path
+    };
+    normalize_for_display(path)
+}
+
 /// Scan a single tool definition — runs detection, skills, version, and model reads.
 /// Extracted so scan_tools() can run all tools concurrently via tokio::spawn.
 async fn scan_single_tool(def: ToolDefinition) -> DetectedTool {
@@ -2652,7 +2862,7 @@ async fn scan_single_tool(def: ToolDefinition) -> DetectedTool {
                 super::tool_config_manager::vscode::installed_version(Path::new(&path))
             });
         } else if version.is_none() && !pc.command.is_empty() && !pc.no_model_config {
-            let command = if matches!(def.id.as_str(), "kilo" | "copilot") {
+            let command = if matches!(def.id.as_str(), "cline" | "kilo" | "copilot" | "kimicode") {
                 installed_path.as_deref().unwrap_or(&pc.command)
             } else {
                 &pc.command
@@ -2686,14 +2896,8 @@ async fn scan_single_tool(def: ToolDefinition) -> DetectedTool {
         None
     };
 
-    let detected_path = if pc.always_installed {
-        // Bundled tools (Reversi, Translator, etc.). For most of them launch_file
-        // points at an HTML file that doesn't actually live in tools/<id>/ —
-        // the real HTML is in public/tools/<id>.html and launch_file is just a
-        // truthy flag. So we fall back to def.tool_dir (e.g. <resource>/tools/
-        // reversi/), which is what users want to see on the card: the folder
-        // containing paths.json + models.json they can read as a Vibe Coding
-        // reference when authoring their own AI project under "我的AI项目".
+    let detected_path = if pc.always_installed && installed {
+        // Resolve bundle-relative launch paths, falling back to the definition directory.
         if let Some(ref launch) = pc.launch_file {
             let tools_dir = find_tools_dir().unwrap_or_default();
             let launch_path = tools_dir.join(&def.id).join(launch);
@@ -2711,7 +2915,7 @@ async fn scan_single_tool(def: ToolDefinition) -> DetectedTool {
         // PATH-discovered CLI tools (e.g. `which coffee-cli` under Git Bash)
         // return forward-slash paths. Normalize so the card shows `\` on
         // Windows — same treatment the always_installed branch already gets.
-        installed_path.map(normalize_for_display)
+        installed_path.map(|path| system_catalog_detected_path(&def.id, path))
     };
 
     DetectedTool {
@@ -2775,6 +2979,9 @@ pub fn get_tool_launch_uri(tool_id: &str) -> Option<String> {
 
 /// Scan all installed tools — runs all detections in parallel for fast completion.
 pub async fn scan_tools() -> Vec<DetectedTool> {
+    if let Err(error) = system_applications::list(true).await {
+        log::warn!("[Applications] Keeping previous system inventory: {error}");
+    }
     // Clear cache to pick up newly added tool directories
     {
         let mut cache = TOOL_DEFINITIONS.lock().unwrap();
@@ -2881,6 +3088,84 @@ mod tests {
             .await;
         assert_eq!(super::scan_windows_registry_version(&hints), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn custom_directory_installs_resolve_the_declared_runtime() {
+        use std::{collections::HashMap, sync::Arc};
+        let root = std::env::temp_dir().join(format!("自定义目录-{}", uuid::Uuid::new_v4()));
+        let entry = |name: &str, publisher: &str, dir: &std::path::Path, icon: &str| {
+            HashMap::from([
+                ("DisplayName".to_string(), name.to_string()),
+                ("Publisher".to_string(), publisher.to_string()),
+                (
+                    "DisplayIcon".to_string(),
+                    format!("\"{}\"", dir.join(icon).display()),
+                ),
+                ("InstallLocation".to_string(), String::new()),
+                (
+                    "UninstallString".to_string(),
+                    format!("\"{}\"", dir.join("uninstall.exe").display()),
+                ),
+            ])
+        };
+        let doubao = root.join("DoubaoWork");
+        let dola = root.join("Cici");
+        let trae = root.join("Trae");
+        for (dir, files) in [
+            (&doubao, vec!["DoubaoWork.exe", "icon.ico", "uninstall.exe"]),
+            (&dola, vec!["Cici.exe", "icon.ico", "uninstall.exe"]),
+            (&trae, vec!["Trae.exe"]),
+        ] {
+            std::fs::create_dir_all(dir.join("app")).unwrap();
+            for file in files {
+                std::fs::write(dir.join(file), "launcher").unwrap();
+            }
+        }
+        std::fs::write(doubao.join("app/DoubaoWork.exe"), "runtime").unwrap();
+        std::fs::write(dola.join("app/Cici.exe"), "runtime").unwrap();
+        let snapshot = Arc::new(super::DiscoverySnapshot {
+            registry: Arc::new(vec![
+                entry(
+                    "豆包工作",
+                    "Beijing Chuntian Zhiyun Technology Co., Ltd.",
+                    &doubao,
+                    "icon.ico",
+                ),
+                entry("Dola", "SPRING (SG) PTE. LTD.", &dola, "icon.ico"),
+                entry("TRAE (User)", "Trae", &trae, "Trae.exe"),
+            ]),
+            msix: None,
+        });
+        // Default locations must miss so an installed client cannot satisfy the test.
+        let catalog = |json: &str| {
+            let json = json.replace("%LOCALAPPDATA%", "%LOCALAPPDATA%-missing");
+            serde_json::from_str::<PathsConfig>(&json).unwrap()
+        };
+        let doubao_catalog = catalog(include_str!("../../../tools/doubaowork/paths.json"));
+        let dola_catalog = catalog(include_str!("../../../tools/dola/paths.json"));
+        let trae_catalog = catalog(include_str!("../../../tools/trae/paths.json"));
+        let found = super::SCAN_DISCOVERY
+            .scope(snapshot, async {
+                [
+                    super::find_tool_executable(&doubao_catalog, true),
+                    super::find_tool_executable(&dola_catalog, true),
+                    super::find_tool_executable(&trae_catalog, true),
+                ]
+            })
+            .await;
+        let found = found.map(|path| path.map(PathBuf::from));
+        assert_eq!(
+            found[0].as_deref(),
+            Some(doubao.join("app").join("DoubaoWork.exe").as_path())
+        );
+        assert_eq!(
+            found[1].as_deref(),
+            Some(dola.join("app").join("Cici.exe").as_path())
+        );
+        assert_eq!(found[2].as_deref(), Some(trae.join("Trae.exe").as_path()));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -3216,6 +3501,14 @@ mod tests {
         let resolved = root.canonicalize().unwrap();
         assert!(resolved.starts_with(std::env::temp_dir().canonicalize().unwrap()));
         fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn claude_desktop_is_never_resolved_to_the_cli_on_path() {
+        let definition: PathsConfig =
+            serde_json::from_str(include_str!("../../../tools/claudedesktop/paths.json")).unwrap();
+        assert!(!super::searches_path(&definition.name));
+        assert!(super::searches_path("Fixture GUI"));
     }
 
     #[test]
@@ -3651,6 +3944,47 @@ mod tests {
                 Some("https://github.com/owner/tool")
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_catalog_detection_resolves_symlinks_without_changing_other_tools() {
+        let root =
+            std::env::temp_dir().join(format!("system-catalog-link-{}", uuid::Uuid::new_v4()));
+        let real = root.join("Applications/Coffee CLI.app/Contents/MacOS/coffee-cli");
+        let link = root.join("bin/coffee-cli");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(&real, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let alias = link.to_string_lossy().into_owned();
+        let target = fs::canonicalize(&real)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for id in ["coffeecli", "clashverge"] {
+            assert_eq!(
+                super::system_catalog_detected_path(id, alias.clone()),
+                target
+            );
+        }
+        assert_eq!(
+            super::system_catalog_detected_path("codex", alias.clone()),
+            alias
+        );
+        assert!(link.is_symlink());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn system_catalog_detection_preserves_unavailable_paths() {
+        let absent =
+            std::env::temp_dir().join(format!("absent-system-catalog-{}", uuid::Uuid::new_v4()));
+        let path = absent.to_string_lossy().into_owned();
+        assert_eq!(
+            super::system_catalog_detected_path("coffeecli", path.clone()),
+            super::normalize_for_display(path)
+        );
     }
 
     #[test]
@@ -4395,6 +4729,56 @@ mod tests {
         }
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn cursor_cli_catalog_and_detection_never_reuse_the_grok_agent_alias() {
+        let cli: PathsConfig =
+            serde_json::from_str(include_str!("../../../tools/cursorcli/paths.json")).unwrap();
+        assert_eq!(cli.command, "cursor-agent");
+        assert_eq!(cli.start_command.as_deref(), Some("cursor-agent"));
+        assert!(cli.no_model_config);
+        let root = std::env::temp_dir().join(format!(
+            "echobird-cursor-detection-{}",
+            uuid::Uuid::new_v4()
+        ));
+        for name in [
+            "cursor-agent.cmd",
+            "cursor-agent",
+            "agent.exe",
+            "Cursor.exe",
+            "grok.exe",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(&path, b"fixture").unwrap();
+            assert_eq!(
+                valid_executable(&cli, &path),
+                matches!(name, "cursor-agent.cmd" | "cursor-agent")
+            );
+        }
+        let wrong = root.join(".grok/bin/cursor-agent.cmd");
+        assert!(!valid_executable(
+            &cli,
+            &root.join("missing/cursor-agent.cmd")
+        ));
+        fs::create_dir_all(wrong.parent().unwrap()).unwrap();
+        fs::write(&wrong, b"wrong product").unwrap();
+        assert!(!valid_executable(&cli, &wrong));
+        let install: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/api/tools/install/cursorcli.json"
+        ))
+        .unwrap();
+        assert_eq!(install["id"], "cursorcli");
+        let index: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/api/tools/install/index.json"))
+                .unwrap();
+        assert!(index["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "cursorcli"));
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(windows)]
     use super::{find_tool_executable, qwenwork_versioned_executable};
     use super::{packaged_desktop_metadata, qoder_resources, valid_executable};
@@ -4610,5 +4994,66 @@ mod tests {
                 Some(executable.to_string_lossy().as_ref())
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod account_import_discovery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn import_discovery_reuses_nonstandard_application_inventory_and_stays_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        let name = format!("EchoBirdImportFixture-{}", uuid::Uuid::new_v4());
+        let app = root.path().join(format!("{name}.app"));
+        fs::create_dir(&app).unwrap();
+        let snapshot = Arc::new(DiscoverySnapshot {
+            applications: Some(Arc::new(vec![app.clone()])),
+        });
+        let hints: InstallHints =
+            serde_json::from_value(serde_json::json!({"macosAppName":name})).unwrap();
+        SCAN_DISCOVERY
+            .scope(snapshot, async {
+                assert_eq!(
+                    scan_macos_applications(&hints),
+                    Some(app.to_string_lossy().into_owned())
+                );
+                assert_eq!(
+                    scan_macos_applications(&hints),
+                    Some(app.to_string_lossy().into_owned())
+                );
+                let missing: InstallHints = serde_json::from_value(
+                    serde_json::json!({"macosAppName":"EchoBirdNonexistentImportFixture"}),
+                )
+                .unwrap();
+                let started = std::time::Instant::now();
+                assert!(scan_macos_applications(&missing).is_none());
+                assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            })
+            .await;
+        assert!(SCAN_DISCOVERY.try_with(|_| ()).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "Read-only installed-client detection probe; no account files or credentials"]
+    async fn installed_import_discovery_is_bounded() {
+        let started = std::time::Instant::now();
+        with_account_import_discovery(async {
+            for id in ["trae", "traecn"] {
+                let stage = std::time::Instant::now();
+                let installed = any_tool_installed(&[id]);
+                eprintln!(
+                    "import detection probe: {id} installed={installed} elapsed_ms={}",
+                    stage.elapsed().as_millis()
+                );
+                assert!(stage.elapsed() < std::time::Duration::from_secs(2));
+            }
+        })
+        .await
+        .unwrap();
+        eprintln!(
+            "import discovery probe total_ms={}",
+            started.elapsed().as_millis()
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
     }
 }

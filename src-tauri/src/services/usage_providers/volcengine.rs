@@ -124,7 +124,7 @@ async fn signed_ark_request(
     action: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let host = format!("ark.{region}.volcengineapi.com");
+    let host = "open.volcengineapi.com";
     let body_str = serde_json::to_string(body).unwrap_or_else(|_| "{}".to_string());
     let now = chrono::Utc::now();
     let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -157,7 +157,7 @@ async fn signed_ark_request(
     let resp = client
         .post(&url)
         .header("Content-Type", "application/json; charset=utf-8")
-        .header("Host", &host)
+        .header("Host", host)
         .header("X-Date", &amz_date)
         .header("X-Content-Sha256", &content_hash)
         .header("Authorization", &authorization)
@@ -323,6 +323,7 @@ fn parse_usage(raw: &serde_json::Value) -> Option<Vec<UsageQuota>> {
     for level in ["session", "weekly", "monthly"] {
         if let Some((percent, reset)) = best.get(level) {
             quotas.push(UsageQuota {
+                amounts: None,
                 period: Some(match level {
                     "session" => super::QuotaPeriod::FiveHour,
                     "weekly" => super::QuotaPeriod::Weekly,
@@ -332,6 +333,7 @@ fn parse_usage(raw: &serde_json::Value) -> Option<Vec<UsageQuota>> {
                 reset_at: *reset,
                 balance: None,
                 balance_unit: None,
+                spent: false,
             });
         }
     }
@@ -558,7 +560,7 @@ mod tests {
             let providers = directory["providers"].as_array().unwrap();
             let cn = providers
                 .iter()
-                .find(|entry| entry["name"] == "火山引擎")
+                .find(|entry| entry["name"] == "Volcengine Coding Plan")
                 .unwrap();
             for key in ["baseUrl", "anthropicUrl"] {
                 assert!(VolcengineProvider.can_handle(cn[key].as_str().unwrap()));

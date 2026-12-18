@@ -26,6 +26,9 @@ export interface DetectedTool {
 
 // UI-level tool type used by AppManager, MotherAgent, and App shell
 export interface LocalTool extends DetectedTool {
+  systemAppId?: string;
+  defaultInMyApplications?: boolean;
+  createdAt?: number | null;
   path?: string;
   icon?: string;
   displayName?: string;
@@ -34,9 +37,12 @@ export interface LocalTool extends DetectedTool {
 // ─── Model Types ───
 
 export type AccountProvider =
+  | 'cursor'
+  | 'grokbot'
   | 'doubaowork'
   | 'dola'
   | 'dumate'
+  | 'commandcode'
   | 'claudeCode'
   | 'codex'
   | 'workBuddy'
@@ -50,6 +56,8 @@ export type AccountProvider =
   | 'minimax'
   | 'qoder'
   | 'qoderCn'
+  | 'qwenwork'
+  | 'qwenworkcn'
   | 'grok'
   | 'cline'
   | 'zcode'
@@ -65,26 +73,21 @@ export interface AccountSource {
 
 export interface ModelConfig {
   internalId: string;
+  routerIcon?: string;
   name: string;
   modelId?: string;
   baseUrl: string;
   apiKey: string;
   accountSource?: AccountSource;
   anthropicUrl?: string;
+  /** True selects Responses, false means the endpoint only supports Chat Completions. */
+  openaiResponses?: boolean;
   modelType?: 'CLOUD' | 'LOCAL' | 'TUNNEL' | 'DEMO';
   openaiTested?: boolean;
   anthropicTested?: boolean;
   openaiLatency?: number;
   anthropicLatency?: number;
-  scope?: 'modelCenter' | 'smartRouter';
-}
-
-export interface ModelTestResult {
-  success: boolean;
-  latency: number;
-  response?: string;
-  error?: string;
-  protocol: 'openai' | 'anthropic';
+  scope?: 'modelCenter' | 'smartRouter' | 'voiceInput';
 }
 
 export interface PingResult {
@@ -92,12 +95,6 @@ export interface PingResult {
   latency: number;
   url: string;
   error?: string;
-}
-
-export interface ToggleEncryptionResult {
-  success: boolean;
-  apiKey: string;
-  encrypted: boolean;
 }
 
 // ─── Local LLM Types ───
@@ -122,22 +119,7 @@ export interface HfModelEntry {
   totalSize: number;
 }
 
-export interface ModelSettings {
-  modelsDirs: string[];
-  downloadDir?: string;
-  gpuName?: string;
-  gpuVramGb?: number;
-}
-
 // ─── Tool Config Types ───
-
-export interface ToolModelInfo {
-  id: string;
-  name: string;
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
 
 export interface ApplyModelInput {
   id: string;
@@ -182,8 +164,14 @@ export interface NetworkProxySettings {
 }
 
 export interface AppSettings {
+  developerMode?: boolean;
+  statisticsRecording?: boolean;
+  aiNewsEnabled?: boolean;
+  aiCareerEnabled?: boolean;
+  localLlmEnabled?: boolean;
+  sensitiveInfoProtection?: boolean;
   locale?: string;
-  themeMode?: 'light' | 'dark';
+  themeMode?: 'light' | 'dark' | null;
   colorTheme?: string;
   closeToTray?: boolean | null; // null = always ask, true = minimize to tray, false = quit directly
   closeWindowBehaviorSet?: boolean; // Track if user has made a choice about close behavior
@@ -282,6 +270,15 @@ export interface AgentRequest {
   /** UI locale code (e.g. "zh-Hans", "en"). Hints the agent's response language. */
   locale?: string;
   reasoning_effort?: ReasoningEffort;
+  /** Token context window selected before this conversation started. */
+  context_size?: number;
+}
+
+export interface AssistantReplySummary {
+  durationMs: number;
+  totalTokens?: number;
+  outputTokens?: number;
+  estimatedCostMicros?: number;
 }
 
 export type AgentEvent = { conversation_id?: string; request_id?: string } & (
@@ -289,8 +286,10 @@ export type AgentEvent = { conversation_id?: string; request_id?: string } & (
   | { type: 'thinking'; text: string }
   | { type: 'tool_call_start'; id: string; name: string }
   | { type: 'tool_call_args'; id: string; args: string }
+  | { type: 'tool_call_executing'; id: string; args: string }
+  | { type: 'tool_call_output'; id: string; preview: string }
   | { type: 'tool_result'; id: string; output: string; success: boolean }
-  | { type: 'done' }
+  | { type: 'done'; summary?: AssistantReplySummary | null }
   | { type: 'error'; message: string }
   | { type: 'state'; state: string }
 );
@@ -309,7 +308,7 @@ export interface ParasiteSendRequest {
 
 export type ParasiteEvent = { conversation_id?: string; request_id?: string } & (
   | { type: 'text_delta'; text: string }
-  | { type: 'done' }
+  | { type: 'done'; summary?: AssistantReplySummary | null }
   | { type: 'error'; message: string }
   | { type: 'state'; state: string }
 );

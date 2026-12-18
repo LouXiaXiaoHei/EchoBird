@@ -52,6 +52,8 @@ pub const MIMO_TEMPLATE: &str = include_str!("../../assets/codex-catalogs/mimo.j
 // model's vision, reasoning, or Responses Lite capabilities by name alone.
 const MINIMAX_MODELS: &str = include_str!("../../assets/codex-catalogs/minimax-models.json");
 const MIMO_MODELS: &str = include_str!("../../assets/codex-catalogs/mimo-models.json");
+const MIMO_LEGACY_MODELS: &str =
+    include_str!("../../assets/codex-catalogs/mimo-legacy-models.json");
 const GLM_CN_MODELS: &str = include_str!("../../assets/codex-catalogs/glm-cn-models.json");
 const GLM_GLOBAL_MODELS: &str = include_str!("../../assets/codex-catalogs/glm-global-models.json");
 const QWEN_PLAN_MODELS: &str = include_str!("../../assets/codex-catalogs/qwen-plan-models.json");
@@ -97,7 +99,8 @@ pub fn template_for_url(base_url: &str) -> Option<&'static str> {
 /// Resolve documented capabilities by both native provider and exact model.
 /// A reseller's GLM/DeepSeek model must retain the reseller's catalog values.
 pub fn template_for_model(base_url: &str, model_id: &str) -> Option<Value> {
-    let published = if url_matches_domain(base_url, "xiaomimimo.com") {
+    let is_mimo = url_matches_domain(base_url, "xiaomimimo.com");
+    let published = if is_mimo {
         Some(MIMO_MODELS)
     } else if url_matches_domain(base_url, "minimax.cn")
         || url_matches_domain(base_url, "minimaxi.com")
@@ -125,22 +128,146 @@ pub fn template_for_model(base_url: &str, model_id: &str) -> Option<Value> {
     } else {
         None
     };
-    if let Some(catalog) = published.and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+    for source in published
+        .into_iter()
+        .chain(is_mimo.then_some(MIMO_LEGACY_MODELS))
+    {
+        let Ok(catalog) = serde_json::from_str::<Value>(source) else {
+            continue;
+        };
         if let Some(entry) = catalog["models"].as_array().and_then(|models| {
             models
                 .iter()
                 .find(|entry| entry["slug"].as_str() == Some(model_id))
         }) {
             let mut entry = entry.clone();
-            if url_matches_domain(base_url, "xiaomimimo.com") {
-                // Preserve MiMo's existing no-search guard, including when
-                // the user explicitly enables web search in EchoBird.
+            if is_mimo {
+                // Preserve the existing no-search guard for all MiMo models.
                 entry["supports_search_tool"] = json!(false);
+            }
+            if model_id == "qwen4-max"
+                && (url_matches_domain(base_url, "token-plan.maas.qianwenaiapi.com")
+                    || url_matches_domain(base_url, "token-plan.cn-beijing.maas.aliyuncs.com"))
+            {
+                // Qianwen publishes a larger window than Alibaba Cloud for this model.
+                entry["context_window"] = json!(1_000_000);
             }
             return Some(entry);
         }
     }
     template_for_url(base_url).and_then(|s| serde_json::from_str(s).ok())
+}
+
+pub(crate) fn documented_context_window(
+    template: &Value,
+    base_url: &str,
+    model_id: &str,
+) -> Option<u64> {
+    if template["slug"].as_str() == Some(model_id) {
+        return template["context_window"]
+            .as_u64()
+            .filter(|window| *window > 0);
+    }
+    // These two models share a vendor template without a model-specific window.
+    (url_matches_domain(base_url, "deepseek.com")
+        && matches!(model_id, "deepseek-flash" | "deepseek-v4-pro"))
+    .then_some(1_048_576)
+}
+
+pub(crate) fn build_router_catalog(
+    models: &[crate::services::smart_router::catalog::SwitchModel],
+    web_search: bool,
+) -> Value {
+    // Reuse the established Codex prompt and wire capability schema. Upstream
+    // capabilities are heterogeneous; keep auto and unknown rows on the legacy
+    // text-only fallback. Known explicit rows retain their native capabilities.
+    let mut template: Value =
+        serde_json::from_str(MINIMAX_TEMPLATE).expect("bundled Codex template");
+    template["input_modalities"] = json!(["text"]);
+    template["supports_image_detail_original"] = json!(false);
+    template["supports_reasoning_summaries"] = json!(false);
+    template["supports_search_tool"] = json!(web_search);
+    template["supports_parallel_tool_calls"] = json!(false);
+    template["use_responses_lite"] = json!(false);
+    template["supported_reasoning_levels"] = json!([
+        {"effort":"low","description":"Low"},
+        {"effort":"medium","description":"Medium"},
+        {"effort":"high","description":"High"}
+    ]);
+    let entries: Vec<_> = models
+        .iter()
+        .enumerate()
+        .map(|(index, model)| {
+            let mut entry = model
+                .codex_catalog
+                .clone()
+                .unwrap_or_else(|| catalog_entry(&template, &model.id, &model.name, None));
+            entry["slug"] = json!(model.id);
+            entry["display_name"] = json!(model.name);
+            entry["description"] = json!(format!("{} via EchoBird", model.name));
+            // The local router does not implement the separate compact API.
+            entry["use_responses_lite"] = json!(false);
+            entry["prefer_websockets"] = json!(false);
+            entry["supports_search_tool"] =
+                json!(web_search && entry["supports_search_tool"].as_bool().unwrap_or(false));
+            entry["priority"] = json!(index);
+            entry
+        })
+        .collect();
+    let mut entries = entries;
+    if entries.len() > 1 {
+        let context = entries[1..].iter().try_fold(u64::MAX, |minimum, entry| {
+            entry["context_window"]
+                .as_u64()
+                .map(|window| minimum.min(window))
+        });
+        if let Some(context) = context {
+            entries[0]["context_window"] = json!(context);
+            entries[0]["max_context_window"] = json!(context);
+        }
+        let levels = entries[0]["supported_reasoning_levels"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        entries[0]["supported_reasoning_levels"] = json!(levels
+            .into_iter()
+            .filter(|level| {
+                entries[1..].iter().all(|entry| {
+                    entry["supported_reasoning_levels"]
+                        .as_array()
+                        .is_some_and(|levels| {
+                            levels
+                                .iter()
+                                .any(|candidate| candidate["effort"] == level["effort"])
+                        })
+                })
+            })
+            .collect::<Vec<_>>());
+        let default = entries[0]["default_reasoning_level"].clone();
+        if !entries[0]["supported_reasoning_levels"]
+            .as_array()
+            .is_some_and(|levels| levels.iter().any(|level| level["effort"] == default))
+        {
+            if let Some(effort) = entries[0]["supported_reasoning_levels"][0]["effort"]
+                .as_str()
+                .map(String::from)
+            {
+                entries[0]["default_reasoning_level"] = json!(effort);
+            } else {
+                entries[0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("default_reasoning_level");
+            }
+        }
+        entries[0]["supports_search_tool"] = json!(
+            web_search
+                && entries[1..]
+                    .iter()
+                    .all(|entry| entry["supports_search_tool"] == true)
+        );
+    }
+    json!({"models":entries})
 }
 
 /// Build a single-entry model catalog for the SELECTED model from a vendor
@@ -154,6 +281,15 @@ pub fn build_catalog(
     model_id: &str,
     display_name: &str,
     context_window: u64,
+) -> Value {
+    json!({ "models": [catalog_entry(template, model_id, display_name, Some(context_window))] })
+}
+
+pub(crate) fn catalog_entry(
+    template: &Value,
+    model_id: &str,
+    display_name: &str,
+    context_window: Option<u64>,
 ) -> Value {
     let documented_model = template["slug"].as_str() == Some(model_id);
     let mut entry = template.clone();
@@ -188,7 +324,7 @@ pub fn build_catalog(
             entry["base_instructions"] = json!(bi.replace("{model}", display_name));
         }
     }
-    json!({ "models": [entry] })
+    entry
 }
 
 /// Absolute path to the catalog file Codex reads. Uses forward slashes on
@@ -286,6 +422,7 @@ mod tests {
         for source in [
             MINIMAX_MODELS,
             MIMO_MODELS,
+            MIMO_LEGACY_MODELS,
             GLM_CN_MODELS,
             GLM_GLOBAL_MODELS,
             QWEN_PLAN_MODELS,
@@ -434,7 +571,8 @@ mod tests {
     fn qwen_hosted_models_keep_qwen_context_and_capabilities() {
         let base_url = "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1";
         for (model, context, vision) in [
-            ("deepseek-v4-pro", 163_840, false),
+            ("deepseek-v4-pro", 1_000_000, false),
+            ("deepseek-v4-pro-0813", 1_000_000, false),
             ("deepseek-v4.1-flash", 1_000_000, true),
             ("glm-5.3", 1_000_000, false),
         ] {

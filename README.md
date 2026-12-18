@@ -4,7 +4,7 @@
 
 <h1 align="center">EchoBird</h1>
 
-<p align="center">Multi-account switching for <strong>ChatGPT, Codex CLI, and Claude Code</strong> · Multi-model smart routing with automatic failover · One-click AI tool setup</p>
+<p align="center">All-in-one AI desktop app: one-click install for Claude Code, Codex CLI, DeepSeek and more, manage AI accounts and quotas, smart model routing with auto-failover, voice input, and run local LLMs. Bonus: a Token Pet that grows as you use AI.</p>
 
 <p align="center">
   <a href="https://github.com/edison7009/EchoBird/releases">
@@ -61,11 +61,11 @@
   </tr>
   <tr>
     <td width="150" align="center">
-      <a href="https://sidrune.ai/register?source=github&amp;campaign=github-echobird&amp;promo=ECHOBIRD"><img src="docs/sponsors/sidrune.png" width="92" alt="Sidrune AI" /></a>
+      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/sponsors/sidrune-white.png"><img src="docs/sponsors/sidrune-black.png" width="92" alt="Sidrune AI" /></picture></a>
     </td>
     <td>
-      <a href="https://sidrune.ai/register?source=github&amp;campaign=github-echobird&amp;promo=ECHOBIRD"><strong>Sidrune AI</strong></a><br/>
-      Sidrune AI helps individual developers and businesses access and manage leading AI models worldwide through a unified API. Dynamic routing across multiple upstream connections improves availability, with transparent model performance, response times, and costs. When using Fable 5.1, Sidrune AI can save up to approximately 90% compared with Claude's official API pricing.
+      <a href="https://cn.sidrune.ai/register?promo=ECHOBIRD_20261112"><strong>Sidrune AI</strong></a><br/>
+      Access Claude, GPT and other AI models through one API. Register through the link for $3 in trial credits, limited to 200 new users while available. CC Max (Claude-Max-cc group, Claude Code only) costs about 15% of official pricing. GPT promotional pricing starts at 1.5%, subject to available models and groups. Invoices and corporate transfers supported.
     </td>
   </tr>
 </table>
@@ -78,11 +78,28 @@ Sponsorship contact: [hi@echobird.ai](mailto:hi@echobird.ai)
 
 Friends kept asking me to install **Claude Code**, **OpenClaw**, **Hermes Agent**… every machine was different, and some refused to pay for an LLM. Setup and explanations took forever. So I built **EchoBird** — an Agent inspired by **Songbird**, the genius netrunner from _Cyberpunk 2077_ who solves any tech problem for V…
 
-<p align="center">
-  <img src="docs/screenshots/app-desktop-overview.webp" alt="EchoBird App Desktop — account and model switching" width="820" />
-  <br/>
-  <sub><strong>App Desktop — account and model switching</strong></sub>
-</p>
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/desktop-cn-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-cn-dark.png">
+          <img alt="App Desktop — 中文" src="docs/screenshots/desktop-cn-light.png" width="100%">
+        </picture>
+      </a>
+      <br><sub>中文</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/screenshots/desktop-en-light.png">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-en-dark.png">
+          <img alt="App Desktop — English" src="docs/screenshots/desktop-en-light.png" width="100%">
+        </picture>
+      </a>
+      <br><sub>English</sub>
+    </td>
+  </tr>
+</table>
 
 ## Highlights
 
@@ -92,7 +109,7 @@ EchoBird offers **4 scenarios** sharing a **unified model data hub** — **confi
 
 - **Install & Repair Agent** — let an AI install and fix mainstream tools (Claude Code, OpenClaw, Hermes Agent, …); works locally and remotely
 - **One-click local LLM** — bundled vLLM / SGLang / llama.cpp runtimes; pick a quant, hit START
-- **My AI Projects** — onboard and manage your own vibe-coded apps and games inside EchoBird
+- **Built-in app store** — get AI Translator and Reversi locally, with integrated account management for supported clients
 - **App Manager** — one-click launch and management for every AI / Agent app & game
 
 ### Shared foundation
@@ -123,7 +140,7 @@ EchoBird's **Smart Router** puts multiple model providers behind one local API. 
 
 Smart Router switches between configured model APIs; it does not automatically rotate saved login accounts. ChatGPT / Codex CLI third-party models require the **Responses API**, which Smart Router does not currently expose. For those tools, use account switching or a Responses-compatible provider directly.
 
-[Explore account switching and smart routing on the website](https://echobird.ai/#accounts-and-routing).
+[Explore account switching and smart routing on the website](https://echobird.ai/#smart-access).
 
 ## Supported tools — install & switch models in one click
 
@@ -167,11 +184,11 @@ Gemini Desktop · Coffee CLI
   <img alt="Model Nexus" src="docs/screenshots/model-en-light.png" width="100%">
 </picture>
 
-### App Manager — one-click launch and management for every AI / Agent app
+### App Desktop — one-click launch and management for every AI / Agent app
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/app-en-dark.png">
-  <img alt="App Manager" src="docs/screenshots/app-en-light.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/desktop-en-dark.png">
+  <img alt="App Desktop" src="docs/screenshots/desktop-en-light.png" width="100%">
 </picture>
 
 ### Local LLM — run models on your own machine

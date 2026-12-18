@@ -3,6 +3,7 @@ import { Gift } from 'lucide-react';
 import { useAppManager } from './context';
 import { ModelSwitchDivider } from './ModelSwitchDivider';
 import {
+  AccountSection,
   AccountSectionButton,
   AccountSectionRewardButton,
   AccountSectionRow,
@@ -13,7 +14,7 @@ import { useWorkBuddyClaimedToday } from './workBuddyDailyCredits';
 export const WorkBuddyAccountSection: React.FC<{ showDivider?: boolean }> = ({
   showDivider = true,
 }) => {
-  const { workBuddyAccounts, selectedTool } = useAppManager();
+  const { workBuddyAccounts, selectedTool, setApplyError } = useAppManager();
   const { t } = useI18n();
   const {
     accounts,
@@ -22,7 +23,6 @@ export const WorkBuddyAccountSection: React.FC<{ showDivider?: boolean }> = ({
     busy,
     remainingSeconds,
     refreshing,
-    add,
     refresh,
     remove,
     claimDaily,
@@ -33,14 +33,15 @@ export const WorkBuddyAccountSection: React.FC<{ showDivider?: boolean }> = ({
       ? t('model.noUsageData')
       : value.toLocaleString(undefined, { maximumFractionDigits: 2, useGrouping: false });
   return (
-    <section>
+    <AccountSection>
       <AccountSectionButton
         iconSrc={`/icons/tools/${selectedTool}.png`}
         colorClassName="workbuddy-account-pill"
         busy={busy}
         remainingSeconds={remainingSeconds}
-        onClick={() => void add()}
-        onCancel={workBuddyAccounts.cancelLogin}
+        idleLabel="plugins.category.account"
+        onClick={() => void workBuddyAccounts.add().catch((error) => setApplyError(String(error)))}
+        onCancel={() => workBuddyAccounts.cancelLogin()}
       />
       {accounts.length > 0 && (
         <div className="space-y-2">
@@ -72,10 +73,26 @@ export const WorkBuddyAccountSection: React.FC<{ showDivider?: boolean }> = ({
                   ) : undefined
                 }
                 secondary={
-                  account.remaining == null &&
-                  account.baseRemaining == null &&
-                  account.rewardRemaining == null &&
-                  account.addonRemaining == null ? undefined : (
+                  account.enterpriseUsage ? (
+                    <span className="flex h-[16px] min-w-0 items-center gap-1 overflow-hidden text-[11px] font-semibold whitespace-nowrap">
+                      <span aria-label={t('agent.baseCredits')}>
+                        {account.enterpriseUsage.unlimited
+                          ? '∞'
+                          : formatCredits(account.baseRemaining)}
+                      </span>
+                      <QuotaCountdown
+                        resetAt={account.baseResetAt}
+                        compact
+                        label={t('agent.baseCreditsReset')}
+                      />
+                      <span>
+                        {formatCredits(account.enterpriseUsage.used)} {t('model.quota.used')}
+                      </span>
+                    </span>
+                  ) : account.remaining == null &&
+                    account.baseRemaining == null &&
+                    account.rewardRemaining == null &&
+                    account.addonRemaining == null ? undefined : (
                     <span className="flex h-[16px] min-w-0 items-center gap-1 overflow-hidden text-[11px] font-semibold whitespace-nowrap">
                       <span
                         className="flex flex-shrink-0 items-baseline gap-1"
@@ -129,6 +146,6 @@ export const WorkBuddyAccountSection: React.FC<{ showDivider?: boolean }> = ({
         </div>
       )}
       {showDivider && <ModelSwitchDivider />}
-    </section>
+    </AccountSection>
   );
 };

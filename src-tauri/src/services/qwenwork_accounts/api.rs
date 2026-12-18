@@ -39,11 +39,15 @@ pub(super) struct Client {
     http: reqwest::Client,
     pub(super) edition: Edition,
     pub(super) base: String,
-    version: String,
+    pub(super) version: String,
     release: String,
 }
 
 impl Client {
+    /// Saved accounts keep working without the client; its version is sent when present.
+    pub(super) fn for_account(edition: Edition) -> Result<Self, String> {
+        Self::installed(edition).or_else(|_| Self::new(edition, edition.base(), "unknown"))
+    }
     pub(super) fn installed(edition: Edition) -> Result<Self, String> {
         let exe = crate::services::tool_manager::get_tool_exe_path(edition.tool())
             .ok_or("accountError.unavailable")?;

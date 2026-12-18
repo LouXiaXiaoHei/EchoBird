@@ -11,7 +11,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-const LEGACY_BACKUP_FILE: &str = "codex-auth.bak.json";
 #[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "Codex Auth";
 const OAUTH_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -122,6 +121,58 @@ pub(crate) fn codex_home() -> Result<PathBuf, String> {
         .ok_or_else(|| "accountError.home".to_string())
 }
 
+pub(crate) fn auth_backup_path(codex_dir: &Path, state_dir: &Path) -> Result<PathBuf, String> {
+    let home = fs::canonicalize(codex_dir).map_err(|_| "accountError.home")?;
+    let home_id = hex::encode(Sha256::digest(home.as_os_str().as_encoded_bytes()));
+    // The old shared backup has no home attribution. Keep it intact so it
+    // can be recovered explicitly without signing another home into it.
+    Ok(state_dir
+        .join("codex-auth-backups")
+        .join(format!("{home_id}.json")))
+}
+
+fn selection_files(codex_dir: &Path, backup: &Path) -> [PathBuf; 4] {
+    [
+        codex_dir.join("config.toml"),
+        codex_dir.join("auth.json"),
+        super::codex_catalog::models_json_path(codex_dir),
+        backup.to_path_buf(),
+    ]
+}
+
+pub(crate) fn recover_selection_at(codex_dir: &Path, backup: &Path) -> Result<(), String> {
+    let files = selection_files(codex_dir, backup);
+    super::native_account_files::recover_file_mutations(
+        &backup.with_extension("pending.json"),
+        &files.each_ref().map(PathBuf::as_path),
+    )
+}
+
+pub(crate) fn selection_transaction(
+    codex_dir: &Path,
+    backup: &Path,
+) -> Result<super::native_account_files::Transaction, String> {
+    let files = selection_files(codex_dir, backup);
+    super::native_account_files::Transaction::recoverable(
+        &backup.with_extension("pending.json"),
+        &files.each_ref().map(PathBuf::as_path),
+    )
+}
+
+pub(crate) fn recover_interrupted_selection(codex_dir: &Path) -> Result<(), String> {
+    if !codex_dir.is_dir() {
+        return Ok(());
+    }
+    let backup = auth_backup_path(codex_dir, &echobird_dir()?)?;
+    if !super::native_account_files::has_file_mutations(&backup.with_extension("pending.json"))? {
+        return Ok(());
+    }
+    let _lock = super::native_account_files::DirectoryLock::acquire_existing(
+        &codex_dir.join("config.toml"),
+    )?;
+    recover_selection_at(codex_dir, &backup)
+}
+
 fn account_store_dir() -> Result<PathBuf, String> {
     Ok(echobird_dir()?.join("codex-accounts"))
 }
@@ -139,10 +190,12 @@ fn decode_jwt_payload(token: &str) -> Option<Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
+fn jwt_expiry(token: &str) -> Option<i64> {
+    decode_jwt_payload(token).and_then(|payload| payload.get("exp").and_then(Value::as_i64))
+}
+
 fn jwt_is_expired(token: &str) -> bool {
-    decode_jwt_payload(token)
-        .and_then(|payload| payload.get("exp").and_then(Value::as_i64))
-        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp())
+    jwt_expiry(token).is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp())
 }
 
 async fn refresh_auth_tokens_at(auth: &mut Value, token_url: &str) -> Result<(), String> {
@@ -278,6 +331,20 @@ fn account_id_from_auth(auth: &Value) -> Option<String> {
         })
 }
 
+// Native workspace routing reads tokens.account_id directly, unlike our
+// account list, which can derive the same identity from the access token.
+fn ensure_native_account_id(auth: &mut Value) -> Result<bool, String> {
+    if auth
+        .get("tokens")
+        .is_some_and(|tokens| non_empty_string(tokens.get("account_id")).is_some())
+    {
+        return Ok(false);
+    }
+    let account_id = account_id_from_auth(auth).ok_or("accountError.invalidAccount")?;
+    auth["tokens"]["account_id"] = Value::String(account_id);
+    Ok(true)
+}
+
 fn token_payload(auth: &Value, key: &str) -> Option<Value> {
     auth.get("tokens")
         .and_then(|tokens| tokens.get(key))
@@ -306,6 +373,11 @@ fn read_keychain_raw(_base_dir: &Path) -> Result<Option<Vec<u8>>, String> {
         return value;
     }
     Ok(None)
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    let raw = serde_json::to_vec(value).map_err(|_| "backupError.format")?;
+    metadata_from_auth(value, &raw).map(|_| ())
 }
 
 #[cfg(test)]
@@ -346,7 +418,7 @@ fn write_keychain_raw(_base_dir: &Path, _raw: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn is_oauth_auth(auth: &Value) -> bool {
+pub(crate) fn is_oauth_auth(auth: &Value) -> bool {
     let auth_mode = auth
         .get("auth_mode")
         .and_then(Value::as_str)
@@ -437,7 +509,10 @@ fn subscription_end_at(value: Option<&Value>) -> Option<i64> {
 }
 
 fn read_oauth_snapshot(path: &Path) -> Option<(Vec<u8>, Value)> {
-    let raw = fs::read(path).ok()?;
+    parse_oauth_snapshot(fs::read(path).ok()?)
+}
+
+fn parse_oauth_snapshot(raw: Vec<u8>) -> Option<(Vec<u8>, Value)> {
     let auth: Value = serde_json::from_slice(&raw).ok()?;
     is_oauth_auth(&auth).then_some((raw, auth))
 }
@@ -477,6 +552,83 @@ fn save_snapshot(raw: &[u8], auth: &Value, store_dir: &Path) -> Result<AccountMe
     Ok(metadata)
 }
 
+pub(crate) fn import_snapshot(auth: &Value) -> Result<bool, String> {
+    import_snapshot_at(auth, &account_store_dir()?)
+}
+
+fn import_snapshot_at(auth: &Value, dir: &Path) -> Result<bool, String> {
+    let raw = serde_json::to_vec(auth).map_err(|_| "Invalid account snapshot")?;
+    let metadata = metadata_from_auth(auth, &raw)?;
+    if metadata.email == "OpenAI account" {
+        return Err("accountError.invalidAccount".into());
+    }
+    if list_saved_accounts_at(dir, None)?.iter().any(|account| {
+        account.id == metadata.id || account.email.eq_ignore_ascii_case(&metadata.email)
+    }) {
+        return Ok(false);
+    }
+    let temporary = dir.join(format!(".import-{}", uuid::Uuid::new_v4()));
+    write_private_file(&temporary, &raw)?;
+    let result = fs::hard_link(&temporary, dir.join(format!("{}.json", metadata.id)));
+    let _ = fs::remove_file(&temporary);
+    match result {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(_) => return Err("accountError.write".into()),
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::json;
+
+    #[test]
+    fn duplicate_id_or_email_never_replaces_saved_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let account = |id: &str, email: &str, access: &str| {
+            let claims =
+                json!({"email":email,"https://api.openai.com/auth":{"chatgpt_account_id":id}});
+            let token = format!(
+                "e30.{}.signature",
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            );
+            json!({"tokens":{"access_token":access,"id_token":token,"account_id":id}})
+        };
+        assert!(import_snapshot_at(
+            &account("first", "a@example.test", "first-token"),
+            root.path()
+        )
+        .unwrap());
+        let before = fs::read_dir(root.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let bytes = fs::read(&before).unwrap();
+        assert!(!import_snapshot_at(
+            &account("first", "different@example.test", "changed-token"),
+            root.path()
+        )
+        .unwrap());
+        assert!(!import_snapshot_at(
+            &account("another-id", "A@example.test", "changed-token"),
+            root.path()
+        )
+        .unwrap());
+        assert_eq!(fs::read(before).unwrap(), bytes);
+        assert!(import_snapshot_at(
+            &account("second", "b@example.test", "second-token"),
+            root.path()
+        )
+        .unwrap());
+        assert_eq!(list_saved_accounts_at(root.path(), None).unwrap().len(), 2);
+    }
+}
+
 fn read_quota_cache(store_dir: &Path, account_id: &str) -> Option<AccountQuotaCache> {
     let cache: AccountQuotaCache =
         serde_json::from_slice(&fs::read(quota_path(store_dir, account_id)).ok()?).ok()?;
@@ -508,6 +660,25 @@ fn persist_active_snapshot(codex_dir: &Path, account_id: &str, raw: &[u8]) -> Re
     } else {
         write_private_file(&auth_path, raw)
     }
+}
+
+// The client rotates single-use tokens too; never spend the older saved copy.
+fn adopt_active_snapshot(codex_dir: &Path, path: &Path, account_id: &str) -> Result<(), String> {
+    let Some((native_raw, native)) = read_current_oauth_snapshot(&codex_dir.join("auth.json"))?
+    else {
+        return Ok(());
+    };
+    if metadata_from_auth(&native, &native_raw)?.id != account_id {
+        return Ok(());
+    }
+    let (_, saved) = read_oauth_snapshot(path).ok_or("accountError.invalidAccount")?;
+    let expiry = |auth: &Value| {
+        non_empty_string(auth["tokens"].get("access_token")).and_then(|token| jwt_expiry(&token))
+    };
+    if expiry(&native) > expiry(&saved) {
+        write_private_file(path, &native_raw)?;
+    }
+    Ok(())
 }
 
 fn build_summary(
@@ -648,11 +819,14 @@ pub(crate) fn save_effective_snapshot_at(
 
 pub fn capture_current_account() -> Result<CodexAccountSummary, String> {
     let codex_dir = codex_home()?;
+    let _lock = super::native_account_files::DirectoryLock::acquire_existing(
+        &codex_dir.join("config.toml"),
+    )?;
     retry_keychain(&codex_dir);
     let state_dir = echobird_dir()?;
     let summary = save_effective_snapshot_at(
         &codex_dir.join("auth.json"),
-        &state_dir.join(LEGACY_BACKUP_FILE),
+        &auth_backup_path(&codex_dir, &state_dir)?,
         &state_dir.join("codex-accounts"),
     )?;
     super::smart_router::forget_account_authentication(
@@ -781,7 +955,7 @@ fn auth_from_oauth_token_response(token_response: &Value) -> Result<Value, Strin
     let id_token = non_empty_string(token_response.get("id_token"))
         .ok_or_else(|| "accountError.authResponse".to_string())?;
     let refresh_token = non_empty_string(token_response.get("refresh_token"));
-    Ok(serde_json::json!({
+    let mut auth = serde_json::json!({
         "auth_mode": "chatgpt",
         "tokens": {
             "id_token": id_token,
@@ -790,7 +964,9 @@ fn auth_from_oauth_token_response(token_response: &Value) -> Result<Value, Strin
             "account_id": Value::Null,
         },
         "last_refresh": chrono::Utc::now().to_rfc3339(),
-    }))
+    });
+    ensure_native_account_id(&mut auth)?;
+    Ok(auth)
 }
 
 fn store_oauth_token_response(token_response: &Value) -> Result<CodexAccountSummary, String> {
@@ -968,6 +1144,9 @@ fn list_saved_accounts_at(
 }
 
 pub fn list_accounts() -> Result<Vec<CodexAccountSummary>, String> {
+    if !super::tool_manager::any_tool_installed(&["codex", "chatgptdesktop"]) {
+        return list_saved_accounts_at(&account_store_dir()?, None);
+    }
     let codex_dir = codex_home()?;
     list_accounts_at(&codex_dir.join("auth.json"), &account_store_dir()?)
 }
@@ -980,11 +1159,13 @@ pub(crate) async fn proxy_credentials(
     account_id: &str,
     force_refresh: bool,
 ) -> Result<Value, String> {
-    proxy_credentials_at(
+    proxy_credentials_with_rejection_at(
         &account_store_dir()?,
         account_id,
         force_refresh,
         OAUTH_TOKEN_URL,
+        None,
+        Some(codex_home()?),
     )
     .await
 }
@@ -1003,17 +1184,20 @@ pub(crate) async fn proxy_credentials_after_rejection(
         true,
         OAUTH_TOKEN_URL,
         Some(rejected_token),
+        Some(codex_home()?),
     )
     .await
 }
 
+#[cfg(test)]
 async fn proxy_credentials_at(
     store_dir: &Path,
     account_id: &str,
     force_refresh: bool,
     token_url: &str,
 ) -> Result<Value, String> {
-    proxy_credentials_with_rejection_at(store_dir, account_id, force_refresh, token_url, None).await
+    proxy_credentials_with_rejection_at(store_dir, account_id, force_refresh, token_url, None, None)
+        .await
 }
 
 async fn proxy_credentials_with_rejection_at(
@@ -1022,12 +1206,16 @@ async fn proxy_credentials_with_rejection_at(
     force_refresh: bool,
     token_url: &str,
     rejected_token: Option<&str>,
+    native_dir: Option<PathBuf>,
 ) -> Result<Value, String> {
     let guard = TOKEN_LOCK.lock().await;
     if !valid_account_id(account_id) {
         return Err("accountError.invalidAccount".into());
     }
     let path = store_dir.join(format!("{account_id}.json"));
+    if let Some(native_dir) = &native_dir {
+        adopt_active_snapshot(native_dir, &path, account_id)?;
+    }
     let (raw, auth) = read_oauth_snapshot(&path).ok_or("accountError.invalidAccount")?;
     if metadata_from_auth(&auth, &raw)?.id != account_id {
         return Err("accountError.invalidAccount".into());
@@ -1044,7 +1232,7 @@ async fn proxy_credentials_with_rejection_at(
             raw,
             auth,
             token_url.to_owned(),
-            None,
+            native_dir,
             guard,
         )
         .await?
@@ -1099,75 +1287,115 @@ async fn finish_token_rotation(
     receiver.await.map_err(|_| "accountError.network")?
 }
 
-fn switch_account_at(
+fn switch_official_account_at(
     account_id: &str,
-    auth_path: &Path,
-    backup_path: &Path,
-    store_dir: &Path,
+    codex_dir: &Path,
+    state_dir: &Path,
+    write_keychain: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
 ) -> Result<CodexAccountSummary, String> {
+    use super::native_account_files::{read_optional, DirectoryLock, Transaction};
+
     if !valid_account_id(account_id) {
-        return Err("accountError.invalidAccount".to_string());
+        return Err("accountError.invalidAccount".into());
     }
 
-    match effective_snapshot(auth_path, backup_path) {
-        Ok((raw, auth)) => {
-            let _ = save_snapshot(&raw, &auth, store_dir);
-        }
-        Err(error) if error.starts_with("accountError.keychain") => return Err(error),
-        Err(_) => {}
+    fs::create_dir_all(codex_dir).map_err(|_| "accountError.write")?;
+    let config_path = codex_dir.join("config.toml");
+    let auth_path = codex_dir.join("auth.json");
+    let _lock = DirectoryLock::acquire_existing(&config_path)?;
+    let backup_path = auth_backup_path(codex_dir, state_dir)?;
+    recover_selection_at(codex_dir, &backup_path)?;
+    let store_dir = state_dir.join("codex-accounts");
+    let config_before = read_optional(&config_path)?;
+    let replacement =
+        super::tool_config_manager::official_codex_replacement(config_before.as_deref())?;
+    let auth_before = read_optional(&auth_path)?;
+    let backup_before = read_optional(&backup_path)?;
+
+    // A backed-up file sign-in becomes active again when leaving the route.
+    // Use that storage and snapshot rather than an unrelated Keychain entry.
+    retry_keychain(codex_dir);
+    let file_session = [auth_before.as_ref(), backup_before.as_ref()]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| parse_oauth_snapshot(raw.clone()));
+    let keychain = if file_session.is_none() {
+        read_keychain_raw(codex_dir)?
+    } else {
+        None
+    };
+    let use_keychain = keychain.is_some();
+    let current = file_session.or_else(|| keychain.and_then(parse_oauth_snapshot));
+    // The requested account may be the same account with recently rotated tokens.
+    if let Some((raw, auth)) = current {
+        let _ = save_snapshot(&raw, &auth, &store_dir);
     }
 
     let saved_path = store_dir.join(format!("{account_id}.json"));
-    let raw = fs::read(&saved_path).map_err(|_| "accountError.invalidAccount".to_string())?;
-    let auth: Value = serde_json::from_slice(&raw)
-        .map_err(|error| format!("accountError.invalidAccount|{error}"))?;
-    let metadata = metadata_from_auth(&auth, &raw)?;
-
-    let keychain_is_current = read_oauth_snapshot(auth_path).is_none()
-        && read_keychain_raw(auth_path.parent().unwrap_or(Path::new("")))?.is_some();
-    let target = if !keychain_is_current
-        && (read_oauth_snapshot(auth_path).is_some() || !backup_path.exists())
-    {
-        auth_path
-    } else {
-        backup_path
-    };
-    if keychain_is_current {
-        write_keychain_raw(auth_path.parent().unwrap_or(Path::new("")), &raw)?;
-    } else {
-        write_private_file(target, &raw)?;
+    let saved = read_optional(&saved_path)?.ok_or("accountError.invalidAccount")?;
+    let mut auth: Value =
+        serde_json::from_slice(&saved).map_err(|_| "accountError.invalidAccount")?;
+    let metadata = metadata_from_auth(&auth, &saved)?;
+    if metadata.id != account_id {
+        return Err("accountError.invalidAccount".into());
     }
+    let repaired = ensure_native_account_id(&mut auth)?
+        .then(|| serde_json::to_vec_pretty(&auth).map_err(|_| "accountError.format"))
+        .transpose()?;
+    let raw = repaired.as_deref().unwrap_or(&saved);
 
-    let mut summary = build_summary(metadata, None, store_dir);
+    let mut saved_account = Transaction::guarded();
+    if let Some(repaired) = &repaired {
+        if read_optional(&saved_path)?.as_deref() != Some(saved.as_slice()) {
+            return Err("accountError.busy".into());
+        }
+        saved_account.replace_private_file(&saved_path, repaired)?;
+    }
+    let mut transaction = if use_keychain {
+        Transaction::guarded()
+    } else {
+        selection_transaction(codex_dir, &backup_path)?
+    };
+    if read_optional(&auth_path)? != auth_before {
+        return Err("accountError.busy".into());
+    }
+    if use_keychain {
+        // A leftover API key file would hide the selected Keychain sign-in.
+        transaction.remove_private_file(&auth_path)?;
+    } else {
+        transaction.replace_private_file(&auth_path, raw)?;
+    }
+    if let Some(config) = &replacement {
+        if read_optional(&config_path)? != config_before {
+            return Err("accountError.busy".into());
+        }
+        transaction.replace_private_file(&config_path, config.as_bytes())?;
+    }
+    if read_optional(&backup_path)? != backup_before {
+        return Err("accountError.busy".into());
+    }
+    if backup_before.is_some() {
+        transaction.remove(&backup_path)?;
+    }
+    if use_keychain {
+        // No fallible file operations follow the credential-store update.
+        write_keychain(codex_dir, raw)?;
+    }
+    transaction.commit_files()?;
+    saved_account.commit();
+
+    let _ = fs::remove_file(state_dir.join("codex.json"));
+    let mut summary = build_summary(metadata, None, &store_dir);
     summary.active = true;
     Ok(summary)
 }
 
-pub(crate) fn restore_legacy_oauth(auth_path: &Path, backup_path: &Path) -> Result<bool, String> {
-    if !backup_path.exists() {
-        return Ok(false);
-    }
-    let raw = fs::read(backup_path).map_err(|error| format!("accountError.read|{error}"))?;
-    retry_keychain(auth_path.parent().unwrap_or(Path::new("")));
-    let keychain_was_used =
-        read_keychain_raw(auth_path.parent().unwrap_or(Path::new("")))?.is_some();
-    write_private_file(auth_path, &raw)?;
-    if keychain_was_used {
-        write_keychain_raw(auth_path.parent().unwrap_or(Path::new("")), &raw)?;
-    }
-    fs::remove_file(backup_path).map_err(|error| format!("accountError.write|{error}"))?;
-    Ok(true)
-}
-
 pub fn switch_account(account_id: &str) -> Result<CodexAccountSummary, String> {
-    let codex_dir = codex_home()?;
-    retry_keychain(&codex_dir);
-    let state_dir = echobird_dir()?;
-    switch_account_at(
+    switch_official_account_at(
         account_id,
-        &codex_dir.join("auth.json"),
-        &state_dir.join(LEGACY_BACKUP_FILE),
-        &account_store_dir()?,
+        &codex_home()?,
+        &echobird_dir()?,
+        write_keychain_raw,
     )
 }
 
@@ -1311,6 +1539,13 @@ async fn refresh_account_quota_at(
     Ok(build_summary(metadata, active_id.as_deref(), store_dir))
 }
 
+pub(crate) fn import_native() -> Result<Option<bool>, String> {
+    let Some((_, auth)) = read_current_oauth_snapshot(&codex_home()?.join("auth.json"))? else {
+        return Ok(None);
+    };
+    import_snapshot(&auth).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1326,20 +1561,18 @@ mod tests {
         let _reset = Reset;
         let root = temp_dir("keychain-refused");
         let auth_path = root.join("auth.json");
-        let backup = root.join("backup.json");
-        let store = root.join("accounts");
+        let backup = auth_backup_path(&root, &root).unwrap();
+        let store = root.join("codex-accounts");
         let raw = oauth("fixture@example.test", "fixture-account", "fixture-refresh");
-        fs::write(&backup, &raw).unwrap();
+        write_private_file(&backup, &raw).unwrap();
         let auth: Value = serde_json::from_slice(&raw).unwrap();
-        let account = save_snapshot(&raw, &auth, &store).unwrap();
+        save_snapshot(&raw, &auth, &store).unwrap();
         TEST_KEYCHAIN_READ
             .with(|value| *value.borrow_mut() = Some(Err("accountError.keychain|Refused".into())));
         assert!(effective_snapshot(&auth_path, &backup)
             .unwrap_err()
             .starts_with("accountError.keychain"));
         assert!(list_accounts_at(&auth_path, &store).is_err());
-        assert!(switch_account_at(&account.id, &auth_path, &backup, &store).is_err());
-        assert!(restore_legacy_oauth(&auth_path, &backup).is_err());
         assert!(!auth_path.exists());
         assert_eq!(fs::read(&backup).unwrap(), raw);
         TEST_KEYCHAIN_READ.with(|value| *value.borrow_mut() = None);
@@ -1574,6 +1807,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_shares_rotations_with_the_signed_in_client() {
+        use axum::{routing::post, Json, Router};
+        let dir = temp_dir("shared-rotation");
+        let native_dir = dir.join("native");
+        let token = |rotation: i64, exp: i64| {
+            jwt(json!({
+                "rotation":rotation,"exp":chrono::Utc::now().timestamp()+exp,
+                "https://api.openai.com/auth":{"chatgpt_account_id":"fixture-account"}
+            }))
+        };
+        let mut auth: Value = serde_json::from_slice(&oauth(
+            "fixture@example.test",
+            "fixture-account",
+            "saved-refresh",
+        ))
+        .unwrap();
+        auth["tokens"]["access_token"] = json!(token(0, 600));
+        let raw = serde_json::to_vec(&auth).unwrap();
+        let metadata = save_snapshot(&raw, &auth, &dir).unwrap();
+        let mut client = auth.clone();
+        client["tokens"]["access_token"] = json!(token(1, 3600));
+        client["tokens"]["refresh_token"] = json!("client-refresh");
+        let client_token = client["tokens"]["access_token"].clone();
+        write_private_file(
+            &native_dir.join("auth.json"),
+            &serde_json::to_vec(&client).unwrap(),
+        )
+        .unwrap();
+
+        let next = token(2, 7200);
+        let body = next.clone();
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                let next = body.clone();
+                async move { Json(json!({"access_token":next,"refresh_token":"next-refresh"})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let adopted = proxy_credentials_with_rejection_at(
+            &dir,
+            &metadata.id,
+            false,
+            &url,
+            None,
+            Some(native_dir.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted["accessToken"], client_token);
+
+        let rotated = proxy_credentials_with_rejection_at(
+            &dir,
+            &metadata.id,
+            true,
+            &url,
+            None,
+            Some(native_dir.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rotated["accessToken"], json!(next));
+        let native: Value =
+            serde_json::from_slice(&fs::read(native_dir.join("auth.json")).unwrap()).unwrap();
+        assert_eq!(native["tokens"]["refresh_token"], "next-refresh");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn proxy_token_rotation_survives_caller_cancellation() {
         use axum::{
             http::{HeaderMap, StatusCode},
@@ -1670,6 +1975,7 @@ mod tests {
                         true,
                         &url,
                         Some(&token),
+                        None,
                     );
                     tokio::pin!(credentials);
                     if mode == "prepared" {
@@ -1708,6 +2014,7 @@ mod tests {
                             true,
                             &args.2,
                             Some(&args.3),
+                            None,
                         )
                         .await
                     }
@@ -1748,6 +2055,7 @@ mod tests {
                         true,
                         &args.2,
                         Some(&args.3),
+                        None,
                     )
                     .await
                 }))
@@ -1985,6 +2293,7 @@ mod tests {
                 true,
                 &url,
                 Some(rejected_token),
+                None,
             )
             .await
             .unwrap();
@@ -2013,17 +2322,22 @@ mod tests {
         save_snapshot(&serde_json::to_vec(&auth).unwrap(), &auth, &dir).unwrap();
         let before_failure = fs::read(&own_path).unwrap();
         failed_refresh.store(true, Ordering::SeqCst);
-        assert!(
-            proxy_credentials_with_rejection_at(&dir, &metadata.id, true, &url, Some(&token))
-                .await
-                .is_err()
-        );
+        assert!(proxy_credentials_with_rejection_at(
+            &dir,
+            &metadata.id,
+            true,
+            &url,
+            Some(&token),
+            None
+        )
+        .await
+        .is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         assert_eq!(fs::read(&own_path).unwrap(), before_failure);
         failed_refresh.store(false, Ordering::SeqCst);
         replaced_during_refresh.store(true, Ordering::SeqCst);
         let latest =
-            proxy_credentials_with_rejection_at(&dir, &metadata.id, true, &url, Some(&token))
+            proxy_credentials_with_rejection_at(&dir, &metadata.id, true, &url, Some(&token), None)
                 .await
                 .unwrap();
         assert_eq!(latest["accessToken"], replacement_token);
@@ -2046,16 +2360,99 @@ mod tests {
     #[test]
     fn oauth_creation_records_native_last_refresh() {
         let before = chrono::Utc::now();
+        let access_token = jwt(json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "fixture-account" }
+        }));
         let auth = auth_from_oauth_token_response(&json!({
-            "access_token":"fixture-access", "id_token":"fixture-id", "refresh_token":"fixture-refresh"
-        })).unwrap();
+            "access_token": access_token, "id_token":"fixture-id", "refresh_token":"fixture-refresh"
+        }))
+        .unwrap();
         assert_recent_last_refresh(&auth, before);
         assert_eq!(auth["auth_mode"], "chatgpt");
-        assert_eq!(auth["tokens"]["access_token"], "fixture-access");
+        assert_eq!(auth["tokens"]["access_token"], access_token);
         assert_eq!(auth["tokens"]["id_token"], "fixture-id");
         assert_eq!(auth["tokens"]["refresh_token"], "fixture-refresh");
-        assert_eq!(auth["tokens"]["account_id"], Value::Null);
+        assert_eq!(auth["tokens"]["account_id"], "fixture-account");
         assert!(auth_from_oauth_token_response(&json!({"access_token":"fixture"})).is_err());
+        assert!(auth_from_oauth_token_response(&json!({
+            "access_token":"opaque-access", "id_token":"fixture-id"
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn explicit_switch_repairs_legacy_workspace_id_but_listing_never_writes() {
+        for missing in [None, Some(Value::Null), Some(json!(" "))] {
+            let root = temp_dir("legacy-workspace");
+            let auth_path = root.join("native/auth.json");
+            let backup = root.join("backup.json");
+            let store = root.join("codex-accounts");
+            let mut auth: Value = serde_json::from_slice(&oauth(
+                "fixture@example.test",
+                "fixture-account",
+                "fixture-refresh",
+            ))
+            .unwrap();
+            match missing {
+                Some(value) => auth["tokens"]["account_id"] = value,
+                None => {
+                    auth["tokens"].as_object_mut().unwrap().remove("account_id");
+                }
+            }
+            auth["native_setting"] = json!({"keep": true});
+            auth["tokens"]["oauth_provenance"] = json!({"issuer": "fixture"});
+            let original = serde_json::to_vec_pretty(&auth).unwrap();
+            let metadata = save_snapshot(&original, &auth, &store).unwrap();
+            let saved_path = store.join(format!("{}.json", metadata.id));
+
+            let listed = list_accounts_at(&auth_path, &store).unwrap();
+            assert_eq!(listed.len(), 1);
+            assert!(!listed[0].active);
+            assert_eq!(fs::read(&saved_path).unwrap(), original);
+            assert!(!auth_path.exists());
+            assert!(!backup.exists());
+
+            let applied = switch_official_account_at(
+                &metadata.id,
+                auth_path.parent().unwrap(),
+                &root,
+                write_keychain_raw,
+            )
+            .unwrap();
+            assert_eq!(applied.id, metadata.id);
+            assert!(applied.active);
+            let repaired = fs::read(&auth_path).unwrap();
+            let native: Value = serde_json::from_slice(&repaired).unwrap();
+            assert_eq!(native["tokens"]["account_id"], "fixture-account");
+            auth["tokens"]["account_id"] = json!("fixture-account");
+            assert_eq!(native, auth);
+            assert_eq!(fs::read(&saved_path).unwrap(), repaired);
+            assert!(!backup.exists());
+            assert!(list_accounts_at(&auth_path, &store).unwrap()[0].active);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn explicit_workspace_selection_is_preserved_and_missing_identity_is_rejected() {
+        let mut auth: Value = serde_json::from_slice(&oauth(
+            "fixture@example.test",
+            "selected-workspace",
+            "fixture-refresh",
+        ))
+        .unwrap();
+        auth["tokens"]["access_token"] = json!(jwt(json!({
+            "https://api.openai.com/auth": { "chatgpt_account_id": "other-workspace" }
+        })));
+        let original = auth.clone();
+        assert!(!ensure_native_account_id(&mut auth).unwrap());
+        assert_eq!(auth, original);
+
+        auth["tokens"]["account_id"] = Value::Null;
+        auth["tokens"]["access_token"] = json!("opaque-access");
+        let original = auth.clone();
+        assert!(ensure_native_account_id(&mut auth).is_err());
+        assert_eq!(auth, original);
     }
 
     #[test]
@@ -2177,29 +2574,92 @@ mod tests {
     }
 
     #[test]
-    fn switches_the_backup_while_api_auth_is_active() {
-        let dir = temp_dir("api-switch");
-        let auth_path = dir.join("codex/auth.json");
-        let backup_path = dir.join("state/codex-auth.bak.json");
-        let store_dir = dir.join("state/codex-accounts");
-        let first = oauth("first@example.com", "acc-1", "refresh-1");
-        let second = oauth("second@example.com", "acc-2", "refresh-2");
-        write_private_file(&backup_path, &first).unwrap();
-        write_private_file(&auth_path, br#"{"OPENAI_API_KEY":"sk-test"}"#).unwrap();
-        let second_value: Value = serde_json::from_slice(&second).unwrap();
-        let second_metadata = save_snapshot(&second, &second_value, &store_dir).unwrap();
+    fn switches_the_route_and_selected_account_together_with_only_a_legacy_backup() {
+        let root = temp_dir("official-switch-legacy");
+        let home = root.join("codex");
+        let config_path = home.join("config.toml");
+        let auth_path = home.join("auth.json");
+        let legacy = root.join("codex-auth.bak.json");
+        let store = root.join("codex-accounts");
+        let prior_config = b"model_provider = 'OpenAI'\n[model_providers.OpenAI]\nbase_url = 'https://route.invalid/v1'\n[projects.fixture]\ntrust_level = 'trusted'\n";
+        let prior_auth = br#"{"OPENAI_API_KEY":"fixture-route-key"}"#;
+        write_private_file(&config_path, prior_config).unwrap();
+        write_private_file(&auth_path, prior_auth).unwrap();
+        let unowned = oauth("other@example.test", "other-workspace", "other-refresh");
+        write_private_file(&legacy, &unowned).unwrap();
+        let requested = oauth("chosen@example.test", "chosen-workspace", "chosen-refresh");
+        let requested_auth = serde_json::from_slice(&requested).unwrap();
+        let selected = save_snapshot(&requested, &requested_auth, &store).unwrap();
 
-        switch_account_at(&second_metadata.id, &auth_path, &backup_path, &store_dir).unwrap();
-
-        assert_eq!(
-            fs::read(&auth_path).unwrap(),
-            br#"{"OPENAI_API_KEY":"sk-test"}"#
+        assert!(
+            switch_official_account_at(&"0".repeat(64), &home, &root, write_keychain_raw).is_err()
         );
-        assert_eq!(fs::read(&backup_path).unwrap(), second);
-        let accounts = list_accounts_at(&auth_path, &store_dir).unwrap();
-        assert_eq!(accounts.len(), 2);
-        assert!(accounts.iter().all(|account| !account.active));
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(fs::read(&config_path).unwrap(), prior_config);
+        assert_eq!(fs::read(&auth_path).unwrap(), prior_auth);
+
+        let result =
+            switch_official_account_at(&selected.id, &home, &root, write_keychain_raw).unwrap();
+        assert!(result.active);
+        let config = fs::read_to_string(&config_path).unwrap();
+        assert!(!config.contains("route.invalid"));
+        assert!(config.contains("trust_level = 'trusted'"));
+        assert_eq!(fs::read(&auth_path).unwrap(), requested);
+        assert_eq!(fs::read(&legacy).unwrap(), unowned);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keychain_write_failure_rolls_back_route_auth_and_scoped_backup() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_KEYCHAIN_READ.with(|value| *value.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let root = temp_dir("official-switch-write-failure");
+        let config = root.join("config.toml");
+        let auth = root.join("auth.json");
+        let backup = auth_backup_path(&root, &root).unwrap();
+        let prior_config = b"model_provider = 'OpenAI'\n[model_providers.OpenAI]\nbase_url = 'https://route.invalid/v1'\n";
+        let prior_auth = br#"{"OPENAI_API_KEY":"fixture-route-key"}"#;
+        write_private_file(&config, prior_config).unwrap();
+        write_private_file(&auth, prior_auth).unwrap();
+        write_private_file(&backup, b"null").unwrap();
+        TEST_KEYCHAIN_READ.with(|value| {
+            *value.borrow_mut() = Some(Ok(Some(oauth(
+                "current@example.test",
+                "current-workspace",
+                "current-refresh",
+            ))));
+        });
+        let requested = oauth("chosen@example.test", "chosen-workspace", "chosen-refresh");
+        let requested_auth = serde_json::from_slice(&requested).unwrap();
+        let selected =
+            save_snapshot(&requested, &requested_auth, &root.join("codex-accounts")).unwrap();
+
+        let attempt = switch_official_account_at(&selected.id, &root, &root, |_, raw| {
+            assert_eq!(raw, requested);
+            assert!(!fs::read_to_string(&config)
+                .unwrap()
+                .contains("route.invalid"));
+            assert!(!auth.exists());
+            assert!(!backup.exists());
+            Err("accountError.keychain".into())
+        });
+        assert!(matches!(attempt, Err(error) if error == "accountError.keychain"));
+        assert_eq!(fs::read(&config).unwrap(), prior_config);
+        assert_eq!(fs::read(&auth).unwrap(), prior_auth);
+        assert_eq!(fs::read(&backup).unwrap(), b"null");
+
+        switch_official_account_at(&selected.id, &root, &root, |_, raw| {
+            assert_eq!(raw, requested);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!auth.exists());
+        assert!(!backup.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

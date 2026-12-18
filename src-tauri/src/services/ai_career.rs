@@ -1,13 +1,10 @@
 //! "我的AI生涯" (My AI Career) data layer — cross-tool session history +
 //! contribution heatmap. Ported from Coffee CLI's `server.rs` history
-//! scanner, trimmed to six first-class tool families.
+//! scanner.
 //!
 //! Each family reads its on-disk session store DIRECTLY (independent of
 //! EchoBird's tool detection — we just scan the well-known roots).
-//! Desktop and CLI variants of a family share one session store, so they
-//! fold into a single family here (e.g. EchoBird's `claudecode` +
-//! `claudedesktop` tool ids both map to the `Claude` family →
-//! `~/.claude/projects`).
+//! Related editions share a family view, including editions with separate stores.
 //!
 //! | Family   | Root                              | Shape                          |
 //! |----------|-----------------------------------|--------------------------------|
@@ -17,10 +14,12 @@
 //! | Hermes   | `<HERMES_HOME>/state.db`          | SQLite (`state.db`)            |
 //! | MiMo     | `~/.local/share/mimocode`         | SQLite (`mimocode.db`)         |
 //! | DeepSeek | `<DSH_HOME|~/.dsh>/sessions`     | zstd/JSONL event log, depth 3  |
+//! | Antigravity | `~/.gemini/antigravity{,-cli}` | SQLite index and JSONL exports |
+//! | WorkBuddy | `~/.workbuddy{,-ai}/projects`   | JSONL, depth 2 |
 //!
 //! Two surfaces consume this: the per-family history list (paginated, one
 //! family at a time — keeps the payload small) and the contribution heatmap
-//! (all six families aggregated, 210-day lookback, on-disk count cache).
+//! (all families aggregated, 210-day lookback, on-disk count cache).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -29,15 +28,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+mod antigravity;
 mod codex_pages;
 mod daily_tokens;
+#[cfg(test)]
+mod native_history_tests;
+mod native_log;
 mod persistent_cache;
 pub use daily_tokens::daily_tokens;
+pub(crate) use daily_tokens::pet_usage;
 pub use daily_tokens::{DailyTokenEntry, DailyTokenResponse};
 
 // ─── Tool families ───────────────────────────────────────────────────────
 
-/// The first-class families. CLI + desktop variants fold into one. MiMo Code is
+/// The first-class families. MiMo Code is
 /// Xiaomi's OpenCode fork (same Drizzle/SQLite store, different data dir + db
 /// name) — it rides the same reader as OpenCode. DeepSeek is DeepSeek Harness
 /// (`dsh`): each session is one event log under `~/.dsh/sessions` (zstd by
@@ -50,16 +54,20 @@ pub enum Family {
     Hermes,
     MiMo,
     DeepSeek,
+    Antigravity,
+    WorkBuddy,
 }
 
 impl Family {
-    pub const ALL: [Family; 6] = [
+    pub const ALL: [Family; 8] = [
         Family::Claude,
         Family::Codex,
         Family::OpenCode,
         Family::Hermes,
         Family::MiMo,
         Family::DeepSeek,
+        Family::Antigravity,
+        Family::WorkBuddy,
     ];
 
     /// Stable id used in the IPC payload + frontend family cards.
@@ -71,33 +79,25 @@ impl Family {
             Family::Hermes => "hermes",
             Family::MiMo => "mimo",
             Family::DeepSeek => "deepseek",
+            Family::Antigravity => "antigravity",
+            Family::WorkBuddy => "workbuddy",
         }
     }
 
     pub fn from_id(s: &str) -> Option<Self> {
-        match s {
-            "claude" => Some(Family::Claude),
-            "codex" => Some(Family::Codex),
-            "opencode" => Some(Family::OpenCode),
-            "hermes" => Some(Family::Hermes),
-            "mimo" => Some(Family::MiMo),
-            "deepseek" => Some(Family::DeepSeek),
+        Self::ALL.into_iter().find(|family| family.as_id() == s)
+    }
+
+    /// JSONL scan depth for the families with flat session files.
+    fn jsonl_depth(self) -> Option<u8> {
+        match self {
+            Family::Claude => Some(2),
+            Family::Codex => Some(4),
             _ => None,
         }
     }
 
-    /// JSONL scan depth for the file-walking families; `None` for the SQLite
-    /// families (OpenCode, MiMo, Hermes) and DeepSeek (its own collector) that
-    /// bypass the mtime-then-parse pipeline.
-    fn jsonl_depth(self) -> Option<u8> {
-        match self {
-            Family::Claude => Some(2), // ~/.claude/projects/<hash>/<hash>.jsonl
-            Family::Codex => Some(4),  // ~/.codex/sessions/<Y>/<M>/<D>/rollout-*.jsonl
-            Family::OpenCode | Family::Hermes | Family::MiMo | Family::DeepSeek => None,
-        }
-    }
-
-    /// On-disk session-store root for this family.
+    /// Base directory for this family's session stores.
     fn root(self, home: &Path) -> PathBuf {
         match self {
             Family::Claude => home.join(".claude").join("projects"),
@@ -110,6 +110,8 @@ impl Family {
             // DeepSeek Harness — `<dsh home>/sessions` (the dsh-base bundle's
             // `session-persistence-jsonl` root; see dsh_home()).
             Family::DeepSeek => dsh_home().join("sessions"),
+            Family::Antigravity => home.join(".gemini"),
+            Family::WorkBuddy => home.to_path_buf(),
         }
     }
 }
@@ -255,6 +257,46 @@ fn is_system_injected(text: &str) -> bool {
     SYSTEM_INJECTION_TAGS.iter().any(|tag| t.starts_with(tag))
 }
 
+/// The title a Claude user text block contributes, by the rule Claude Code's
+/// own session list uses: anything opening with a lowercase XML-style tag is
+/// harness wrapping (IDE context, reminders, hook output, …) rather than a
+/// typed prompt, as is the "[Request interrupted by user]" marker. That one
+/// rule covers wrappers no list has seen yet. A slash command is remembered as
+/// a fallback; a `!` shell line reads as `! <command>`.
+fn claude_prompt_title(text: &str, command_fallback: &mut String) -> Option<String> {
+    use std::sync::OnceLock;
+    static COMMAND: OnceLock<regex::Regex> = OnceLock::new();
+    static BASH: OnceLock<regex::Regex> = OnceLock::new();
+    static WRAPPER: OnceLock<regex::Regex> = OnceLock::new();
+    let command_pattern =
+        COMMAND.get_or_init(|| regex::Regex::new(r"<command-name>(.*?)</command-name>").unwrap());
+    let bash_pattern =
+        BASH.get_or_init(|| regex::Regex::new(r"^<bash-input>([\s\S]*?)</bash-input>").unwrap());
+    let wrapper_pattern = WRAPPER.get_or_init(|| {
+        regex::Regex::new(r"^(?:<[a-z][\w-]*[\s>/]|\[Request interrupted by user[^\]]*\])").unwrap()
+    });
+    let text = text.replace(['\r', '\n'], " ");
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Only a row that opens with a tag is the CLI's own slash-command or shell record; a typed prompt
+    // that merely mentions those tags stays a prompt. Older CLIs put <command-message> before the name.
+    if let Some(command) = command_pattern
+        .captures(text)
+        .filter(|_| text.starts_with("<command-"))
+    {
+        if command_fallback.is_empty() {
+            *command_fallback = command[1].trim().to_string();
+        }
+        return None;
+    }
+    if let Some(shell) = bash_pattern.captures(text) {
+        return Some(format!("! {}", shell[1].trim()));
+    }
+    (!wrapper_pattern.is_match(text) && !is_system_injected(text)).then(|| text.to_string())
+}
+
 /// Replace newlines with spaces while preserving the complete title.
 fn make_title(raw: &str) -> String {
     raw.replace('\n', " ")
@@ -309,6 +351,14 @@ fn parse_agent_jsonl_checked(
     let mut seen_messages = HashSet::new();
     let mut real_user_messages = 0u32;
     let mut usage_by_message = HashMap::new();
+    // Titles Claude Code writes into the transcript itself: `custom-title`
+    // (a rename, also written by Claude's desktop app) and `ai-title`
+    // (generated). The last row of each kind wins.
+    let mut custom_title = String::new();
+    let mut ai_title = String::new();
+    // A slash command (`<command-name>/x</command-name>`) names the session
+    // only when no typed prompt follows it.
+    let mut command_fallback = String::new();
 
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
@@ -324,6 +374,29 @@ fn parse_agent_jsonl_checked(
             if cwd.is_empty() && !c.is_empty() {
                 cwd = c.to_string();
             }
+        }
+        let row_title = |key: &str| {
+            value
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+        };
+        match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "custom-title" => {
+                if let Some(t) = row_title("customTitle") {
+                    custom_title = t;
+                }
+                continue;
+            }
+            "ai-title" => {
+                if let Some(t) = row_title("aiTitle") {
+                    ai_title = t;
+                }
+                continue;
+            }
+            _ => {}
         }
 
         let mut msg_obj = value.get("message").and_then(|v| v.as_object());
@@ -377,57 +450,46 @@ fn parse_agent_jsonl_checked(
                 .filter(|id| !id.is_empty());
             if !tool_result_only
                 && !synthetic_assistant
-                && identity.map_or(true, |id| {
-                    seen_messages.insert((role.to_string(), id.to_string()))
-                })
+                && identity
+                    .is_none_or(|id| seen_messages.insert((role.to_string(), id.to_string())))
             {
                 message_count += 1;
             }
         }
-        if role == "user" {
-            let is_real_user = match msg_obj.get("content") {
-                Some(content) if content.is_string() => content
-                    .as_str()
-                    .is_some_and(|text| !is_system_injected(text)),
-                Some(content) if content.is_array() => content.as_array().is_some_and(|arr| {
-                    arr.iter().any(|block| {
-                        let bt = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if bt != "text" && bt != "input_text" {
-                            return false;
-                        }
-                        block
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|text| !is_system_injected(text))
-                    })
-                }),
-                _ => false,
-            };
-            if is_real_user {
-                real_user_messages += 1;
-            }
-        }
-        if role != "user" || !title.is_empty() {
+        // Rows the CLI itself marks as not typed by the user are not user input.
+        let flagged = |key: &str| value.get(key).and_then(|v| v.as_bool()) == Some(true);
+        if role != "user" || flagged("isMeta") || flagged("isCompactSummary") {
             continue;
         }
-        if let Some(content_str) = msg_obj.get("content").and_then(|v| v.as_str()) {
-            if !is_system_injected(content_str) {
-                title = make_title(content_str);
-            }
-        } else if let Some(arr) = msg_obj.get("content").and_then(|v| v.as_array()) {
-            for block in arr {
-                let bt = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if bt != "text" && bt != "input_text" {
-                    continue;
-                }
-                if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
-                    if is_system_injected(text) {
-                        continue;
-                    }
-                    title = make_title(text);
-                    break;
-                }
-            }
+        let texts: Vec<&str> = match msg_obj.get("content") {
+            Some(serde_json::Value::String(text)) => vec![text.as_str()],
+            // Only text blocks can be a prompt; a tool result riding in the row is skipped.
+            Some(serde_json::Value::Array(blocks)) => blocks
+                .iter()
+                .filter(|b| {
+                    matches!(
+                        b.get("type").and_then(|v| v.as_str()),
+                        Some("text" | "input_text")
+                    )
+                })
+                .filter_map(|b| b.get("text").and_then(|v| v.as_str()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut command = String::new();
+        let prompt = texts
+            .into_iter()
+            .find_map(|text| claude_prompt_title(text, &mut command));
+        // One rule decides both whether the user typed anything (the compaction-sub-task filter below)
+        // and what names the session, so a kept session never falls back to a placeholder.
+        if prompt.is_some() || !command.is_empty() {
+            real_user_messages += 1;
+        }
+        if command_fallback.is_empty() {
+            command_fallback = command;
+        }
+        if let Some(prompt) = prompt.filter(|_| title.is_empty()) {
+            title = prompt;
         }
     }
 
@@ -456,6 +518,16 @@ fn parse_agent_jsonl_checked(
         return Ok(None);
     }
 
+    // A rename wins over a generated title, and both over the first prompt,
+    // so the row reads as it does in Claude Code's own session list.
+    if !custom_title.is_empty() {
+        title = custom_title;
+    } else if !ai_title.is_empty() {
+        title = ai_title;
+    }
+    if title.is_empty() {
+        title = command_fallback;
+    }
     if title.is_empty() {
         title = "Claude Code Session".to_string();
     }
@@ -784,6 +856,59 @@ fn collect_jsonl_paths(
         } else if metadata.is_dir() {
             collect_jsonl_paths(path, depth - 1, family, out)?;
         }
+    }
+    Ok(())
+}
+
+const WORKBUDDY_EDITIONS: [(&str, &str); 2] = [
+    (".workbuddy", "workbuddy"),
+    (".workbuddy-ai", "workbuddyai"),
+];
+
+fn family_cache_contains(root: &Path, family: Family, path: &Path) -> bool {
+    match family {
+        Family::WorkBuddy => WORKBUDDY_EDITIONS.iter().any(|(edition, _)| {
+            path.strip_prefix(root)
+                .is_ok_and(|relative| relative.starts_with(Path::new(edition).join("projects")))
+        }),
+        Family::Antigravity => antigravity::EDITION_DIRS.iter().any(|edition| {
+            path.strip_prefix(root)
+                .is_ok_and(|relative| relative.starts_with(edition))
+        }),
+        _ => path.starts_with(root),
+    }
+}
+
+fn collect_session_files(
+    root: &Path,
+    family: Family,
+    out: &mut Vec<(SystemTime, PathBuf, Family)>,
+) -> Result<(), String> {
+    if family == Family::DeepSeek {
+        collect_dsh_paths(root, family, out).map_err(|error| error.to_string())?;
+    } else if family == Family::WorkBuddy {
+        for (edition, _) in WORKBUDDY_EDITIONS {
+            let directory = root.join(edition);
+            let projects = directory.join("projects");
+            let mut candidates = Vec::new();
+            collect_jsonl_paths(projects.clone(), 2, family, &mut candidates)
+                .map_err(|error| error.to_string())?;
+            if candidates.is_empty() {
+                continue;
+            }
+            let deleted = native_log::workbuddy_deleted(&directory.join("workbuddy.db"))
+                .map_err(|error| error.to_string())?;
+            out.extend(candidates.into_iter().filter(|(_, path, _)| {
+                path.parent() != Some(projects.as_path())
+                    && path
+                        .file_stem()
+                        .and_then(|id| id.to_str())
+                        .is_some_and(|id| !deleted.contains(id))
+            }));
+        }
+    } else if let Some(depth) = family.jsonl_depth() {
+        collect_jsonl_paths(root.to_path_buf(), depth, family, out)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1735,7 +1860,7 @@ fn collect_dsh_paths(
                     _ => continue,
                 };
                 let mtime = metadata.modified()?;
-                if selected.as_ref().map_or(true, |(current, time, _)| {
+                if selected.as_ref().is_none_or(|(current, time, _)| {
                     priority > *current || (priority == *current && mtime > *time)
                 }) {
                     selected = Some((priority, mtime, path));
@@ -2003,7 +2128,6 @@ fn parse_session_cached(path: &Path, family: Family) -> Option<SavedSession> {
         .flatten()
 }
 
-#[cfg(test)]
 fn parse_session_cached_in(
     cache: &Mutex<HashMap<PathBuf, CachedSession>>,
     path: &Path,
@@ -2038,6 +2162,19 @@ fn parse_session_pages_cached_in(
         Family::Claude => parse_agent_jsonl_checked(path, family),
         Family::Codex => parse_codex_pages_checked(paths),
         Family::DeepSeek => parse_dsh_session_checked(path),
+        Family::WorkBuddy => {
+            let edition = path.ancestors().nth(3).and_then(Path::file_name);
+            let tool = WORKBUDDY_EDITIONS
+                .iter()
+                .find(|(directory, _)| edition.is_some_and(|name| name == *directory))
+                .map_or(family.as_id(), |(_, tool)| *tool);
+            native_log::workbuddy(path)
+                .map(|log| log.session(path, tool))
+                .map_err(|error| error.to_string())
+        }
+        Family::Antigravity => native_log::antigravity(path)
+            .map(|log| log.session(path, family.as_id()))
+            .map_err(|error| error.to_string()),
         _ => Ok(None),
     };
     let mut guard = cache
@@ -2171,6 +2308,22 @@ fn family_history_at_checked(
             limit,
         );
     }
+    if family == Family::Antigravity {
+        return antigravity::index(&family.root(home))?
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|session| {
+                let log = session
+                    .transcript
+                    .as_deref()
+                    .map(|path| parse_session_cached_in(session_cache(), path, family))
+                    .transpose()?
+                    .flatten();
+                Ok(session.save(log))
+            })
+            .collect();
+    }
     family_history_files_at(&family.root(home), family, offset, limit, session_cache())
 }
 
@@ -2181,21 +2334,8 @@ fn family_history_files_at(
     limit: usize,
     cache: &Mutex<HashMap<PathBuf, CachedSession>>,
 ) -> Result<Vec<SavedSession>, String> {
-    // DeepSeek Harness keeps one event log per session (`session.jsonl.zstd`
-    // by default) — collect + parse those directly.
-    let mut candidates: Vec<(SystemTime, PathBuf, Family)> = Vec::new();
-    match family {
-        Family::Claude | Family::Codex => {
-            if let Some(depth) = family.jsonl_depth() {
-                collect_jsonl_paths(root.to_path_buf(), depth, family, &mut candidates)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-        Family::DeepSeek => {
-            collect_dsh_paths(root, family, &mut candidates).map_err(|e| e.to_string())?
-        }
-        Family::OpenCode | Family::Hermes | Family::MiMo => unreachable!(),
-    }
+    let mut candidates = Vec::new();
+    collect_session_files(root, family, &mut candidates)?;
 
     candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut sessions = Vec::new();
@@ -2224,7 +2364,9 @@ fn family_history_files_at(
         }
     }
     if let Ok(mut cache) = cache.lock() {
-        cache.retain(|path, _| !path.starts_with(root) || cache_keys.contains(path));
+        cache.retain(|path, _| {
+            !family_cache_contains(root, family, path) || cache_keys.contains(path)
+        });
     }
     if family == Family::Codex {
         apply_codex_thread_names(root, &mut sessions);
@@ -2232,10 +2374,15 @@ fn family_history_files_at(
     Ok(sessions)
 }
 
-/// Contribution-heatmap entries across all six families, 210-day lookback.
+/// Contribution-heatmap entries across all families, 210-day lookback.
 /// Past session files are immutable once their mtime settles, so per-file
 /// counts are cached on disk and skipped on subsequent scans.
 pub fn message_heatmap(selected_family: Option<Family>) -> Result<Vec<HeatmapEntry>, String> {
+    if selected_family
+        .is_none_or(|family| matches!(family, Family::Antigravity | Family::WorkBuddy))
+    {
+        hydrate_session_cache();
+    }
     let home = dirs::home_dir().ok_or_else(|| "home directory unavailable".to_string())?;
     message_heatmap_at_checked(&home, selected_family, &count_cache_path())
 }
@@ -2264,25 +2411,15 @@ fn message_heatmap_at_checked(
         .checked_sub(Duration::from_secs(LOOKBACK_SECS))
         .unwrap_or(UNIX_EPOCH);
 
-    // Collect file candidates for the JSONL families only (OpenCode, MiMo, and
-    // Hermes are separate SQLite passes below).
-    let mut candidates: Vec<(SystemTime, PathBuf, Family)> = Vec::new();
+    let cutoff_secs = cutoff
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut candidates = Vec::new();
     for family in Family::ALL {
-        if selected_family.is_some_and(|selected| selected != family) {
-            continue;
-        }
-        match family {
-            Family::Claude | Family::Codex => {
-                if let Some(depth) = family.jsonl_depth() {
-                    collect_jsonl_paths(family.root(home), depth, family, &mut candidates)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-            Family::DeepSeek => {
-                collect_dsh_paths(&family.root(home), family, &mut candidates)
-                    .map_err(|e| e.to_string())?;
-            }
-            Family::OpenCode | Family::Hermes | Family::MiMo => {}
+        if selected_family.is_none_or(|selected| selected == family) {
+            collect_session_files(&family.root(home), family, &mut candidates)?;
         }
     }
 
@@ -2293,6 +2430,19 @@ fn message_heatmap_at_checked(
 
     for (mtime, path, family) in &candidates {
         if *mtime < cutoff {
+            continue;
+        }
+        if *family == Family::WorkBuddy {
+            if let Some(session) = parse_session_cached_in(session_cache(), path, *family)? {
+                if let (Ok(ms), Some(count)) =
+                    (session.saved_at.parse::<i64>(), session.message_count)
+                {
+                    let ts = ms / 1000;
+                    if ts >= cutoff_secs {
+                        out.push(HeatmapEntry { ts, count });
+                    }
+                }
+            }
             continue;
         }
         let ts = mtime
@@ -2352,8 +2502,9 @@ fn message_heatmap_at_checked(
     // Prune entries for files that vanished from disk.
     let before = cache.len();
     cache.retain(|key, _| {
-        selected_family.is_some_and(|family| !Path::new(key).starts_with(family.root(home)))
-            || keep.contains(key)
+        selected_family.is_some_and(|family| {
+            !family_cache_contains(&family.root(home), family, Path::new(key))
+        }) || keep.contains(key)
     });
     if cache.len() != before {
         cache_dirty = true;
@@ -2362,26 +2513,40 @@ fn message_heatmap_at_checked(
     // SQLite second pass — OpenCode, MiMo (its fork), and Hermes keep sessions
     // in a SQLite db (not flat files). Each collector opens its db read-only and
     // returns early if it's missing, so no is_file() guard is needed.
-    let cutoff_secs = cutoff
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    if selected_family.map_or(true, |family| family == Family::OpenCode) {
+    if selected_family.is_none_or(|family| family == Family::OpenCode) {
         collect_drizzle_heatmap_entries_checked(
             &Family::OpenCode.root(home).join("opencode.db"),
             cutoff_secs,
             &mut out,
         )?;
     }
-    if selected_family.map_or(true, |family| family == Family::MiMo) {
+    if selected_family.is_none_or(|family| family == Family::MiMo) {
         collect_drizzle_heatmap_entries_checked(&mimo_db_path(home), cutoff_secs, &mut out)?;
     }
-    if selected_family.map_or(true, |family| family == Family::Hermes) {
+    if selected_family.is_none_or(|family| family == Family::Hermes) {
         collect_hermes_heatmap_entries_checked(
             &Family::Hermes.root(home).join("state.db"),
             cutoff_secs,
             &mut out,
         )?;
+    }
+
+    if selected_family.is_none_or(|family| family == Family::Antigravity) {
+        for session in antigravity::index(&Family::Antigravity.root(home))? {
+            let ts = session.modified_ms / 1000;
+            if ts < cutoff_secs {
+                break;
+            }
+            let count = session
+                .transcript
+                .as_deref()
+                .map(|path| parse_session_cached_in(session_cache(), path, Family::Antigravity))
+                .transpose()?
+                .flatten()
+                .and_then(|log| log.message_count)
+                .unwrap_or(0);
+            out.push(HeatmapEntry { ts, count });
+        }
     }
 
     if cache_dirty {
@@ -2391,7 +2556,7 @@ fn message_heatmap_at_checked(
 }
 
 /// Rough "≈ N tokens" estimate: sum the on-disk byte size of every session
-/// file across the six families (capped per file), which the frontend
+/// file across the families (capped per file), which the frontend
 /// divides by a bytes-per-token ratio. Deliberately approximate — it measures
 /// content volume, so it works even when a provider doesn't report real usage
 /// (third-party models often log 0 tokens). Stat-only (no file reads), cheap.
@@ -2439,6 +2604,27 @@ fn estimate_token_bytes_at_checked(
                 // MiMo Code's SQLite db (its OpenCode fork's `mimocode.db`).
                 if let Some(m) = path_metadata(&mimo_db_path(home))? {
                     total = total.saturating_add(m.len());
+                }
+            }
+            Family::WorkBuddy => {
+                let mut candidates = Vec::new();
+                collect_session_files(&family.root(home), family, &mut candidates)
+                    .map_err(std::io::Error::other)?;
+                for (_, path, _) in candidates {
+                    if let Some(metadata) = path_metadata(&path)? {
+                        total = total.saturating_add(metadata.len().min(MAX_PER_FILE));
+                    }
+                }
+            }
+            Family::Antigravity => {
+                for session in
+                    antigravity::index(&family.root(home)).map_err(std::io::Error::other)?
+                {
+                    if let Some(path) = session.file {
+                        if let Some(metadata) = path_metadata(&path)? {
+                            total = total.saturating_add(metadata.len().min(MAX_PER_FILE));
+                        }
+                    }
                 }
             }
             Family::DeepSeek => {
@@ -3514,6 +3700,113 @@ mod tests {
         let s = parse_agent_jsonl(&f, Family::Claude).unwrap();
         assert_eq!(s.name, "帮我把这个文件重构一下");
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn parse_agent_jsonl_prefers_claude_own_titles() {
+        let dir = std::env::temp_dir().join("echobird_ai_career_test_native_title");
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("titled.jsonl");
+        let body = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n\
+                    {\"type\":\"ai-title\",\"aiTitle\":\"Generated title\",\"sessionId\":\"s1\"}\n\
+                    {\"type\":\"custom-title\",\"customTitle\":\"Renamed title\",\"sessionId\":\"s1\"}\n";
+        std::fs::write(&f, body).unwrap();
+        assert_eq!(
+            parse_agent_jsonl(&f, Family::Claude).unwrap().name,
+            "Renamed title"
+        );
+        let body =
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"first prompt\"}}\n\
+                    {\"type\":\"ai-title\",\"aiTitle\":\"Generated title\",\"sessionId\":\"s1\"}\n";
+        std::fs::write(&f, body).unwrap();
+        assert_eq!(
+            parse_agent_jsonl(&f, Family::Claude).unwrap().name,
+            "Generated title"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn parse_agent_jsonl_skips_rows_the_cli_marks_as_not_typed() {
+        let dir = std::env::temp_dir().join("echobird_ai_career_test_wrappers");
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("wrappers.jsonl");
+        let body = "{\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"Caveat: generated while running local commands.\"}}\n\
+                    {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<some-new-wrapper>hook output</some-new-wrapper>\"}]}}\n\
+                    {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n\
+                    {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<ide_opened_file>a.rs</ide_opened_file>\"},{\"type\":\"text\",\"text\":\"把工作中动画对齐竖线\"}]}}\n";
+        std::fs::write(&f, body).unwrap();
+        assert_eq!(
+            parse_agent_jsonl(&f, Family::Claude).unwrap().name,
+            "把工作中动画对齐竖线"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn parse_agent_jsonl_keeps_command_only_and_drops_wrapper_only_sessions() {
+        let dir = std::env::temp_dir().join("echobird_ai_career_test_command_only");
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("command.jsonl");
+        std::fs::write(&f, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<command-name>/usage</command-name>\"}}\n").unwrap();
+        assert_eq!(
+            parse_agent_jsonl(&f, Family::Claude).unwrap().name,
+            "/usage"
+        );
+        std::fs::write(&f, "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<some-hook-output>ran</some-hook-output>\"}}\n\
+                            {\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"[Request interrupted by user]\"}}\n\
+                            {\"type\":\"user\",\"isMeta\":true,\"message\":{\"role\":\"user\",\"content\":\"Caveat: generated while running local commands.\"}}\n").unwrap();
+        assert!(parse_agent_jsonl(&f, Family::Claude).is_none());
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn claude_title_ignores_tags_mentioned_inside_a_prompt() {
+        let mut older = String::new();
+        assert_eq!(
+            claude_prompt_title(
+                "<command-message>usage</command-message>\n<command-name>/usage</command-name>",
+                &mut older
+            ),
+            None
+        );
+        assert_eq!(older, "/usage");
+        let mut untouched = String::new();
+        assert_eq!(
+            claude_prompt_title(
+                "why is <command-name>/init</command-name> in the log?",
+                &mut untouched
+            )
+            .as_deref(),
+            Some("why is <command-name>/init</command-name> in the log?")
+        );
+        assert_eq!(
+            claude_prompt_title("run <bash-input>ls</bash-input> for me", &mut untouched)
+                .as_deref(),
+            Some("run <bash-input>ls</bash-input> for me")
+        );
+        assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn claude_title_falls_back_to_slash_command_and_reads_shell_lines() {
+        let mut fallback = String::new();
+        assert_eq!(
+            claude_prompt_title(
+                "<command-name>/model</command-name>\n<command-message>model</command-message>",
+                &mut fallback
+            ),
+            None
+        );
+        assert_eq!(fallback, "/model");
+        assert_eq!(
+            claude_prompt_title("<bash-input>git status</bash-input>", &mut fallback).as_deref(),
+            Some("! git status")
+        );
+        assert_eq!(
+            claude_prompt_title("Use <b>bold</b> here", &mut fallback).as_deref(),
+            Some("Use <b>bold</b> here")
+        );
     }
 
     #[test]

@@ -1,7 +1,37 @@
-import { isSmartRouterId } from '../../utils/smartRouter';
+import { AppLibraryPanel, AppLibraryTabs, libraryKinds } from './AppLibraryPanel';
+import { AppPanelNotice } from './AppPanelNotice';
+import { UnderlineTabs } from './UnderlineTabs';
+import type { LibraryKind } from '../../api/appLibrary';
+import { CustomSwitchEntry } from '../FreeModels/QuickAddAccounts';
+import { DesktopPrimaryButton } from '../../components/DesktopPrimaryButton';
+import { acquireBuiltinApp, isBundledApp } from '../../api/builtinApps';
+import { useToolsStore } from '../../stores/toolsStore';
+import { CommandCodeAccountSection } from './CommandCodeAccountSection';
+import { useDocumentVisible } from '../../hooks/useDocumentVisible';
+import { preloadSystemApplicationIcons } from '../../utils/systemApplicationIcons';
+import { useSystemApplicationsStore } from '../../stores/systemApplicationsStore';
+import {
+  ApplicationDetailsPanel,
+  ApplicationActions,
+  useApplicationDetails,
+} from './ApplicationDetailsPanel';
+import { SearchField } from '../../components/SearchField';
+import { MiniSelect } from '../../components/MiniSelect';
+import {
+  DesktopIcon,
+  toolDisplayName,
+  type DesktopIconProps,
+} from '../../components/DesktopToolIcon';
+import { isSmartRouterId, SMART_ROUTER_SWITCH_TOOLS } from '../../utils/smartRouter';
+import { directModelProtocol } from '../../utils/directModelPolicy';
 import { CursorAccountSection } from './CursorAccountSection';
 import { AntigravityAccountSection } from './AntigravityAccountSection';
-import { AccountSectionButton, AccountSectionRow } from './AccountSectionPrimitives';
+import {
+  AccountSection,
+  AccountSectionButton,
+  AccountSectionRow,
+  AccountQuotaWindows,
+} from './AccountSectionPrimitives';
 import { DeepSeekAccountSection } from './DeepSeekAccountSection';
 import { GrokAccountSection } from './GrokAccountSection';
 import { ClientAccountSection } from './ClientAccountSection';
@@ -9,6 +39,8 @@ import { ClineAccountSection } from './ClineAccountSection';
 import { ManusAccountSection } from './ManusAccountSection';
 import { ModelSwitchDivider } from './ModelSwitchDivider';
 import { QuotaCountdown } from './QuotaCountdown';
+import { QuotaPercent } from './QuotaPercent';
+import { quotaTextClass } from '../../utils/quotaColors';
 import { codexPlanLabel } from './codexPlanLabel';
 import { WorkBuddyAccountSection } from './WorkBuddyAccountSection';
 import { TraeAccountSection } from './TraeAccountSection';
@@ -23,9 +55,11 @@ import { DoubaoAccountSection } from './DoubaoAccountSection';
 import { QwenWorkAccountSection } from './QwenWorkAccountSection';
 import { ClaudeCodeAccountSection } from './ClaudeCodeAccountSection';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { RoutingToggle } from '../../components/RoutingToggle';
+import { CapabilityToggles, type CapabilityToggle } from './CapabilityToggles';
 import { ModelListCard } from '../../components/ModelListCard';
+import { BrandRow } from '../../components/BrandRow';
 import { ViewModeTabs } from '../../components/ViewModeTabs';
+import { ViewModeTabGroup } from '../../components/ViewModeTabGroup';
 import { PageActionButton } from '../../components/PageActionButton';
 import {
   DndContext,
@@ -46,9 +80,10 @@ import {
   arrayMove,
 } from '@dnd-kit/sortable';
 import { useIsomorphicLayoutEffect } from '@dnd-kit/utilities';
-import { Box as BoxIcon, ExternalLink, RefreshCw, Settings } from 'lucide-react';
+import { Box as BoxIcon, ExternalLink, Gift, RefreshCw, Settings, Zap } from 'lucide-react';
 import { getModelIcon } from '../../components';
 import { useConfirm } from '../../components/ConfirmDialog';
+import { CliLaunchDialog } from './CliLaunchDialog';
 import { useI18n } from '../../hooks/useI18n';
 import * as api from '../../api/tauri';
 import type { ModelConfig, LocalTool } from '../../api/types';
@@ -58,6 +93,7 @@ import { DevinAccountSection } from './DevinAccountSection';
 import { OpenDesignAccountSection } from './OpenDesignAccountSection';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { useModelNexus } from '../ModelNexus/context';
+import { useDesktopTools } from './useDesktopTools';
 import {
   getOfficialEndpoint,
   officialModelSentinel,
@@ -70,37 +106,69 @@ import {
 export const AppManagerTitleActions: React.FC = () => {
   const { t } = useI18n();
   const { scanTools, isScanning, viewMode, setViewMode } = useAppManager();
+  const appsTab = useNavigationStore((state) => state.appsTab);
+  const setAppsTab = useNavigationStore((state) => state.setAppsTab);
 
   return (
     <div className="ml-auto flex-shrink-0 flex items-center gap-3">
-      {/* Custom scan paths — opens ~/.echobird/tool-paths.json so users can
-          register install locations EchoBird's bundled defaults missed.
-          Shares the refresh button's chrome and height. */}
-      <PageActionButton
-        icon={Settings}
-        onClick={() => {
-          void api.openToolPathsConfig().catch(() => {});
-        }}
-        aria-label={t('btn.editPaths')}
-      >
-        {t('btn.editPaths')}
-      </PageActionButton>
-      <ViewModeTabs
-        value={viewMode}
-        onChange={setViewMode}
-        options={[
-          { value: 'desktop', label: t('aiDesktop.desktopView') },
-          { value: 'install', label: t('aiDesktop.installView') },
-        ]}
-      />
-      <PageActionButton
-        icon={RefreshCw}
-        spinning={isScanning}
-        onClick={scanTools}
-        disabled={isScanning}
-      >
-        {t('btn.refresh')}
-      </PageActionButton>
+      <div className="flex items-center gap-2">
+        {(appsTab === 'desktop' || appsTab === 'install' || appsTab === 'all') && (
+          <>
+            {/* The system view has no paths to edit, but the button keeps its
+                place so the view tabs beside it never shift when switching. */}
+            <PageActionButton
+              icon={Settings}
+              onClick={() => {
+                void api.openToolPathsConfig().catch(() => {});
+              }}
+              aria-label={t('btn.editPaths')}
+              aria-hidden={appsTab === 'all' || undefined}
+              tabIndex={appsTab === 'all' ? -1 : undefined}
+              disabled={appsTab === 'all'}
+              className={appsTab === 'all' ? 'invisible' : ''}
+            >
+              {t('btn.editPaths')}
+            </PageActionButton>
+            <PageActionButton
+              icon={RefreshCw}
+              spinning={isScanning}
+              onClick={scanTools}
+              disabled={isScanning}
+            >
+              {t('btn.refresh')}
+            </PageActionButton>
+          </>
+        )}
+        <ViewModeTabs
+          dividers
+          value={
+            appsTab === 'desktop' || appsTab === 'install' || appsTab === 'all' ? viewMode : null
+          }
+          onChange={setViewMode}
+          options={[
+            { value: 'desktop', label: t('aiDesktop.desktopView') },
+            { value: 'install', label: t('aiDesktop.installView') },
+            { value: 'all', label: t('aiDesktop.systemView') },
+          ]}
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        {(['pets', 'usageIsland'] as const).map((tab) => (
+          <ViewModeTabGroup
+            key={tab}
+            className="view-mode-tabs h-9 overflow-hidden rounded-button border border-cyber-border"
+          >
+            <PageActionButton
+              aria-pressed={appsTab === tab}
+              className="view-mode-tab"
+              style={{ borderWidth: 0, height: '100%' }}
+              onClick={() => setAppsTab(tab)}
+            >
+              {t(`developer.${tab}`)}
+            </PageActionButton>
+          </ViewModeTabGroup>
+        ))}
+      </div>
     </div>
   );
 };
@@ -168,76 +236,6 @@ const catLabelKey = (cat: string): TKey => {
   return map[cat] || (cat as TKey);
 };
 
-// Localized display name — resolves per-locale `names` like ToolCard, but
-// prefers `displayName` when present (the pre-localized label some tools
-// carry), then falls back to the plain name.
-const toolDisplayName = (tool: LocalTool, locale: string): string => {
-  if (tool.displayName) return tool.displayName;
-  if (tool.names && locale !== 'en') {
-    return (
-      tool.names[locale] ||
-      tool.names[locale.split('-')[0]] ||
-      Object.entries(tool.names).find(([k]) => k.startsWith(locale.split('-')[0]))?.[1] ||
-      tool.name
-    );
-  }
-  return tool.name;
-};
-
-interface DesktopIconProps {
-  tool: LocalTool;
-  selected: boolean;
-  onClick: () => void;
-  /** dnd-kit drag attributes/listeners (sortable tiles only). Applied to the
-      button itself so the tile stays a single focusable control instead of
-      nesting a button inside a role="button" wrapper. */
-  dragProps?: React.HTMLAttributes<HTMLElement>;
-}
-
-// A desktop-style launcher tile: icon on top, name beneath. Clicking selects;
-// the bottom bar holds the launch / install action. All icons render
-// uniformly — which section an app sits in (已安装 / 未安装) tells the state.
-const DesktopIcon: React.FC<DesktopIconProps> = ({ tool, selected, onClick, dragProps }) => {
-  const { locale } = useI18n();
-  const iconSrc = tool.icon;
-  const displayName = toolDisplayName(tool, locale);
-
-  return (
-    <button
-      {...dragProps}
-      onClick={onClick}
-      aria-label={displayName}
-      data-desktop-tool-id={tool.id}
-      className={`flex w-full flex-col items-center gap-1.5 rounded-xl border-2 px-1.5 py-3 outline-none transition-colors select-none focus-visible:ring-2 focus-visible:ring-cyber-accent ${
-        selected
-          ? 'border-cyber-accent/70 bg-cyber-accent/10'
-          : 'border-transparent hover:bg-cyber-elevated/60'
-      }`}
-    >
-      {/* The icon alone is the graphic — no tile background behind it; the
-          icon itself renders at the tile size. */}
-      <span className="relative flex items-center justify-center">
-        {iconSrc ? (
-          <img
-            src={iconSrc}
-            alt=""
-            draggable={false}
-            decoding="sync"
-            className="w-14 h-14 object-contain"
-          />
-        ) : (
-          <BoxIcon size={44} className="text-cyber-text-secondary" />
-        )}
-      </span>
-      {/* Reserve exactly two lines for every name. Single-line labels center
-          vertically in the same area occupied by wrapped two-line labels. */}
-      <span className="flex h-8 w-full items-center justify-center text-center text-xs !leading-tight text-cyber-text">
-        <span className="line-clamp-2 break-words break-keep">{displayName}</span>
-      </span>
-    </button>
-  );
-};
-
 // Sortable wrapper shared by My and Store icons.
 // The wrapper is the grid item; the tile inside fills it (w-full) so the
 // drag handles and the click-to-select behavior stay aligned.
@@ -267,31 +265,58 @@ const SortableDesktopIcon: React.FC<DesktopIconProps> = ({ tool, selected, onCli
   );
 };
 
+type ApplicationSort = 'default' | 'name' | 'date';
+const APPLICATION_SORT_KEY = 'echobird_appmgr_all_sort';
+
 export const AppManagerMain: React.FC = () => {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { detectedTools, isScanning, selectedTool, setSelectedTool, aiInstallableIds, viewMode } =
     useAppManager();
   // Active category tab for the "未安装" section. 'ALL' shows every
   // uninstalled app; the other tabs filter by category.
+  const systemError = useSystemApplicationsStore((state) => state.error);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [applicationSort, setApplicationSort] = useState<ApplicationSort>(() => {
+    try {
+      const saved = localStorage.getItem(APPLICATION_SORT_KEY);
+      return saved === 'name' || saved === 'date' ? saved : 'default';
+    } catch {
+      return 'default';
+    }
+  });
+  const saveApplicationSort = (value: ApplicationSort) => {
+    setApplicationSort(value);
+    try {
+      localStorage.setItem(APPLICATION_SORT_KEY, value);
+    } catch {
+      /* private mode */
+    }
+  };
   const [activeUninstalledCat, setActiveUninstalledCat] = useState('ALL');
-  const categoryTabsRef = useRef<HTMLDivElement>(null);
-  const categoryUnderlineRef = useRef<HTMLSpanElement>(null);
 
   // Persist My and Store orders separately; retain the existing My key.
   const orderKeys = {
     desktop: 'echobird_appmgr_tool_order',
     install: 'echobird_appmgr_store_order',
+    all: 'echobird_appmgr_all_order',
   };
   const [toolOrders, setToolOrders] = useState(() => {
     const readOrder = (key: string): string[] => {
       try {
         const v = localStorage.getItem(key);
-        return v ? (JSON.parse(v) as string[]) : [];
+        const saved: unknown = v ? JSON.parse(v) : [];
+        return Array.isArray(saved)
+          ? saved.filter((id): id is string => typeof id === 'string')
+          : [];
       } catch {
         return [];
       }
     };
-    return { desktop: readOrder(orderKeys.desktop), install: readOrder(orderKeys.install) };
+    return {
+      desktop: readOrder(orderKeys.desktop),
+      install: readOrder(orderKeys.install),
+      all: readOrder(orderKeys.all),
+    };
   });
   const saveToolOrder = (ids: string[]) => {
     setToolOrders((prev) => ({ ...prev, [viewMode]: ids }));
@@ -314,12 +339,26 @@ export const AppManagerMain: React.FC = () => {
   // Apply the saved order on top of the default sort: known ids first in
   // saved order, then any freshly-detected tools in default order.
   const installedOrdered = useMemo(() => {
-    const orderIndex = new Map(toolOrders.desktop.map((id, i) => [id, i]));
+    const orderIndex = new Map(
+      toolOrders[viewMode === 'all' ? 'all' : 'desktop'].map((id, i) => [id, i])
+    );
     const known = installed.filter((t) => orderIndex.has(t.id));
     const unknown = installed.filter((t) => !orderIndex.has(t.id));
     known.sort((a, b) => orderIndex.get(a.id)! - orderIndex.get(b.id)!);
     return [...known, ...unknown];
-  }, [installed, toolOrders.desktop]);
+  }, [installed, toolOrders, viewMode]);
+
+  const sortedApplications = useMemo(() => {
+    if (viewMode !== 'all' || applicationSort === 'default') return installedOrdered;
+    const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
+    return [...installedOrdered].sort((a, b) => {
+      if (applicationSort === 'date') {
+        const dateDifference = (b.createdAt ?? -1) - (a.createdAt ?? -1);
+        if (dateDifference !== 0) return dateDifference;
+      }
+      return collator.compare(toolDisplayName(a, locale), toolDisplayName(b, locale));
+    });
+  }, [installedOrdered, applicationSort, viewMode, locale]);
 
   // Shared drag-reorder — pointer with a 5px activation so
   // plain clicks still select; keyboard for a11y. On drop, reorder in place
@@ -334,7 +373,7 @@ export const AppManagerMain: React.FC = () => {
   const dropPositions = useRef<Map<string, DOMRect> | null>(null);
   const dropAnimations = useRef<Animation[]>([]);
 
-  const dragScope = `${viewMode}:${activeUninstalledCat}`;
+  const dragScope = `${viewMode}:${activeUninstalledCat}:${viewMode === 'all' ? `${searchQuery}:${applicationSort}` : ''}`;
   const [previousDragScope, setPreviousDragScope] = useState(dragScope);
   if (previousDragScope !== dragScope) {
     setPreviousDragScope(dragScope);
@@ -356,36 +395,13 @@ export const AppManagerMain: React.FC = () => {
     setActiveUninstalledCat('ALL');
   }
 
-  useEffect(() => {
-    const tabs = categoryTabsRef.current;
-    const underline = categoryUnderlineRef.current;
-    if (!tabs || !underline) return;
-
-    let frame: number | undefined;
-    const updateUnderline = () => {
-      const active = tabs.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
-      if (!active?.offsetWidth) return;
-      // Place the line immediately on entry; animate subsequent selections.
-      if (!underline.style.width) {
-        underline.style.transition = 'none';
-        frame = requestAnimationFrame(() => underline.style.removeProperty('transition'));
-      }
-      underline.style.width = `${active.offsetWidth}px`;
-      underline.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop + active.offsetHeight - 2}px)`;
-      underline.style.visibility = 'visible';
-    };
-    updateUnderline();
-    const observer = new ResizeObserver(updateUnderline);
-    observer.observe(tabs);
-    tabs.querySelectorAll('button').forEach((button) => observer.observe(button));
-    return () => {
-      observer.disconnect();
-      if (frame !== undefined) {
-        cancelAnimationFrame(frame);
-        underline.style.removeProperty('transition');
-      }
-    };
-  }, [activeUninstalledCat, uninstalledCats, viewMode, t]);
+  const storeTabs = useMemo(
+    () => [
+      { id: 'ALL', label: t('toolCat.all') },
+      ...uninstalledCats.map((id) => ({ id, label: t(catLabelKey(id)) })),
+    ],
+    [t, uninstalledCats]
+  );
 
   // Saved Store order first; otherwise keep the existing default sort.
   const uninstalledOrdered = useMemo(() => {
@@ -407,8 +423,47 @@ export const AppManagerMain: React.FC = () => {
     activeUninstalledCat === 'ALL'
       ? uninstalledOrdered
       : uninstalledOrdered.filter((tool) => tool.category === activeUninstalledCat);
-  const orderedTools = viewMode === 'desktop' ? installedOrdered : uninstalledOrdered;
-  const visibleTools = viewMode === 'desktop' ? installedOrdered : visibleUninstalled;
+  const orderedTools = viewMode === 'install' ? uninstalledOrdered : sortedApplications;
+  const searchedTools = useMemo(() => {
+    const query = searchQuery.trim().toLocaleLowerCase();
+    return sortedApplications.filter((tool) => tool.name.toLocaleLowerCase().includes(query));
+  }, [sortedApplications, searchQuery]);
+  const candidateTools =
+    viewMode === 'install'
+      ? visibleUninstalled
+      : viewMode === 'all'
+        ? searchedTools
+        : installedOrdered;
+  const systemApplicationsActive = useNavigationStore(
+    (state) =>
+      state.activePage === 'apps' && (state.appsTab === 'all' || state.appsTab === 'desktop')
+  );
+  const documentVisible = useDocumentVisible();
+  const systemIconIds = useMemo(
+    () =>
+      viewMode === 'all' || viewMode === 'desktop'
+        ? candidateTools.flatMap((tool) => (tool.systemAppId ? [tool.systemAppId] : []))
+        : [],
+    [viewMode, candidateTools]
+  );
+  useEffect(() => {
+    if (!systemApplicationsActive || !documentVisible || !systemIconIds.length) return;
+    const controller = new AbortController();
+    void preloadSystemApplicationIcons(systemIconIds, controller.signal);
+    return () => controller.abort();
+  }, [systemApplicationsActive, documentVisible, systemIconIds]);
+  const preparedDesktop = useDesktopTools(candidateTools, dragScope);
+  const visibleTools = preparedDesktop.tools;
+  const initialLoading =
+    (isScanning && detectedTools.length === 0) ||
+    (preparedDesktop.pending && visibleTools.length === 0);
+  const loadingKey = preparedDesktop.pending ? preparedDesktop.key : 'scan';
+  const [skeletonKey, setSkeletonKey] = useState('');
+  useEffect(() => {
+    if (!initialLoading) return;
+    const timer = setTimeout(() => setSkeletonKey(loadingKey), 120);
+    return () => clearTimeout(timer);
+  }, [initialLoading, loadingKey]);
   const activeDragTool = visibleTools.find((tool) => tool.id === activeDragId);
 
   useEffect(
@@ -445,12 +500,14 @@ export const AppManagerMain: React.FC = () => {
   }, [visibleTools]);
 
   const handleDragStart = (event: DragStartEvent) => {
+    if (preparedDesktop.pending) return;
     dropAnimations.current.forEach((animation) => animation.cancel());
     dropAnimations.current = [];
     setActiveDragId(String(event.active.id));
   };
   const handleDragEnd = (event: DragEndEvent) => {
     setActiveDragId(null);
+    if (preparedDesktop.pending) return;
     const activeId = String(event.active.id);
     const overId = String(event.over?.id ?? '');
     if (!overId || activeId === overId) return;
@@ -463,6 +520,7 @@ export const AppManagerMain: React.FC = () => {
       )
     );
     const reordered = arrayMove(visibleTools, oldIndex, newIndex).map((tool) => tool.id);
+    if (viewMode === 'all' && applicationSort !== 'default') saveApplicationSort('default');
     const visibleIds = new Set(reordered);
     let index = 0;
     // A category drag replaces only its visible slots in the full Store order.
@@ -505,64 +563,86 @@ export const AppManagerMain: React.FC = () => {
   );
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      {isScanning && detectedTools.length === 0 ? (
-        <div className={gridClass}>
-          {Array.from({ length: 8 }).map((_, i) => (
+    <div className="flex-1 flex flex-col overflow-hidden" aria-busy={initialLoading || undefined}>
+      {viewMode === 'all' && (
+        <div className="mb-4 flex shrink-0 justify-end gap-2">
+          <SearchField
+            value={searchQuery}
+            onChange={setSearchQuery}
+            label={t('aiDesktop.search')}
+            clearLabel={t('plugins.clear')}
+          />
+          <MiniSelect
+            value={applicationSort}
+            onChange={(value) => saveApplicationSort(value as ApplicationSort)}
+            options={[
+              { id: 'default', label: t('aiDesktop.sortDefault') },
+              { id: 'name', label: t('aiDesktop.sortName') },
+              { id: 'date', label: t('aiDesktop.sortDate') },
+            ]}
+            className="w-[100px] shrink-0 [&>button]:h-9 [&>button]:py-0"
+          />
+        </div>
+      )}
+      {initialLoading ? (
+        <div
+          className={gridClass}
+          style={{ visibility: skeletonKey === loadingKey ? 'visible' : 'hidden' }}
+        >
+          {Array.from({ length: candidateTools.length || 8 }).map((_, i) => (
             <div
               key={i}
-              className="flex flex-col items-center gap-1.5 px-2 py-3 rounded-xl animate-pulse"
+              className="flex flex-col items-center gap-1.5 border-2 border-transparent px-1.5 py-3 rounded-xl animate-pulse motion-reduce:animate-none"
             >
               <span className="w-14 h-14 rounded-xl bg-cyber-border/30" />
-              <span className="w-12 h-3 bg-cyber-border/30 rounded" />
+              <span className="flex h-8 items-center">
+                <span className="w-12 h-3 bg-cyber-border/30 rounded" />
+              </span>
             </div>
           ))}
         </div>
       ) : (
         <div key={viewMode} className="flex min-h-0 flex-1 flex-col">
+          {viewMode === 'all' && systemError && (
+            <p role="status" className="mb-3 text-sm text-red-400">
+              {systemError}
+            </p>
+          )}
+          {viewMode === 'all' && installed.length > 0 && candidateTools.length === 0 && (
+            <p className="py-10 text-center text-sm text-cyber-text-secondary">
+              {t('aiDesktop.noSearchResults')}
+            </p>
+          )}
           {/* Install view — category tabs filter the uninstalled apps. */}
           {viewMode === 'install' && uninstalled.length > 0 && (
-            <div ref={categoryTabsRef} className="relative mb-5 flex shrink-0 flex-wrap gap-1">
-              <button
-                onClick={() => setActiveUninstalledCat('ALL')}
-                aria-pressed={activeUninstalledCat === 'ALL'}
-                className={`border-b-2 border-transparent px-3 py-1.5 text-[14px] font-bold transition-colors outline-none ${
-                  activeUninstalledCat === 'ALL'
-                    ? 'text-cyber-text'
-                    : 'text-cyber-text-secondary hover:text-cyber-text'
-                }`}
-              >
-                {t('toolCat.all')}
-              </button>
-              {uninstalledCats.map((cat) => (
-                <button
-                  key={cat}
-                  onClick={() => setActiveUninstalledCat(cat)}
-                  aria-pressed={activeUninstalledCat === cat}
-                  className={`border-b-2 border-transparent px-3 py-1.5 text-[14px] font-bold transition-colors outline-none ${
-                    activeUninstalledCat === cat
-                      ? 'text-cyber-text'
-                      : 'text-cyber-text-secondary hover:text-cyber-text'
-                  }`}
-                >
-                  {t(catLabelKey(cat))}
-                </button>
-              ))}
-              <span
-                ref={categoryUnderlineRef}
-                aria-hidden="true"
-                className="pointer-events-none absolute left-0 top-0 h-0.5 bg-cyber-border transition-[transform,width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
-                style={{ visibility: 'hidden' }}
-              />
-            </div>
+            <UnderlineTabs
+              items={storeTabs}
+              active={activeUninstalledCat}
+              onSelect={setActiveUninstalledCat}
+              label={t('aiDesktop.installView')}
+              className="mb-5"
+            />
           )}
           <div className="min-h-0 flex-1 overflow-y-auto">
             {/* Installed — flat draggable grid, no section header (per spec) */}
-            {viewMode === 'desktop' && installedOrdered.length > 0 && <div>{sortableGrid}</div>}
-            {viewMode === 'install' && uninstalled.length > 0 && <section>{sortableGrid}</section>}
-            {(viewMode === 'desktop' ? installed.length === 0 : uninstalled.length === 0) && (
+            {viewMode !== 'install' && installedOrdered.length > 0 && <div>{sortableGrid}</div>}
+            {viewMode === 'install' && uninstalled.length > 0 && (
+              <section
+                role="tabpanel"
+                aria-label={storeTabs.find((tab) => tab.id === activeUninstalledCat)?.label}
+              >
+                {sortableGrid}
+              </section>
+            )}
+            {(viewMode === 'install' ? uninstalled.length === 0 : installed.length === 0) && (
               <p className="py-12 text-center text-sm text-cyber-text-secondary">
-                {t(viewMode === 'desktop' ? 'aiDesktop.emptyDesktop' : 'aiDesktop.emptyInstall')}
+                {t(
+                  viewMode === 'all'
+                    ? 'aiDesktop.emptyAll'
+                    : viewMode === 'desktop'
+                      ? 'aiDesktop.emptyDesktop'
+                      : 'aiDesktop.emptyInstall'
+                )}
               </p>
             )}
           </div>
@@ -590,19 +670,6 @@ interface ModelListSectionProps {
   t: (key: TKey) => string;
 }
 
-function isModelCompatibleWithTool(
-  model: ModelConfig,
-  toolProtocols: string[],
-  selectedTool: string | null
-): boolean {
-  const requiresResponses = selectedTool === 'codex' || selectedTool === 'chatgptdesktop';
-  if (requiresResponses && model.internalId === 'local-server') return false;
-
-  const hasOpenAI = toolProtocols.includes('openai') && !!model.baseUrl;
-  const hasAnthropic = toolProtocols.includes('anthropic') && !!model.anthropicUrl;
-  return hasOpenAI || hasAnthropic;
-}
-
 export const ModelListSection: React.FC<ModelListSectionProps> = ({
   smartRouterEnabled = true,
   selectedToolData,
@@ -626,7 +693,7 @@ export const ModelListSection: React.FC<ModelListSectionProps> = ({
   const { smartRouterModels, localModels, cloudModels } = useMemo(() => {
     const compatible = userModels.filter(
       (model) =>
-        isModelCompatibleWithTool(model, toolProtocols, selectedTool) &&
+        directModelProtocol(model, selectedTool, toolProtocols) &&
         (!isSmartRouterId(model.internalId) || smartRouterEnabled)
     );
     return {
@@ -640,21 +707,8 @@ export const ModelListSection: React.FC<ModelListSectionProps> = ({
 
   const renderModelCard = (model: (typeof userModels)[0], badge?: 'smart' | 'local') => {
     const isSelected = selectedTool ? toolModelConfig[selectedTool] === model.internalId : false;
-    const modelHasBoth = !!(model.baseUrl && model.anthropicUrl);
-    // Use the same default as applyModelConfig: a model with one URL uses that
-    // URL's protocol; a model with both URLs follows the tool's first protocol.
-    const currentProtocol = modelHasBoth
-      ? toolProtocols[0] === 'anthropic'
-        ? 'anthropic'
-        : 'openai'
-      : model.anthropicUrl
-        ? 'anthropic'
-        : 'openai';
-
-    const displayUrl =
-      currentProtocol === 'anthropic'
-        ? model.anthropicUrl || model.baseUrl
-        : model.baseUrl || model.anthropicUrl;
+    const currentProtocol = directModelProtocol(model, selectedTool, toolProtocols);
+    const displayUrl = currentProtocol === 'anthropic' ? model.anthropicUrl : model.baseUrl;
     const apiPath = (() => {
       try {
         const url = new URL(displayUrl || '');
@@ -667,30 +721,32 @@ export const ModelListSection: React.FC<ModelListSectionProps> = ({
 
     return (
       <ModelListCard
+        compact
         key={model.internalId}
         model={model}
         selected={isSelected}
         subtitle={isSmartRouterId(model.internalId) ? apiPath : undefined}
         onSelect={() => selectedTool && handleSelectModel(selectedTool, model.internalId)}
-        selection={
-          <div
-            className={`w-[16px] h-[16px] rounded-full border-2 flex items-center justify-center ${
-              isSelected ? 'border-cyber-accent' : 'border-cyber-border'
-            }`}
-          >
-            {isSelected && <div className="w-[8px] h-[8px] rounded-full bg-cyber-accent" />}
-          </div>
-        }
+        selection={null}
         badge={
           badge && (
             <span
-              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+              className={`shrink-0 text-[10px] font-medium leading-none ${
                 badge === 'smart'
-                  ? 'bg-cyber-accent/10 text-cyber-accent'
-                  : 'bg-cyber-text/10 text-cyber-text-secondary'
+                  ? 'text-cyber-accent'
+                  : 'rounded px-1.5 py-0.5 bg-cyber-text/10 text-cyber-text-secondary'
               }`}
             >
               {t(badge === 'smart' ? 'agent.badge.smart' : 'agent.badge.local')}
+            </span>
+          )
+        }
+        secondaryBadge={
+          badge === 'smart' &&
+          selectedTool &&
+          SMART_ROUTER_SWITCH_TOOLS.has(selectedTool) && (
+            <span className="model-switch-label shrink-0 text-[10px] font-medium leading-none text-emerald-700">
+              {t('agent.badge.switch')}
             </span>
           )
         }
@@ -740,49 +796,42 @@ export const ModelListSection: React.FC<ModelListSectionProps> = ({
     const iconSrc = getModelIcon(ep.name, ep.modelId);
 
     return (
-      <div
-        className={`relative overflow-hidden p-3 rounded-card cursor-pointer transition-colors flex items-center gap-3 border ${
-          isOfficialPending
-            ? 'bg-cyber-elevated border-transparent'
-            : 'bg-cyber-surface border-transparent hover:bg-cyber-elevated'
+      <BrandRow
+        iconSrc={iconSrc}
+        disabled={false}
+        className={`h-14 px-[11px] py-1 rounded-card cursor-default flex items-center gap-3 border-2 ${
+          isOfficialPending ? 'is-selected' : 'border-transparent'
         }`}
         onClick={() => selectedTool && handleSelectModel(selectedTool, officialSentinel)}
       >
         <div className="relative z-10 flex items-center gap-3 flex-shrink-0">
-          <div
-            className={`w-[16px] h-[16px] rounded-full border-2 flex items-center justify-center ${
-              isOfficialPending ? 'border-cyber-accent' : 'border-cyber-border'
-            }`}
-          >
-            {isOfficialPending && <div className="w-[8px] h-[8px] rounded-full bg-cyber-accent" />}
-          </div>
           {iconSrc ? (
             <img
               src={iconSrc}
               alt=""
-              className="w-6 h-6"
+              className="brand-row-logo w-8 h-8 object-contain"
               onError={(e) => {
                 (e.target as HTMLImageElement).style.display = 'none';
               }}
             />
           ) : (
-            <div className="w-6 h-6 rounded bg-cyber-text/15 flex items-center justify-center text-cyber-text">
-              <BoxIcon size={14} />
+            <div className="w-8 h-8 rounded bg-cyber-text/15 flex items-center justify-center text-cyber-text">
+              <BoxIcon size={24} />
             </div>
           )}
         </div>
-        <div className="relative z-10 flex-1 min-w-0 flex flex-col justify-center min-h-[2.5rem] py-0.5">
+        <div className="relative z-10 flex-1 min-w-0 grid grid-cols-[minmax(0,1fr)] auto-rows-[16px] items-center">
           <div className="flex items-center gap-2">
             <div className="text-sm font-bold truncate leading-none flex-1 min-w-0">{ep.name}</div>
             <span className="text-xs font-mono text-cyber-text-secondary/60 flex-shrink-0 pointer-events-none select-none">
               {t('agent.restore')}
             </span>
           </div>
-          <div className="text-[10px] text-cyber-text-secondary truncate leading-tight mt-1 opacity-70">
+          <div className="text-[10px] text-cyber-text-secondary truncate leading-tight opacity-70">
             {apiPath}
           </div>
         </div>
-      </div>
+      </BrandRow>
     );
   };
 
@@ -797,13 +846,13 @@ export const ModelListSection: React.FC<ModelListSectionProps> = ({
   if (isEmpty) {
     const [before, after] = t('agent.noModelsHint').split('{modelNexus}');
     return (
-      <div className="flex h-full items-center justify-center text-center">
-        <p className="text-base text-cyber-text-secondary font-mono leading-relaxed">
+      <AppPanelNotice>
+        <p>
           {before}
-          <span className="text-cyber-text font-bold">{t('nav.modelNexus')}</span>
+          <span className="font-semibold text-cyber-text">{t('nav.modelNexus')}</span>
           {after}
         </p>
-      </div>
+      </AppPanelNotice>
     );
   }
 
@@ -836,7 +885,7 @@ export const CodexAccountSection: React.FC<{ showDivider?: boolean }> = ({
   } = useAppManager();
 
   return (
-    <section>
+    <AccountSection>
       <AccountSectionButton
         iconSrc="/icons/tools/codex.svg"
         busy={isAddingCodexAccount}
@@ -861,7 +910,6 @@ export const CodexAccountSection: React.FC<{ showDivider?: boolean }> = ({
                 selected={selectedCodexAccountId === account.id}
                 email={account.email}
                 plan={planLabel}
-                widePlan={planLabel.length >= 8}
                 planPrefix={
                   account.subscriptionEndAt ? (
                     <QuotaCountdown resetAt={account.subscriptionEndAt} compact />
@@ -876,24 +924,19 @@ export const CodexAccountSection: React.FC<{ showDivider?: boolean }> = ({
                   !account.quotaWindows?.some((window) => window.remainingPercent != null) &&
                   quotaPercent == null ? undefined : account.quotaWindows &&
                     account.quotaWindows.length > 1 ? (
-                    <span className="flex h-[16px] min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-[11px] font-semibold leading-[16px] text-cyber-text">
-                      {account.quotaWindows.map((window, index) => (
-                        <span key={index} className="flex flex-shrink-0 items-center">
-                          {window.remainingPercent}%
-                          <QuotaCountdown resetAt={window.resetAt} compact small parenthesized />
-                        </span>
-                      ))}
-                    </span>
+                    <AccountQuotaWindows windows={account.quotaWindows} />
                   ) : (
-                    <span className="flex h-[16px] items-center justify-between">
-                      <span className="h-1.5 min-w-[56px] max-w-[80px] flex-1 overflow-hidden rounded-full bg-cyber-border">
+                    <span
+                      className={`flex h-[16px] items-center justify-between ${quotaTextClass(quotaPercent)}`}
+                    >
+                      <span className="h-1.5 min-w-[56px] max-w-[80px] flex-1 overflow-hidden rounded-full account-quota-track">
                         <span
                           className="quota-progress-fill block h-full rounded-full bg-cyber-bg"
                           style={{ width: `${quotaPercent ?? 0}%` }}
                         />
                       </span>
                       <span className="ml-[6px] w-[30px] flex-shrink-0 text-right text-[12px] font-semibold leading-[16px] text-cyber-text">
-                        {quotaPercent == null ? '—' : `${quotaPercent}%`}
+                        <QuotaPercent percent={quotaPercent} />
                       </span>
                       <QuotaCountdown resetAt={quotaResetAt} />
                     </span>
@@ -905,7 +948,7 @@ export const CodexAccountSection: React.FC<{ showDivider?: boolean }> = ({
         </div>
       )}
       {showDivider && <ModelSwitchDivider />}
-    </section>
+    </AccountSection>
   );
 };
 
@@ -927,6 +970,7 @@ export const AppManagerPanel: React.FC = () => {
   } = useModelNexus();
   const {
     selectedToolData,
+    viewMode,
     selectedTool,
     userModels,
     toolModelConfig,
@@ -960,8 +1004,51 @@ export const AppManagerPanel: React.FC = () => {
     dsh1mMode,
     setDshCapability,
     isLaunching,
+    refreshSelectedTool,
+    isRefreshingSelectedTool,
+    claimSelectedTool,
+    warmUpSelectedTool,
+    selectedToolAction,
   } = useAppManager();
 
+  const activePage = useNavigationStore((state) => state.activePage);
+  const libraryTool =
+    activePage === 'apps' && viewMode === 'desktop' && selectedToolData?.installed
+      ? selectedToolData
+      : undefined;
+  const kinds = libraryKinds(libraryTool?.id);
+  const [librarySelection, setLibrarySelection] = useState<{
+    toolId?: string;
+    tab: 'model' | LibraryKind;
+  }>({ tab: 'model' });
+  const [resourceRevision, setResourceRevision] = useState(0);
+  if (librarySelection.toolId !== libraryTool?.id) {
+    setLibrarySelection({ toolId: libraryTool?.id, tab: 'model' });
+  }
+  const resourceTab =
+    libraryTool && librarySelection.toolId === libraryTool.id && librarySelection.tab !== 'model'
+      ? librarySelection.tab
+      : null;
+
+  const applicationDetails = useApplicationDetails(selectedToolData);
+  const [readyApplication, setReadyApplication] = useState<{
+    tool: LocalTool;
+    details: ReturnType<typeof useApplicationDetails>;
+  } | null>(null);
+  if (readyApplication && !selectedToolData?.systemAppId) setReadyApplication(null);
+  if (
+    selectedToolData?.systemAppId &&
+    !applicationDetails.loading &&
+    readyApplication?.tool !== selectedToolData
+  ) {
+    setReadyApplication({ tool: selectedToolData, details: applicationDetails });
+  }
+  // Keep one coherent identity and its values until the next app's details are ready.
+  const pendingApplication = selectedToolData?.systemAppId && applicationDetails.loading;
+  const panelTool =
+    pendingApplication && readyApplication ? readyApplication.tool : selectedToolData;
+  const panelDetails =
+    pendingApplication && readyApplication ? readyApplication.details : applicationDetails;
   const isClaudeDesktopApp = selectedTool === 'claudedesktop';
   const isClaudeCodeApp = selectedTool === 'claudecode';
   const isZCodeApp = selectedTool === 'zcode';
@@ -980,11 +1067,21 @@ export const AppManagerPanel: React.FC = () => {
     isQoderTool ||
     isDshTool ||
     isWorkBuddyApp;
+  const supportsWarmUp = isClaudeCodeApp || isClaudeDesktopApp;
+  const supportsClaim =
+    selectedTool === 'workbuddy' ||
+    selectedTool === 'traecn' ||
+    isMinimaxTool ||
+    isQoderTool ||
+    selectedTool === 'dumate' ||
+    selectedTool === 'doubaowork' ||
+    selectedTool === 'dola' ||
+    selectedTool === 'codearts';
   const showCodexAccounts = selectedTool === 'codex' || selectedTool === 'chatgptdesktop';
   const selectedToolProtocols = selectedToolData?.apiProtocol || ['openai', 'anthropic'];
   const hasVisibleModels = userModels.some(
     (model) =>
-      isModelCompatibleWithTool(model, selectedToolProtocols, selectedTool) &&
+      directModelProtocol(model, selectedTool, selectedToolProtocols) &&
       (!isSmartRouterId(model.internalId) || smartRouterEnabled)
   );
 
@@ -996,133 +1093,198 @@ export const AppManagerPanel: React.FC = () => {
       ? claudeCodeWebSearch
       : isZCodeApp
         ? zcodeWebSearch
-        : isSmartRouterId(toolModelConfig[selectedTool ?? ''])
-          ? false
-          : codexWebSearch;
-  const routingControls = (show1mToggle || showWebSearchToggle || showImageToggle) && (
-    <div className="px-3 flex flex-wrap items-center gap-2">
-      {showWebSearchToggle && (
-        <RoutingToggle
-          key="web-search"
-          label={t('agent.codexWebSearchLabel')}
-          hint={t('agent.codexWebSearchHint')}
-          checked={webSearchValue}
-          disabled={
-            isLaunching ||
-            (showCodexAccounts && isSmartRouterId(toolModelConfig[selectedTool ?? '']))
-          }
-          onChange={
-            showCodexAccounts
-              ? setCodexWebSearch
-              : isZCodeApp
-                ? (value) => setZCodeCapability('webSearch', value)
-                : (value) =>
-                    setClaudeWebSearch(isClaudeDesktopApp ? 'claudedesktop' : 'claudecode', value)
-          }
-        />
-      )}
-      {showImageToggle && (
-        <RoutingToggle
-          label="image"
-          hint={t('agent.imageInputHint')}
-          checked={
-            isZCodeApp
-              ? zcodeImageInput
-              : isMimoTool
-                ? mimoImageInput
-                : isMinimaxTool
-                  ? minimaxImageInput
-                  : isQoderTool
-                    ? qoderImageInput
-                    : isDshTool
-                      ? dshImageInput
-                      : workBuddyImageInput
-          }
-          disabled={isLaunching}
-          onChange={
-            isZCodeApp
-              ? (value) => setZCodeCapability('imageInput', value)
-              : isMimoTool
-                ? (value) => setMimoCapability('imageInput', value)
-                : isMinimaxTool
-                  ? (value) => setMinimaxCapability('imageInput', value)
-                  : isQoderTool
-                    ? (value) => setQoderCapability('imageInput', value)
-                    : isDshTool
-                      ? (value) => setDshCapability('imageInput', value)
-                      : setWorkBuddyImageInput
-          }
-        />
-      )}
-      {show1mToggle && (
-        <RoutingToggle
-          key="1m"
-          label="1M"
-          hint={t(
-            isMimoTool || isMinimaxTool || isQoderTool || isDshTool || isWorkBuddyApp
-              ? 'agent.oneMContextHint'
-              : 'agent.claude1mHint'
-          )}
-          checked={
-            isMimoTool
-              ? mimo1mMode
-              : isMinimaxTool
-                ? minimax1mMode
-                : isQoderTool
-                  ? qoder1mMode
-                  : isDshTool
-                    ? dsh1mMode
-                    : isWorkBuddyApp
-                      ? workBuddy1mMode
-                      : isClaudeDesktopApp
-                        ? claudeDesktop1mMode
-                        : claude1mMode
-          }
-          onChange={
-            isMimoTool
-              ? (value) => setMimoCapability('oneMContext', value)
-              : isMinimaxTool
-                ? (value) => setMinimaxCapability('oneMContext', value)
-                : isQoderTool
-                  ? (value) => setQoderCapability('oneMContext', value)
-                  : isDshTool
-                    ? (value) => setDshCapability('oneMContext', value)
-                    : isWorkBuddyApp
-                      ? setWorkBuddy1mMode
-                      : isClaudeDesktopApp
-                        ? setClaudeDesktop1mMode
-                        : setClaude1mMode
-          }
-          disabled={isLaunching}
-        />
-      )}
-    </div>
+        : codexWebSearch;
+  const capabilityToggles: CapabilityToggle[] = [];
+  if (showWebSearchToggle)
+    capabilityToggles.push({
+      label: t('agent.codexWebSearchLabel'),
+      hint: t('agent.codexWebSearchHint'),
+      checked: webSearchValue,
+      onChange: showCodexAccounts
+        ? setCodexWebSearch
+        : isZCodeApp
+          ? (value) => setZCodeCapability('webSearch', value)
+          : (value) =>
+              setClaudeWebSearch(isClaudeDesktopApp ? 'claudedesktop' : 'claudecode', value),
+    });
+  if (showImageToggle)
+    capabilityToggles.push({
+      label: 'Image',
+      hint: t('agent.imageInputHint'),
+      checked: isZCodeApp
+        ? zcodeImageInput
+        : isMimoTool
+          ? mimoImageInput
+          : isMinimaxTool
+            ? minimaxImageInput
+            : isQoderTool
+              ? qoderImageInput
+              : isDshTool
+                ? dshImageInput
+                : workBuddyImageInput,
+      onChange: isZCodeApp
+        ? (value) => setZCodeCapability('imageInput', value)
+        : isMimoTool
+          ? (value) => setMimoCapability('imageInput', value)
+          : isMinimaxTool
+            ? (value) => setMinimaxCapability('imageInput', value)
+            : isQoderTool
+              ? (value) => setQoderCapability('imageInput', value)
+              : isDshTool
+                ? (value) => setDshCapability('imageInput', value)
+                : setWorkBuddyImageInput,
+    });
+  if (show1mToggle)
+    capabilityToggles.push({
+      label: '1M',
+      hint: t(
+        isMimoTool || isMinimaxTool || isQoderTool || isDshTool || isWorkBuddyApp
+          ? 'agent.oneMContextHint'
+          : 'agent.claude1mHint'
+      ),
+      checked: isMimoTool
+        ? mimo1mMode
+        : isMinimaxTool
+          ? minimax1mMode
+          : isQoderTool
+            ? qoder1mMode
+            : isDshTool
+              ? dsh1mMode
+              : isWorkBuddyApp
+                ? workBuddy1mMode
+                : isClaudeDesktopApp
+                  ? claudeDesktop1mMode
+                  : claude1mMode,
+      onChange: isMimoTool
+        ? (value) => setMimoCapability('oneMContext', value)
+        : isMinimaxTool
+          ? (value) => setMinimaxCapability('oneMContext', value)
+          : isQoderTool
+            ? (value) => setQoderCapability('oneMContext', value)
+            : isDshTool
+              ? (value) => setDshCapability('oneMContext', value)
+              : isWorkBuddyApp
+                ? setWorkBuddy1mMode
+                : isClaudeDesktopApp
+                  ? setClaudeDesktop1mMode
+                  : setClaude1mMode,
+    });
+  const routingControls = capabilityToggles.length > 0 && (
+    <CapabilityToggles toggles={capabilityToggles} disabled={isLaunching} />
+  );
+  const accountPanel =
+    selectedTool === 'manus' || selectedTool === 'cue' ? (
+      <ManusAccountSection tool={selectedTool} />
+    ) : selectedTool === 'antigravity' || selectedTool === 'antigravitydesktop' ? (
+      <AntigravityAccountSection />
+    ) : selectedTool === 'grokbot' || selectedTool === 'cursor' || selectedTool === 'cursorcli' ? (
+      <CursorAccountSection tool={selectedTool} />
+    ) : selectedTool === 'kirocrew' || selectedTool === 'kirocli' ? (
+      <KiroAccountSection />
+    ) : selectedTool === 'trae' || selectedTool === 'traecn' ? (
+      <TraeAccountSection />
+    ) : selectedTool === 'devin' || selectedTool === 'devincli' ? (
+      <DevinAccountSection />
+    ) : selectedTool === 'doubaowork' || selectedTool === 'dola' ? (
+      <DoubaoAccountSection />
+    ) : selectedTool === 'dumate' ? (
+      <DuMateAccountSection />
+    ) : selectedTool === 'qwenwork' || selectedTool === 'qwenworkcn' ? (
+      <QwenWorkAccountSection />
+    ) : null;
+  const detailsIncludeActions =
+    !!selectedToolData?.systemAppId || (!!selectedToolData?.noModelConfig && !accountPanel);
+  const applicationActions = panelTool && (
+    <ApplicationActions
+      tool={panelTool}
+      directory={panelDetails.directory}
+      path={panelDetails.data?.path}
+      launchTarget={panelDetails.data?.launchTarget}
+      configurationPaths={panelDetails.configurationPaths}
+      disabled={isLaunching || applicationDetails.loading}
+    />
   );
 
   return (
-    <>
+    <div className="app-manager-panel flex h-full min-h-0 flex-col">
       {/* Header */}
-      <div className="h-10 px-2 flex items-center justify-between bg-transparent">
-        <div className="flex gap-1">
-          <span className="px-3 py-1.5 text-xs font-bold text-cyber-text">
-            {t('agent.currentSelection')}
-          </span>
+      <div className="flex h-10 items-center justify-between gap-2 bg-transparent px-2">
+        <span
+          className={`min-w-0 truncate py-1.5 text-sm font-semibold text-cyber-text ${detailsIncludeActions ? 'px-3' : ''}`}
+        >
+          {panelTool ? toolDisplayName(panelTool, locale) : ''}
+        </span>
+        <div className="flex shrink-0 items-center gap-1">
+          {!resourceTab && supportsWarmUp && (
+            <button
+              type="button"
+              aria-label={t('agent.warmUpAccount')}
+              disabled={selectedToolAction !== null || isRefreshingSelectedTool}
+              onClick={() => void warmUpSelectedTool()}
+              className="account-icon-button flex h-7 w-7 items-center justify-center rounded-full transition-colors hover:bg-cyber-elevated/45"
+            >
+              <Zap size={12} className={selectedToolAction === 'warmUp' ? 'animate-pulse' : ''} />
+            </button>
+          )}
+          {!resourceTab && supportsClaim && (
+            <button
+              type="button"
+              aria-label={t('accountCenter.claimAll')}
+              disabled={selectedToolAction !== null || isRefreshingSelectedTool}
+              onClick={() => void claimSelectedTool()}
+              className="account-icon-button flex h-7 w-7 items-center justify-center rounded-full transition-colors hover:bg-cyber-elevated/45"
+            >
+              <Gift size={12} className={selectedToolAction === 'claim' ? 'animate-pulse' : ''} />
+            </button>
+          )}
+          {!selectedToolData?.systemAppId && (
+            <button
+              type="button"
+              aria-label={t('btn.refresh')}
+              disabled={
+                !selectedToolData || isRefreshingSelectedTool || selectedToolAction !== null
+              }
+              onClick={() => {
+                if (resourceTab) setResourceRevision((value) => value + 1);
+                else void refreshSelectedTool();
+              }}
+              className={`account-icon-button flex h-7 w-7 items-center justify-center rounded-full transition-colors hover:bg-cyber-elevated/45 ${!selectedToolData ? 'disabled:opacity-40' : ''}`}
+            >
+              <RefreshCw size={12} className={isRefreshingSelectedTool ? 'animate-spin' : ''} />
+            </button>
+          )}
         </div>
-        {selectedToolData && (
-          <span className="text-[10px] text-cyber-text">
-            {toolDisplayName(selectedToolData, locale)}
-          </span>
-        )}
       </div>
 
-      <div className="flex-1 p-2 overflow-y-auto">
-        {selectedToolData ? (
+      {kinds.length > 0 && (
+        <AppLibraryTabs
+          kinds={kinds}
+          active={resourceTab ?? 'model'}
+          onSelect={(tab) => setLibrarySelection({ toolId: libraryTool?.id, tab })}
+        />
+      )}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 pb-2 pt-0">
+        {resourceTab && libraryTool ? (
+          <AppLibraryPanel
+            key={libraryTool.id + '/' + resourceTab}
+            tool={libraryTool}
+            kind={resourceTab}
+            revision={resourceRevision}
+          />
+        ) : selectedToolData ? (
           // Not installed yet — offer the tool's website or repository
           // alongside the bottom bar's one-click install action.
-          !selectedToolData.installed ? (
+          selectedToolData.systemAppId && panelTool ? (
+            <ApplicationDetailsPanel
+              tool={panelTool}
+              state={{ ...panelDetails, loading: applicationDetails.loading }}
+            >
+              {applicationActions}
+            </ApplicationDetailsPanel>
+          ) : !selectedToolData.installed ? (
             selectedToolData.website && (
-              <div className="h-full flex flex-col items-center justify-center gap-2 px-3 text-center">
-                <p className="text-sm text-cyber-text-secondary leading-relaxed">
+              <AppPanelNotice>
+                <p>
                   {t(
                     /^https?:\/\/(?:www\.)?github\.com(?:\/|$)/i.test(selectedToolData.website)
                       ? 'aiDesktop.githubRepository'
@@ -1147,35 +1309,16 @@ export const AppManagerPanel: React.FC = () => {
                   </span>
                   <ExternalLink size={13} className="flex-shrink-0" aria-hidden="true" />
                 </a>
-              </div>
+              </AppPanelNotice>
             )
-          ) : selectedTool === 'manus' || selectedTool === 'cue' ? (
-            <ManusAccountSection tool={selectedTool} />
-          ) : selectedTool === 'antigravity' || selectedTool === 'antigravitydesktop' ? (
-            <AntigravityAccountSection />
-          ) : selectedTool === 'grokbot' || selectedTool === 'cursor' ? (
-            <CursorAccountSection tool={selectedTool} />
-          ) : selectedTool === 'kirocrew' || selectedTool === 'kirocli' ? (
-            <KiroAccountSection />
-          ) : selectedTool === 'trae' || selectedTool === 'traecn' ? (
-            <TraeAccountSection />
-          ) : selectedTool === 'devin' || selectedTool === 'devincli' ? (
-            <DevinAccountSection />
-          ) : selectedTool === 'doubaowork' || selectedTool === 'dola' ? (
-            <DoubaoAccountSection />
-          ) : selectedTool === 'dumate' ? (
-            <DuMateAccountSection />
-          ) : selectedTool === 'qwenwork' || selectedTool === 'qwenworkcn' ? (
-            <QwenWorkAccountSection />
+          ) : accountPanel ? (
+            accountPanel
           ) : selectedToolData.noModelConfig ? (
-            <div className="h-full flex flex-col items-center justify-center gap-3 text-center">
-              <BoxIcon size={28} className="text-cyber-text opacity-25" />
-              <p className="text-base text-cyber-text-secondary font-mono leading-relaxed">
-                {t('agent.noModelConfig')}
-              </p>
-            </div>
+            <ApplicationDetailsPanel tool={selectedToolData} state={applicationDetails}>
+              {applicationActions}
+            </ApplicationDetailsPanel>
           ) : (
-            <div className="flex h-full flex-col gap-2">
+            <div className="flex flex-col gap-2">
               {selectedTool === 'opendesign' && <OpenDesignAccountSection showDivider />}
               {selectedTool === 'codearts' && (
                 <CodeArtsAccountSection showDivider={hasVisibleModels} />
@@ -1184,6 +1327,9 @@ export const AppManagerPanel: React.FC = () => {
                 <CodexAccountSection showDivider={hasVisibleModels || showWebSearchToggle} />
               )}
               {selectedTool === 'dsh' && <DeepSeekAccountSection showDivider={hasVisibleModels} />}
+              {selectedTool === 'commandcode' && (
+                <CommandCodeAccountSection showDivider={hasVisibleModels} />
+              )}
               {selectedTool === 'grok' && <GrokAccountSection showDivider={hasVisibleModels} />}
               {(selectedTool === 'cline' || selectedTool === 'clinedesktop') && (
                 <ClineAccountSection showDivider={hasVisibleModels} />
@@ -1214,7 +1360,16 @@ export const AppManagerPanel: React.FC = () => {
                 <ClaudeCodeAccountSection desktop showDivider={hasVisibleModels || show1mToggle} />
               )}
               {routingControls}
-              <div className="flex-1">
+              <div>
+                {selectedTool &&
+                  selectedToolData.installed &&
+                  SMART_ROUTER_SWITCH_TOOLS.has(selectedTool) && (
+                    <CustomSwitchEntry
+                      key={selectedTool}
+                      toolId={selectedTool}
+                      toolName={toolDisplayName(selectedToolData, locale)}
+                    />
+                  )}
                 <ModelListSection
                   smartRouterEnabled={smartRouterEnabled}
                   selectedToolData={selectedToolData}
@@ -1247,12 +1402,13 @@ export const AppManagerPanel: React.FC = () => {
             </div>
           )
         ) : (
-          <div className="h-full flex items-center justify-center">
-            <p className="text-cyber-text-secondary text-center">{t('agent.selectTool')}</p>
-          </div>
+          <AppPanelNotice>{t('agent.selectTool')}</AppPanelNotice>
+        )}
+        {!resourceTab && selectedToolData && !detailsIncludeActions && (
+          <div className="pt-2">{applicationActions}</div>
         )}
       </div>
-    </>
+    </div>
   );
 };
 
@@ -1261,7 +1417,6 @@ export const AppManagerPanel: React.FC = () => {
 export const AppManagerBottom: React.FC = () => {
   const { t, locale } = useI18n();
   const activePage = useNavigationStore((s) => s.activePage);
-  const goToMother = useNavigationStore((s) => s.goToMother);
   const {
     viewMode,
     selectedTool,
@@ -1269,6 +1424,7 @@ export const AppManagerBottom: React.FC = () => {
     toolModelConfig,
     selectedCodexAccountId,
     claudeCodeAccounts,
+    commandCodeAccounts,
     claudeDesktopAccounts,
     workBuddyAccounts,
     traeAccounts,
@@ -1302,14 +1458,50 @@ export const AppManagerBottom: React.FC = () => {
     onGoToMother,
   } = useAppManager();
 
+  const [cliSettingsOpen, setCliSettingsOpen] = useState(false);
+  const acquireLocation = `${activePage}/${viewMode}/${selectedTool ?? ''}`;
+  const [acquiringFor, setAcquiringFor] = useState<string | null>(null);
+  const acquiring = acquiringFor === acquireLocation;
+  const acquireGeneration = useRef(0);
+  useEffect(() => {
+    acquireGeneration.current += 1;
+    return () => {
+      acquireGeneration.current += 1;
+    };
+  }, [selectedTool, activePage, viewMode]);
+  const { setApplyError, setSelectedTool } = useAppManager();
+  const bundled = !!selectedTool && isBundledApp(selectedTool);
+  const acquire = async () => {
+    if (!selectedTool || acquiring) return;
+    const generation = acquireGeneration.current;
+    setAcquiringFor(acquireLocation);
+    try {
+      await acquireBuiltinApp(selectedTool);
+      useToolsStore
+        .getState()
+        .setDetectedTools((tools) =>
+          tools.map((tool) => (tool.id === selectedTool ? { ...tool, installed: true } : tool))
+        );
+      if (generation !== acquireGeneration.current) return;
+      useNavigationStore.getState().setAppsTab('desktop');
+      setSelectedTool(selectedTool);
+    } catch (error) {
+      if (generation === acquireGeneration.current) setApplyError(String(error));
+    } finally {
+      setAcquiringFor((pending) => (pending === acquireLocation ? null : pending));
+    }
+  };
   const noModelConfig = !!selectedToolData?.noModelConfig;
+  // This preview has no desktop installer or native launch integration yet.
+  const isCatalogOnly = selectedTool === 'claudeduet';
   // An uninstalled tool flips the primary action to "一键安装" — one click
   // walks the user to the One-Click Install (Mother) page prefilled with the
   // install prompt. Model config / launch are meaningless until the tool is
   // actually on the machine.
   const isUninstalled = !!selectedToolData && !selectedToolData.installed;
   const isInstallAction = isUninstalled || (activePage === 'apps' && viewMode === 'install');
-  const isBuiltInApp = selectedTool === 'reversi' || selectedTool === 'translator';
+  const showCliSettings =
+    selectedToolData?.category === 'CLI Code' && !isCatalogOnly && !isInstallAction;
   const hasModelSelected = !!(selectedTool && toolModelConfig[selectedTool]);
   const codeArtsAccountSelected = selectedTool === 'codearts' && !!codeArtsAccounts.selectedId;
   const hasAccountSelected =
@@ -1328,6 +1520,7 @@ export const AppManagerBottom: React.FC = () => {
     (selectedTool === 'claudecode' && !!claudeCodeAccounts.selectedId) ||
     (selectedTool === 'claudedesktop' && !!claudeDesktopAccounts.selectedId) ||
     (selectedTool === 'dsh' && !!deepSeekAccounts.selectedId) ||
+    (selectedTool === 'commandcode' && !!commandCodeAccounts.selectedId) ||
     (selectedTool === 'grok' && !!grokAccounts.selectedId) ||
     (['cline', 'clinedesktop'].includes(selectedTool ?? '') && !!clineAccounts.selectedId) ||
     ((selectedTool === 'kilo' || selectedTool === 'kilodesktop') && !!kiloAccounts.selectedId) ||
@@ -1336,13 +1529,15 @@ export const AppManagerBottom: React.FC = () => {
     (selectedTool === 'manus' && !!manusAccounts.selectedId) ||
     (selectedTool === 'cue' && !!cueAccounts.selectedId) ||
     (selectedTool === 'grokbot' && !!grokBotAccounts.selectedId) ||
-    (selectedTool === 'cursor' && !!cursorAccounts.selectedId) ||
+    (['cursor', 'cursorcli'].includes(selectedTool ?? '') && !!cursorAccounts.selectedId) ||
     ((selectedTool === 'antigravity' || selectedTool === 'antigravitydesktop') &&
       !!antigravityAccounts.selectedId) ||
     ((selectedTool === 'workbuddy' || selectedTool === 'workbuddyai') &&
       !!workBuddyAccounts.selectedId) ||
     ((selectedTool === 'trae' || selectedTool === 'traecn') && !!traeAccounts.selectedId) ||
     ((selectedTool === 'kirocrew' || selectedTool === 'kirocli') && !!kiroAccounts.selectedId);
+  const launchOptionDisabled = noModelConfig && !hasAccountSelected;
+  const configOptionDisabled = noModelConfig || hasAccountSelected;
   // What will a click actually do?
   //  - "Apply" runs only when the user picked a model AND agreed to the config-write policy.
   //  - "Launch" runs whenever launchAfterApply is on, or unconditionally for desktop/no-config apps.
@@ -1350,10 +1545,8 @@ export const AppManagerBottom: React.FC = () => {
   // forcing model selection just to start a CLI was the long-standing bug.
   const willApply =
     hasAccountSelected || (!noModelConfig && agreedConfigPolicy && hasModelSelected);
-  const willLaunch =
-    launchAfterApply ||
-    noModelConfig ||
-    ['qoder', 'qodercn', 'claudescience'].includes(selectedTool ?? '');
+  const willLaunch = launchAfterApply || (!hasAccountSelected && noModelConfig);
+  const primaryMuted = !selectedToolData || (!isUninstalled && !willApply && !willLaunch);
   const buttonDisabled =
     !selectedToolData ||
     isLaunching ||
@@ -1367,6 +1560,7 @@ export const AppManagerBottom: React.FC = () => {
     (selectedTool === 'dumate' && dumateAccounts.busy) ||
     (['doubaowork', 'dola'].includes(selectedTool ?? '') && doubaoAccounts.busy) ||
     (['qwenwork', 'qwenworkcn'].includes(selectedTool ?? '') && qwenWorkAccounts.busy) ||
+    (selectedTool === 'commandcode' && commandCodeAccounts.busy) ||
     (selectedTool === 'grok' && grokAccounts.busy) ||
     (['cline', 'clinedesktop'].includes(selectedTool ?? '') && clineAccounts.busy) ||
     ((selectedTool === 'kilo' || selectedTool === 'kilodesktop') && kiloAccounts.busy) ||
@@ -1375,13 +1569,17 @@ export const AppManagerBottom: React.FC = () => {
     (selectedTool === 'cue' && cueAccounts.busy) ||
     (selectedTool === 'claudedesktop' && claudeDesktopAccounts.busy) ||
     (selectedTool === 'grokbot' && grokBotAccounts.busy) ||
-    (selectedTool === 'cursor' && cursorAccounts.busy) ||
+    (['cursor', 'cursorcli'].includes(selectedTool ?? '') && cursorAccounts.busy) ||
     ((selectedTool === 'trae' || selectedTool === 'traecn') && traeAccounts.busy) ||
     ((selectedTool === 'kirocrew' || selectedTool === 'kirocli') && kiroAccounts.busy) ||
     (!isUninstalled && !willApply && !willLaunch);
 
   // Uninstalled → install flow; otherwise the existing launch/apply flow.
   const handlePrimaryClick = () => {
+    if (isUninstalled && bundled) {
+      void acquire();
+      return;
+    }
     if (isUninstalled && selectedToolData) {
       onGoToMother(selectedTool!, toolDisplayName(selectedToolData, locale));
       return;
@@ -1392,168 +1590,204 @@ export const AppManagerBottom: React.FC = () => {
   return (
     <div className="flex-shrink-0 flex flex-col mt-2">
       <div className="mx-2 border-t border-cyber-border"></div>
-      <div className="flex items-center justify-end gap-8 px-6 py-5">
+      <div className="flex items-center justify-end gap-8 px-6 pt-5 pb-1">
         {/* Page-aware hint copy: direct Responses clients get a compatibility
             reminder; Claude proxy clients get the keep-running reminder. */}
         <PageAwareHint />
-        {/* Launch button */}
-        <div className="relative w-64 h-14 flex-shrink-0">
-          <button
-            onClick={handlePrimaryClick}
-            disabled={buttonDisabled}
-            className={`w-full h-14 text-lg font-bold font-mono tracking-widest transition-colors rounded-lg cjk-btn border shadow-lg ${
-              buttonDisabled
-                ? 'bg-cyber-border text-cyber-text-secondary border-transparent shadow-none cursor-not-allowed'
-                : 'bg-cyber-accent text-white border-cyber-accent hover:bg-cyber-accent-secondary hover:border-cyber-accent-secondary shadow-cyber-accent/30'
+        <div className="flex shrink-0 self-end items-center gap-8">
+          <div
+            className={`relative w-64 h-14 flex-shrink-0 ${
+              showCliSettings
+                ? `flex rounded-lg ${primaryMuted ? '' : 'shadow-lg shadow-cyber-accent/30'}`
+                : ''
             }`}
           >
-            {isInstallAction
-              ? t('btn.installOneClick')
-              : willLaunch
-                ? t('btn.launchApp')
-                : t('btn.modifyOnly')}
-          </button>
-          {activePage === 'apps' &&
-            selectedToolData?.installed &&
-            !isInstallAction &&
-            !isBuiltInApp && (
-              <button
-                type="button"
-                onClick={() =>
-                  goToMother(
-                    t('mother.hintUninstall').replace(
-                      '{agent}',
-                      toolDisplayName(selectedToolData, locale)
-                    )
-                  )
-                }
-                className="absolute top-full left-1/2 -translate-x-1/2 mt-2 max-w-full whitespace-nowrap text-xs text-cyber-text-secondary hover:text-cyber-accent transition-colors"
+            {!isCatalogOnly && (
+              <DesktopPrimaryButton
+                onClick={handlePrimaryClick}
+                disabled={buttonDisabled || acquiring}
+                muted={primaryMuted}
+                segment={showCliSettings ? 'main' : undefined}
               >
-                {t('mother.hintUninstall').replace(
-                  '{agent}',
-                  toolDisplayName(selectedToolData, locale)
-                )}
-              </button>
+                {isInstallAction
+                  ? bundled
+                    ? t('btn.acquire')
+                    : t('btn.installOneClick')
+                  : willLaunch
+                    ? t('btn.launchApp')
+                    : t('btn.modifyOnly')}
+              </DesktopPrimaryButton>
             )}
-        </div>
-        {/* Reserve the controls' space while installing so the action stays aligned.
-            Apps without model configuration keep the controls visible but disabled. */}
-        <div
-          className={`flex flex-col gap-2 ${
-            isInstallAction
-              ? 'invisible pointer-events-none'
-              : noModelConfig
-                ? 'opacity-40 pointer-events-none'
-                : ''
-          }`}
-        >
-          {/* Apply & Launch checkbox */}
-          <label
-            className="flex items-center gap-2 select-none"
-            onClick={() => {
-              if (!noModelConfig) setLaunchAfterApply(!launchAfterApply);
-            }}
+            {showCliSettings && (
+              <DesktopPrimaryButton
+                aria-label={t('cliLaunch.title')}
+                disabled={isLaunching}
+                muted={primaryMuted}
+                onClick={() => setCliSettingsOpen(true)}
+                segment="end"
+              >
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-y-0 left-0 border-l border-current opacity-30"
+                />
+                <Settings
+                  size={20}
+                  aria-hidden="true"
+                  className={isLaunching ? 'opacity-40' : undefined}
+                />
+              </DesktopPrimaryButton>
+            )}
+          </div>
+          {/* Reserve the controls' space while installing so the action stays aligned.
+            Account selections only need the launch choice; apps without model
+            configuration disable both controls. */}
+          <div
+            className={`flex flex-col gap-2 ${
+              isCatalogOnly || isInstallAction ? 'invisible pointer-events-none' : ''
+            }`}
           >
-            <div
-              className={`w-3.5 h-3.5 border flex items-center justify-center transition-all flex-shrink-0 ${
-                launchAfterApply
-                  ? 'border-cyber-border bg-cyber-text/20'
-                  : 'border-cyber-border hover:border-cyber-text-muted'
+            {/* Apply & Launch checkbox */}
+            <label
+              className={`flex items-center gap-2 select-none ${
+                launchOptionDisabled ? 'opacity-40 pointer-events-none' : ''
               }`}
+              onClick={() => {
+                if (!launchOptionDisabled) setLaunchAfterApply(!launchAfterApply);
+              }}
             >
-              {launchAfterApply && (
-                <svg
-                  width="8"
-                  height="8"
-                  viewBox="0 0 10 10"
-                  fill="none"
-                  className="text-cyber-text"
-                >
-                  <path
-                    d="M2 5L4 7L8 3"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              )}
-            </div>
-            <span
-              className={`text-xs font-mono transition-colors ${launchAfterApply ? 'text-cyber-text' : 'text-cyber-text-secondary'}`}
-            >
-              {t('agent.applyAndLaunch')}
-            </span>
-          </label>
-          {/* Config policy agreement */}
-          <label
-            className="flex items-center gap-2 select-none"
-            onClick={() => {
-              if (!noModelConfig) setAgreedConfigPolicy(!agreedConfigPolicy);
-            }}
-          >
-            <div
-              className={`w-3.5 h-3.5 border flex items-center justify-center transition-all flex-shrink-0 ${
-                agreedConfigPolicy
-                  ? 'border-cyber-border bg-cyber-text/20'
-                  : 'border-cyber-border hover:border-cyber-text-muted'
+              <div
+                className={`w-3.5 h-3.5 border flex items-center justify-center transition-all flex-shrink-0 ${
+                  launchAfterApply
+                    ? 'border-cyber-border bg-cyber-text/20'
+                    : 'border-cyber-border hover:border-cyber-text-muted'
+                }`}
+              >
+                {launchAfterApply && (
+                  <svg
+                    width="8"
+                    height="8"
+                    viewBox="0 0 10 10"
+                    fill="none"
+                    className="text-cyber-text"
+                  >
+                    <path
+                      d="M2 5L4 7L8 3"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </div>
+              <span
+                className={`text-xs font-mono transition-colors ${launchAfterApply ? 'text-cyber-text' : 'text-cyber-text-secondary'}`}
+              >
+                {t('agent.applyAndLaunch')}
+              </span>
+            </label>
+            {/* Config policy agreement */}
+            <label
+              className={`flex items-center gap-2 select-none ${
+                configOptionDisabled ? 'opacity-40 pointer-events-none' : ''
               }`}
+              onClick={() => {
+                if (!configOptionDisabled) setAgreedConfigPolicy(!agreedConfigPolicy);
+              }}
             >
-              {agreedConfigPolicy && (
-                <svg
-                  width="8"
-                  height="8"
-                  viewBox="0 0 10 10"
-                  fill="none"
-                  className="text-cyber-text"
-                >
-                  <path
-                    d="M2 5L4 7L8 3"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              )}
-            </div>
-            <span
-              className={`text-xs font-mono transition-colors ${agreedConfigPolicy ? 'text-cyber-text' : 'text-cyber-text-secondary'}`}
-            >
-              {t('agent.appliedVia')}
-            </span>
-          </label>
+              <div
+                className={`w-3.5 h-3.5 border flex items-center justify-center transition-all flex-shrink-0 ${
+                  agreedConfigPolicy
+                    ? 'border-cyber-border bg-cyber-text/20'
+                    : 'border-cyber-border hover:border-cyber-text-muted'
+                }`}
+              >
+                {agreedConfigPolicy && (
+                  <svg
+                    width="8"
+                    height="8"
+                    viewBox="0 0 10 10"
+                    fill="none"
+                    className="text-cyber-text"
+                  >
+                    <path
+                      d="M2 5L4 7L8 3"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                )}
+              </div>
+              <span
+                className={`text-xs font-mono transition-colors ${agreedConfigPolicy ? 'text-cyber-text' : 'text-cyber-text-secondary'}`}
+              >
+                {t('agent.appliedVia')}
+              </span>
+            </label>
+          </div>
         </div>
       </div>
+      {cliSettingsOpen && selectedTool && (
+        <CliLaunchDialog
+          initialTool={selectedTool}
+          toolLabel={(tool) => toolDisplayName(tool, locale)}
+          onClose={() => setCliSettingsOpen(false)}
+        />
+      )}
     </div>
   );
 };
 
-// Orange instructional copy shown at the bottom-left of the launch row.
-// Branches on activePage so the same AppManagerBottom can serve both
-// "应用桌面" and "我的AI项目" without duplicating the rest of the row.
+// Application launch hints shown at the bottom-left of the launch row.
+const APP_TIP_KEYS = [
+  'hint.cliRecommendation',
+  'hint.appReorder',
+  'hint.smartAccess',
+  'hint.voiceInput',
+  'hint.voiceSelection',
+] as const;
+
+const RandomAppTip: React.FC = () => {
+  const { t } = useI18n();
+  const [tipIndex, setTipIndex] = useState(() => Math.floor(Math.random() * APP_TIP_KEYS.length));
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const offset = 1 + Math.floor(Math.random() * (APP_TIP_KEYS.length - 1));
+      setTipIndex((current) => (current + offset) % APP_TIP_KEYS.length);
+    }, 600_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return <>{t(APP_TIP_KEYS[tipIndex])}</>;
+};
+
 export const PageAwareHint: React.FC = () => {
   const { t } = useI18n();
   const { viewMode, selectedTool } = useAppManager();
-  const activePage = useNavigationStore((s) => s.activePage);
-  const key =
-    activePage === 'myProjects'
-      ? 'hint.myProjects'
-      : viewMode === 'install'
-        ? 'aiDesktop.installHint'
-        : selectedTool === 'chatgptdesktop' || selectedTool === 'codex'
-          ? 'hint.responsesRequired'
-          : ['claudedesktop', 'workbuddy', 'workbuddyai'].includes(selectedTool ?? '')
-            ? 'hint.localHistoryPreserved'
-            : 'hint.appReorder';
+  const toolsActive = useNavigationStore(
+    (s) => s.activePage === 'apps' && (s.appsTab === 'desktop' || s.appsTab === 'install')
+  );
+  const hintKeys: TKey[] =
+    viewMode === 'install'
+      ? ['aiDesktop.installHint']
+      : selectedTool === 'chatgptdesktop'
+        ? ['hint.chatgptHistoryMerged', 'hint.responsesRequired']
+        : selectedTool === 'codex'
+          ? ['hint.responsesRequired']
+          : selectedTool === 'claudedesktop'
+            ? ['hint.claudeHistoryMerged']
+            : ['workbuddy', 'workbuddyai'].includes(selectedTool ?? '')
+              ? ['hint.localHistoryPreserved']
+              : [];
   return (
-    <div className="flex-1 text-[15px] font-medium text-cyber-accent">
-      {t(key)}
-      {key === 'hint.responsesRequired' && (
-        <>
-          <br />
-          {t('hint.localHistoryPreserved')}
-        </>
+    <div className="min-w-0 flex-1 text-[15px] font-medium text-cyber-accent">
+      {toolsActive && (
+        <div className="line-clamp-2 break-words">
+          {hintKeys.length ? hintKeys.map((hintKey) => t(hintKey)).join(' ') : <RandomAppTip />}
+        </div>
       )}
     </div>
   );
@@ -1569,7 +1803,7 @@ export const AppManagerErrorModal: React.FC = () => {
 
   return (
     <div className="fixed inset-0 z-[9998] flex items-center justify-center">
-      <div className="absolute inset-0 bg-black/60" onClick={() => setApplyError(null)} />
+      <div className="absolute inset-0" onClick={() => setApplyError(null)} />
       <div className="relative w-[360px] max-w-[90vw] border border-red-500/40 bg-cyber-surface shadow-2xl rounded-xl overflow-hidden">
         <div className="h-[2px] w-full bg-red-500/60" />
         <div className="px-5 pt-4 pb-2 flex items-center gap-2">

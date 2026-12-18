@@ -3,16 +3,19 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readText as readClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import * as api from '../../api/tauri';
+import type { ModelConfig } from '../../api/types';
 import { copyText } from '../../utils/copyText';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { FreeModelsProvider, useFreeModels } from './provider';
 import { RouterGroups } from './RouterGroups';
-import type { ViewModeTabPosition } from '../../components/ViewModeTabGroup';
+import { SmartRouterIcon } from '../../components/SmartRouterIcon';
+import { ViewModeTabGroup, type ViewModeTabPosition } from '../../components/ViewModeTabGroup';
 
 const { confirm, showToast } = vi.hoisted(() => ({ confirm: vi.fn(), showToast: vi.fn() }));
 vi.mock('../../hooks/useI18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 vi.mock('../../components/ConfirmDialog', () => ({ useConfirm: () => confirm }));
 vi.mock('../../components/Toast', () => ({ useToast: () => ({ showToast }) }));
+vi.mock('../../components/BirdEasterEgg', () => ({ BirdEasterEgg: () => null }));
 vi.mock('react-dom', () => ({ createPortal: (children: ReactNode) => children }));
 vi.mock('../../utils/copyText', () => ({ copyText: vi.fn() }));
 vi.mock('@tauri-apps/plugin-clipboard-manager', () => ({ readText: vi.fn() }));
@@ -45,6 +48,7 @@ describe('Independent smart router groups', () => {
     }
   >;
   const restoreFocusRef = { current: false };
+  let onCommit: (() => void) | undefined;
   const secondId = 'smart-router-734b8fb0-218f-4eb7-ac33-57901df8f983';
   function Harness() {
     const value = useFreeModels();
@@ -52,10 +56,10 @@ describe('Independent smart router groups', () => {
     const tabPositionRef = useRef<ViewModeTabPosition | null>(null);
     useLayoutEffect(() => {
       context = value;
+      onCommit?.();
     });
     return (
       <RouterGroups
-        key={value.activeRouterId}
         hubRef={hubRef}
         restoreFocusRef={restoreFocusRef}
         tabPositionRef={tabPositionRef}
@@ -133,6 +137,7 @@ describe('Independent smart router groups', () => {
       groups.map((group) => [`router-group-tab-${group.id}`, { offsetParent: {}, focus: vi.fn() }])
     );
     restoreFocusRef.current = false;
+    onCommit = undefined;
     useNavigationStore.setState({ activePage: 'freeModels' });
     vi.stubGlobal('window', { setTimeout });
     vi.stubGlobal('document', {
@@ -266,6 +271,87 @@ describe('Independent smart router groups', () => {
     }
   );
 
+  it.each(['cards', 'list'] as const)(
+    'recovers closed %s groups through the visible master switch after a failed enable',
+    async (layout) => {
+      vi.stubGlobal('__APP_EDITION__', 'full');
+      const { Sidebar } = await import('../../components/Sidebar');
+      groups = groups.map((group) => ({
+        ...group,
+        masterEnabled: false,
+        groupEnabled: false,
+        enabled: false,
+        running: false,
+      }));
+      vi.stubGlobal('localStorage', {
+        getItem: (key: string) => (key === 'echobird-router-layout' ? layout : null),
+        setItem: vi.fn(),
+      });
+      function RecoveryHarness() {
+        const value = useFreeModels();
+        return (
+          <>
+            <Sidebar
+              activePage="freeModels"
+              onPageChange={(activePage) => useNavigationStore.setState({ activePage })}
+              smartRouterGroups={value.routers}
+              smartRouterEnabled={value.routerEnabled}
+              smartRouterTogglePending={value.routerTogglePending}
+              onSmartRouterChange={(enabled) => void value.setRouterEnabled(enabled)}
+            />
+            <Harness />
+          </>
+        );
+      }
+      await act(async () => {
+        renderer = create(
+          <FreeModelsProvider>
+            <RecoveryHarness />
+          </FreeModelsProvider>
+        );
+      });
+      const master = () =>
+        renderer.root.findByProps({ role: 'switch', 'aria-label': 'nav.smartRouter' });
+      const group = () => renderer.root.findByProps({ role: 'switch', 'aria-label': 'First' });
+      const displayedModels = context.customModels;
+      expect(master().props['aria-checked']).toBe(false);
+      expect(master().props.disabled).toBe(false);
+      expect(group().props.disabled).toBe(true);
+      expect(api.setSmartRouterEnabled).not.toHaveBeenCalled();
+      expect(api.setSmartRouterGroupEnabled).not.toHaveBeenCalled();
+      let reject!: (error: Error) => void;
+      vi.mocked(api.setSmartRouterEnabled).mockImplementationOnce(
+        () => new Promise((_, fail) => (reject = fail))
+      );
+      await act(async () => master().props.onClick());
+      expect(master().props.disabled).toBe(true);
+      expect(master().props['aria-busy']).toBe(true);
+      await act(async () => master().props.onClick());
+      expect(api.setSmartRouterEnabled).toHaveBeenCalledTimes(1);
+      await act(async () => reject(new Error('Fixture enable failed')));
+      expect(master().props.disabled).toBe(false);
+      expect(master().props['aria-checked']).toBe(false);
+      expect(group().props.disabled).toBe(true);
+      expect(showToast).toHaveBeenCalledExactlyOnceWith('error', 'error.requestFailed');
+      await act(async () => master().props.onClick());
+      expect(api.setSmartRouterEnabled).toHaveBeenLastCalledWith(true);
+      expect(master().props['aria-checked']).toBe(true);
+      expect(group().props.disabled).toBe(false);
+      expect(context.routers.map((router) => router.groupEnabled)).toEqual([false, false]);
+      await act(async () => group().props.onClick());
+      expect(api.setSmartRouterGroupEnabled).toHaveBeenCalledExactlyOnceWith('smart-router', true);
+      expect(context.activeRouterEnabled).toBe(true);
+      expect(context.activeRouterId).toBe('smart-router');
+      expect(context.customModels).toBe(displayedModels);
+      expect(context.routers[1].groupEnabled).toBe(false);
+      expect(context.routers[1].disabledCandidateIds).toEqual(['two']);
+      expect(api.saveSmartRouter).not.toHaveBeenCalled();
+      expect(api.updateModel).not.toHaveBeenCalled();
+      expect(api.setSmartRouterCandidates).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    }
+  );
+
   it('toggles the displayed group without applying models or changing groups', async () => {
     await open();
     await act(async () => button('Second').props.onClick());
@@ -360,6 +446,170 @@ describe('Independent smart router groups', () => {
     expect(context.routers.map((group) => group.groupEnabled)).toEqual([true, false]);
     expect(api.getSmartRouterCandidates).toHaveBeenCalledTimes(candidateReads);
     expect(api.updateModel).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late settings read after changing groups and permits a new edit', async () => {
+    let resolve!: (settings: api.SmartRouterSettings) => void;
+    vi.mocked(api.getSmartRouterSettings).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      })
+    );
+    await open();
+    await act(async () => {
+      button('freeModels.router.edit First').props.onClick();
+    });
+    await act(async () => context.selectRouter(secondId));
+    await act(async () =>
+      resolve({
+        id: 'smart-router',
+        name: 'First',
+        modelId: 'auto',
+        port: 62185,
+        apiKey: 'fixture',
+      })
+    );
+    expect(renderer.root.findAllByProps({ role: 'dialog' })).toHaveLength(0);
+    expect(button('freeModels.router.next').props.disabled).toBe(false);
+    await act(async () => button('freeModels.router.edit Second').props.onClick());
+    expect(renderer.root.findAllByProps({ role: 'dialog' })).toHaveLength(1);
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+  });
+
+  it('flashes only arrow brightness while cycling without saving settings or moving the arrow', async () => {
+    await open();
+    let reduced = false;
+    vi.stubGlobal('window', { setTimeout, matchMedia: () => ({ matches: reduced }) });
+    const cancel = vi.fn();
+    const animate = vi.fn();
+    const chevron = { getAnimations: () => [{ cancel }], animate };
+    const event = { currentTarget: { querySelector: () => chevron } };
+    await act(async () => button('freeModels.router.previous').props.onClick(event));
+    expect(context.activeRouterId).toBe(secondId);
+    await act(async () => button('freeModels.router.next').props.onClick(event));
+    expect(context.activeRouterId).toBe('smart-router');
+    expect(animate).toHaveBeenCalledTimes(2);
+    for (const [frames, timing] of animate.mock.calls) {
+      expect(frames).toEqual([
+        { filter: 'brightness(1)', offset: 0 },
+        { filter: 'brightness(1.8)', offset: 0.2 },
+        { filter: 'brightness(1)', offset: 1 },
+      ]);
+      expect(timing.duration).toBe(160);
+    }
+    reduced = true;
+    await act(async () => button('freeModels.router.previous').props.onClick(event));
+    expect(context.activeRouterId).toBe(secondId);
+    expect(animate).toHaveBeenCalledTimes(3);
+    expect(animate.mock.calls[2][1].duration).toBe(200);
+    expect(cancel).toHaveBeenCalledTimes(3);
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+    expect(api.setSmartRouterGroupEnabled).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('blocks repeat arrow navigation without dimming either arrow while loading', async () => {
+    await open();
+    let resolve!: (value: api.SmartRouterConfig[]) => void;
+    vi.mocked(api.listSmartRouters).mockImplementationOnce(
+      () =>
+        new Promise((done) => {
+          resolve = done;
+        })
+    );
+    const previous = button('freeModels.router.previous');
+    const next = button('freeModels.router.next');
+    const reads = vi.mocked(api.listSmartRouters).mock.calls.length;
+    await act(async () => previous.props.onClick());
+    expect(context.groupPending).toBe(true);
+    for (const [label, original] of [
+      ['freeModels.router.previous', previous],
+      ['freeModels.router.next', next],
+    ] as const) {
+      expect(button(label)).toBe(original);
+      expect(button(label).props.disabled).toBe(true);
+      expect(button(label).props.className).not.toMatch(/opacity|animate/);
+    }
+    await act(async () => next.props.onClick());
+    expect(api.listSmartRouters).toHaveBeenCalledTimes(reads + 1);
+    await act(async () => resolve(groups));
+    expect(context.activeRouterId).toBe(secondId);
+    expect(button('freeModels.router.previous').props.disabled).toBe(false);
+    expect(button('freeModels.router.next').props.disabled).toBe(false);
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+    expect(api.setSmartRouterGroupEnabled).not.toHaveBeenCalled();
+    expect(api.setSmartRouterCandidates).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it('commits one numbered selection per successful arrow switch without restoring an older selection', async () => {
+    populateGroups(7);
+    await open();
+    const tabs = () => renderer.root.findAllByProps({ role: 'tab' });
+    const originalTabs = tabs();
+    const selections: string[] = [];
+    const recordSelection = () => {
+      const selected = tabs().filter((tab) => tab.props['aria-selected']);
+      expect(selected).toHaveLength(1);
+      expect(selected[0].props['aria-controls']).toBe(
+        renderer.root.findByProps({ role: 'tabpanel' }).props.id
+      );
+      expect(tabs()).toEqual(originalTabs);
+      const id = context.activeRouterId;
+      if (selections[selections.length - 1] !== id) selections.push(id);
+    };
+    onCommit = recordSelection;
+    recordSelection();
+    let finish!: (models: ModelConfig[]) => void;
+    vi.mocked(api.getSmartRouterCandidates).mockImplementationOnce(
+      () => new Promise((resolve) => (finish = resolve))
+    );
+    const reads = vi.mocked(api.getSmartRouterCandidates).mock.calls.length;
+    await act(async () => {
+      button('freeModels.router.next').props.onClick();
+      button('freeModels.router.next').props.onClick();
+    });
+    expect(context.groupPending).toBe(true);
+    expect(selections).toEqual([groups[0].id]);
+    expect(api.getSmartRouterCandidates).toHaveBeenCalledTimes(reads + 1);
+    await act(async () => finish([]));
+    expect(selections).toEqual([groups[0].id, groups[1].id]);
+    for (const direction of ['previous', 'previous', 'next'])
+      await act(async () => button(`freeModels.router.${direction}`).props.onClick());
+    expect(selections).toEqual([
+      groups[0].id,
+      groups[1].id,
+      groups[0].id,
+      groups[6].id,
+      groups[0].id,
+    ]);
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+    expect(api.setSmartRouterEnabled).not.toHaveBeenCalled();
+    expect(api.setSmartRouterGroupEnabled).not.toHaveBeenCalled();
+    expect(api.setSmartRouterCandidates).not.toHaveBeenCalled();
+    expect(api.updateModel).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(showToast).not.toHaveBeenCalled();
+  });
+
+  it('uses the shared flowing highlight for all seven numbered tabs and retains their controls while switching', async () => {
+    populateGroups(7);
+    await open();
+    const group = renderer.root.findByType(ViewModeTabGroup);
+    const tabs = group.findAllByProps({ role: 'tab' });
+    expect(group.props.positionRef).toBeDefined();
+    expect(tabs.map((tab) => tab.children)).toEqual(
+      ['1', '2', '3', '4', '5', '6', '7'].map((number) => [number])
+    );
+    expect(tabs.every((tab) => tab.props.className.split(' ').includes('view-mode-tab'))).toBe(
+      true
+    );
+    await act(async () => button('freeModels.router.previous').props.onClick());
+    expect(renderer.root.findByType(ViewModeTabGroup)).toBe(group);
+    expect(group.findAllByProps({ role: 'tab' })).toEqual(tabs);
+    expect(tabs[6].props['aria-selected']).toBe(true);
+    expect(tabs.slice(0, 6).every((tab) => !tab.props['aria-selected'])).toBe(true);
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
   });
 
   it('uses numbered tabs to replace one fixed detail panel without writes or redundant loads', async () => {
@@ -488,6 +738,55 @@ describe('Independent smart router groups', () => {
     expect(api.listSmartRouters).toHaveBeenCalledTimes(pendingReads);
     expect(api.saveSmartRouter).not.toHaveBeenCalled();
   });
+  it('keeps icon selection in the draft until save and discards it on cancel', async () => {
+    await open();
+    await act(async () => button('freeModels.router.edit First').props.onClick());
+    await act(async () => button('freeModels.router.chooseIcon').props.onClick());
+    await act(async () => button('sparkles').props.onClick());
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+    await act(async () =>
+      renderer.root
+        .findAllByType('button')
+        .find((node) => node.props.children === 'model.escCancel')!
+        .props.onClick()
+    );
+    expect(api.saveSmartRouter).not.toHaveBeenCalled();
+    await act(async () => button('freeModels.router.edit First').props.onClick());
+    await act(async () => button('freeModels.router.chooseIcon').props.onClick());
+    expect(button('waypoints').props['aria-pressed']).toBe(true);
+    await act(async () => button('rocket').props.onClick());
+    vi.mocked(api.saveSmartRouter).mockResolvedValueOnce({ ...groups[0], icon: 'rocket' });
+    await act(async () => renderer.root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(api.saveSmartRouter).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ icon: 'rocket' })
+    );
+  });
+
+  it('shows the saved icon beside the list title and uses a default for older groups', async () => {
+    groups[0].icon = 'rocket';
+    await open();
+
+    await act(async () => context.setLayout('list'));
+    const icon = renderer.root.findByType(SmartRouterIcon);
+    expect(icon.props).toMatchObject({ name: 'rocket', size: 20 });
+    expect(icon.parent?.parent?.children[0]).toBe(icon.parent);
+    await act(async () => button('Second').props.onClick());
+    expect(renderer.root.findByType(SmartRouterIcon).findByType('svg').props.className).toContain(
+      'lucide-waypoints'
+    );
+  });
+
+  it('shows the translated capacity message if another window fills the last group slot', async () => {
+    await open();
+    await act(async () => addButtons()[0].props.onClick());
+    vi.mocked(api.saveSmartRouter).mockRejectedValueOnce('SMART_ROUTER_GROUP_LIMIT');
+    await act(async () => renderer.root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(renderer.root.findByProps({ role: 'alert' }).children).toEqual([
+      'freeModels.router.limit',
+    ]);
+    expect(renderer.root.findAllByType('form')).toHaveLength(1);
+  });
+
   it('reads the key only on explicit edit and keeps a failed save open for correction', async () => {
     await open();
     await act(async () => button('freeModels.router.edit First').props.onClick());
@@ -668,7 +967,7 @@ describe('Independent smart router groups', () => {
     ]) {
       await act(async () => button(`model.copy ${label}`).props.onClick());
       expect(copyText).toHaveBeenLastCalledWith(value);
-      expect(showToast).toHaveBeenLastCalledWith('success', 'feedback.step1.copied');
+      expect(showToast).toHaveBeenLastCalledWith('success', 'clipboard.copied');
     }
     expect(input('router-modelId').props.value).toBe('custom-route');
     expect(input('router-apiKey').props.value).toBe('custom-key');
@@ -692,14 +991,14 @@ describe('Independent smart router groups', () => {
     expect(input('router-apiKey').props.readOnly).toBe(true);
     expect(input('router-apiKey').props.value).not.toContain('private-key');
     expect(input('router-key-hint').children).toEqual(['key.encrypted']);
-    expect(showToast).toHaveBeenLastCalledWith('success', 'feedback.step1.copied');
+    expect(showToast).toHaveBeenLastCalledWith('success', 'clipboard.copied');
     vi.mocked(copyText).mockResolvedValueOnce(false);
     await act(async () => button('model.copy model.apiKey').props.onClick());
-    expect(showToast).toHaveBeenLastCalledWith('error', 'feedback.step1.failed');
+    expect(showToast).toHaveBeenLastCalledWith('error', 'clipboard.copyFailed');
     vi.mocked(api.decryptSecret).mockResolvedValueOnce('');
     await act(async () => button('model.copy model.apiKey').props.onClick());
     expect(copyText).toHaveBeenCalledTimes(2);
-    expect(showToast).toHaveBeenLastCalledWith('error', 'feedback.step1.failed');
+    expect(showToast).toHaveBeenLastCalledWith('error', 'clipboard.copyFailed');
     expect(api.saveSmartRouter).not.toHaveBeenCalled();
   });
 

@@ -2,8 +2,10 @@ mod api;
 mod login;
 mod native;
 mod proxy;
+mod voice;
 pub use login::LoginStart;
 pub(crate) use proxy::{proxy_credentials, proxy_credentials_after_rejection};
+pub(crate) use voice::voice_credentials;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -240,7 +242,7 @@ pub async fn refresh(id: &str) -> Result<Account, String> {
     let request = request_lock(id)?;
     let _request = request.lock().await;
     let c = credentials(id).await?;
-    let client = api::Client::installed(&c)?;
+    let client = api::Client::authenticated(&c)?;
     let quota = client.quota(&c).await?;
     let daily = if c.enterprise() {
         None
@@ -253,7 +255,7 @@ pub async fn claim(id: &str) -> Result<Account, String> {
     let request = request_lock(id)?;
     let _request = request.lock().await;
     let c = credentials(id).await?;
-    let client = api::Client::installed(&c)?;
+    let client = api::Client::authenticated(&c)?;
     let daily = client.claim(&c).await?;
     // A successful claim stays visible even if the subsequent balance read fails.
     update(id, client.quota(&c).await.ok(), Some(daily)).await
@@ -278,6 +280,41 @@ pub async fn apply(id: &str) -> Result<Account, String> {
     save(&store)?;
     transaction.commit();
     Ok(account)
+}
+
+pub(crate) async fn import_native() -> Result<Option<bool>, String> {
+    let _guard = STORE_LOCK.lock().await;
+    let Some(c) = native::current()? else {
+        return Ok(None);
+    };
+    c.validate()?;
+    let account = c.summary();
+    let mut rows = load()?;
+    if rows.values().any(|s| {
+        super::auto_import::native::same_account(
+            &account.id,
+            &account.name,
+            &s.account.id,
+            &s.account.name,
+        )
+    }) {
+        return Ok(Some(false));
+    }
+    rows.insert(
+        account.id.clone(),
+        Saved {
+            account,
+            credential: protect(&c)?,
+        },
+    );
+    save(&rows)?;
+    Ok(Some(true))
+}
+
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Saved>(value.clone())
+        .map(|_| ())
+        .map_err(|_| "backupError.format".into())
 }
 
 #[cfg(test)]

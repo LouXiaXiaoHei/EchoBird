@@ -79,6 +79,13 @@ impl Edition {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct EnterpriseUsage {
+    pub used: f64,
+    pub unlimited: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: String,
     pub name: String,
@@ -87,6 +94,8 @@ pub struct Account {
     pub plan: Option<String>,
     pub remaining: Option<f64>,
     pub total: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enterprise_usage: Option<EnterpriseUsage>,
     #[serde(default)]
     pub base_remaining: Option<f64>,
     #[serde(default)]
@@ -200,6 +209,7 @@ fn snapshot(edition: Edition, session: Value) -> Result<Saved, String> {
             plan: None,
             remaining: None,
             total: None,
+            enterprise_usage: None,
             base_remaining: None,
             base_total: None,
             base_reset_at: None,
@@ -271,7 +281,17 @@ pub(crate) async fn proxy_credentials(
     id: &str,
     force_refresh: bool,
 ) -> Result<Value, String> {
-    proxy_credentials_at(edition, id, force_refresh, &store()?, edition.api()).await
+    let native = edition.auth_path()?;
+    proxy_credentials_with_rejection_at(
+        edition,
+        id,
+        force_refresh,
+        &store()?,
+        edition.api(),
+        None,
+        Some(&native),
+    )
+    .await
 }
 
 pub(crate) async fn proxy_credentials_after_rejection(
@@ -281,6 +301,7 @@ pub(crate) async fn proxy_credentials_after_rejection(
 ) -> Result<Value, String> {
     let rejected_token =
         text(rejected_credentials, "accessToken").ok_or("accountError.loginRequired")?;
+    let native = edition.auth_path()?;
     proxy_credentials_with_rejection_at(
         edition,
         id,
@@ -288,10 +309,21 @@ pub(crate) async fn proxy_credentials_after_rejection(
         &store()?,
         edition.api(),
         Some(rejected_token),
+        Some(&native),
     )
     .await
 }
 
+pub(crate) fn validate_backup_record(value: &serde_json::Value) -> Result<(), String> {
+    let saved: Saved = serde_json::from_value(value.clone()).map_err(|_| "backupError.format")?;
+    let parsed = snapshot(saved.summary.edition, saved.session)?;
+    if parsed.summary.id != saved.summary.id {
+        return Err("backupError.format".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 async fn proxy_credentials_at(
     edition: Edition,
     id: &str,
@@ -299,7 +331,8 @@ async fn proxy_credentials_at(
     dir: &Path,
     token_api: &str,
 ) -> Result<Value, String> {
-    proxy_credentials_with_rejection_at(edition, id, force_refresh, dir, token_api, None).await
+    proxy_credentials_with_rejection_at(edition, id, force_refresh, dir, token_api, None, None)
+        .await
 }
 
 async fn proxy_credentials_with_rejection_at(
@@ -309,9 +342,13 @@ async fn proxy_credentials_with_rejection_at(
     dir: &Path,
     token_api: &str,
     rejected_token: Option<&str>,
+    native: Option<&Path>,
 ) -> Result<Value, String> {
     let _guard = ACCOUNT_LOCK.lock().await;
     let mut saved = load_at(dir, id, edition)?;
+    if let Some(native) = native {
+        adopt_native(&mut saved, native, dir)?;
+    }
     if force_refresh
         && (rejected_token.is_none()
             || rejected_token == text(&saved.session["auth"], "accessToken"))
@@ -319,6 +356,9 @@ async fn proxy_credentials_with_rejection_at(
             .is_some_and(|t| t <= chrono::Utc::now().timestamp() + 60)
     {
         refresh_token_at(&mut saved, dir, token_api).await?;
+        if let Some(native) = native {
+            write_native(&saved, native)?;
+        }
     }
     let auth = &saved.session["auth"];
     let profile = &saved.session["account"];
@@ -538,9 +578,9 @@ pub async fn poll_login(id: &str) -> Result<Option<Account>, String> {
         .get_or_init(Mutex::default)
         .lock()
         .map_err(|_| "accountError.busy")?;
-    if !pending
+    if pending
         .get(id)
-        .is_some_and(|s| s.expires > chrono::Utc::now().timestamp())
+        .is_none_or(|s| s.expires <= chrono::Utc::now().timestamp())
     {
         return Err("accountError.cancelled".into());
     }
@@ -634,8 +674,12 @@ async fn refresh_token_at(saved: &mut Saved, dir: &Path, token_api: &str) -> Res
     save_at(dir, saved)
 }
 fn sync_current(saved: &mut Saved) -> Result<(), String> {
+    adopt_native(saved, &saved.summary.edition.auth_path()?, &store()?)
+}
+
+fn adopt_native(saved: &mut Saved, path: &Path, dir: &Path) -> Result<(), String> {
     let edition = saved.summary.edition;
-    let Ok(session) = read(&edition.auth_path()?) else {
+    let Ok(session) = read(path) else {
         return Ok(());
     };
     let Ok(current) = snapshot(edition, session) else {
@@ -647,7 +691,20 @@ fn sync_current(saved: &mut Saved) -> Result<(), String> {
             > credits::timestamp(saved.session["auth"].get("expiresAt"))
     {
         saved.session = current.session;
-        save(saved)?;
+        save_at(dir, saved)?;
+    }
+    Ok(())
+}
+
+// The client keeps working only if it receives the token EchoBird rotated.
+fn write_native(saved: &Saved, path: &Path) -> Result<(), String> {
+    let Ok(session) = read(path) else {
+        return Ok(());
+    };
+    let signed_in = snapshot(saved.summary.edition, session.clone())
+        .is_ok_and(|current| current.summary.id == saved.summary.id);
+    if signed_in {
+        write(path, &merge_session(session, saved)?)?;
     }
     Ok(())
 }
@@ -658,6 +715,7 @@ async fn ensure_fresh(saved: &mut Saved) -> Result<(), String> {
         .is_some_and(|t| t <= chrono::Utc::now().timestamp() + 60)
     {
         refresh_token(saved).await?;
+        write_native(saved, &saved.summary.edition.auth_path()?)?;
     }
     Ok(())
 }
@@ -677,8 +735,13 @@ async fn refresh_saved(saved: &mut Saved, sync_checkin_status: bool) -> Result<A
         }
         other => other?,
     };
-    saved.summary.remaining = Some(quota.remaining);
-    saved.summary.total = Some(quota.total);
+    let unlimited = quota
+        .enterprise_usage
+        .as_ref()
+        .is_some_and(|usage| usage.unlimited);
+    saved.summary.remaining = (!unlimited).then_some(quota.remaining);
+    saved.summary.total = (!unlimited).then_some(quota.total);
+    saved.summary.enterprise_usage = quota.enterprise_usage;
     saved.summary.base_remaining = quota.base_remaining;
     saved.summary.base_total = quota.base_total;
     saved.summary.base_reset_at = quota.base_reset_at;
@@ -852,9 +915,99 @@ async fn close_app(edition: Edition) -> Result<(), String> {
     }
 }
 
+pub(crate) async fn import_native(edition: Edition) -> Result<Option<bool>, String> {
+    let _guard = ACCOUNT_LOCK.lock().await;
+    import_native_at(edition, &edition.auth_path()?, &store()?)
+}
+fn import_native_at(edition: Edition, path: &Path, dir: &Path) -> Result<Option<bool>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let saved = snapshot(edition, read(path)?)?;
+    if list_saved_accounts_at(edition, dir)?.iter().any(|a| {
+        super::auto_import::native::same_account(
+            &saved.summary.id,
+            &saved.summary.name,
+            &a.id,
+            &a.name,
+        )
+    }) {
+        return Ok(Some(false));
+    }
+    save_at(dir, &saved)?;
+    Ok(Some(true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn client_receives_rotations_only_for_its_own_account() {
+        let dir = std::env::temp_dir().join(format!("echobird-wb-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let native = dir.join("auth.info");
+        write(&native, &session()).unwrap();
+        let mut saved = snapshot(Edition::Cn, session()).unwrap();
+        saved.session["auth"]["accessToken"] = json!("rotated-access");
+        saved.session["auth"]["refreshToken"] = json!("rotated-refresh");
+        write_native(&saved, &native).unwrap();
+        let written = read(&native).unwrap();
+        assert_eq!(written["auth"]["refreshToken"], "rotated-refresh");
+
+        let mut other = session();
+        other["account"]["uid"] = json!("someone-else");
+        other["account"]["id"] = json!("someone-else");
+        write(&native, &other).unwrap();
+        write_native(&saved, &native).unwrap();
+        assert_ne!(
+            read(&native).unwrap()["auth"]["refreshToken"],
+            "rotated-refresh"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_native_scan_preserves_source_and_deduplicates_id_and_email() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("native.json");
+        let dir = root.path().join("saved");
+        assert_eq!(import_native_at(Edition::Cn, &path, &dir).unwrap(), None);
+        assert!(!dir.exists());
+        let mut value = session();
+        value["account"]["email"] = json!("Fixture@example.test");
+        write(&path, &value).unwrap();
+        let source = fs::read(&path).unwrap();
+        assert_eq!(
+            import_native_at(Edition::Cn, &path, &dir).unwrap(),
+            Some(true)
+        );
+        let rows = list_saved_accounts_at(Edition::Cn, &dir).unwrap();
+        let own = account_path(&dir, &rows[0].id).unwrap();
+        let saved = fs::read(&own).unwrap();
+        value["auth"]["accessToken"] = json!("newer-must-not-overwrite");
+        write(&path, &value).unwrap();
+        assert_eq!(
+            import_native_at(Edition::Cn, &path, &dir).unwrap(),
+            Some(false)
+        );
+        assert_eq!(fs::read(&own).unwrap(), saved);
+        value["account"]["uid"] = json!("different-id");
+        value["account"]["email"] = json!("fixture@EXAMPLE.test");
+        write(&path, &value).unwrap();
+        assert_eq!(
+            import_native_at(Edition::Cn, &path, &dir).unwrap(),
+            Some(false)
+        );
+        assert_eq!(fs::read(&own).unwrap(), saved);
+        fs::write(&path, &source).unwrap();
+        import_native_at(Edition::Cn, &path, &dir).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), source);
+        assert!(import_native_at(Edition::Ai, &path, &dir).is_err());
+        assert!(list_saved_accounts_at(Edition::Ai, &dir)
+            .unwrap()
+            .is_empty());
+    }
+
     fn session() -> Value {
         json!({"account":{"uid":"u1","nickname":"Name"},"auth":{"accessToken":"token","domain":"www.codebuddy.cn"}})
     }
@@ -992,6 +1145,7 @@ mod tests {
                 &dir,
                 &url,
                 Some(rejected_token),
+                None,
             )
             .await
             .unwrap();
@@ -1026,7 +1180,8 @@ mod tests {
             true,
             &dir,
             &url,
-            Some("token")
+            Some("token"),
+            None
         )
         .await
         .is_err());
@@ -1041,6 +1196,7 @@ mod tests {
             &dir,
             &url,
             Some("token"),
+            None,
         )
         .await
         .unwrap();

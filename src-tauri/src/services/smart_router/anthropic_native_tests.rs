@@ -21,6 +21,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::services::anthropic_proxy::messages_url;
 
 #[derive(Default)]
 struct Captured {
@@ -88,7 +89,7 @@ fn stub_candidate(id: &str) -> Candidate {
     let base_url = format!("http://{id}.invalid/v1");
     Candidate {
         attempt: None,
-        anthropic_base: None,
+        anthropic_url: None,
         fingerprint: candidate_fingerprint(&model_id, &base_url, "key-native"),
         internal_id: id.to_string(),
         model_id,
@@ -122,20 +123,20 @@ fn messages_body() -> Value {
 #[test]
 fn anthropic_messages_url_accepts_every_stored_shape() {
     assert_eq!(
-        anthropic_messages_url("https://api.anthropic.com"),
+        messages_url("https://api.anthropic.com"),
         "https://api.anthropic.com/v1/messages"
     );
     assert_eq!(
-        anthropic_messages_url("https://relay.example/anthropic/"),
+        messages_url("https://relay.example/anthropic/"),
         "https://relay.example/anthropic/v1/messages"
     );
     assert_eq!(
-        anthropic_messages_url("https://relay.example/v1"),
+        messages_url("https://relay.example/v1"),
         "https://relay.example/v1/messages"
     );
     // Already an endpoint: left untouched.
     assert_eq!(
-        anthropic_messages_url("https://relay.example/v1/messages"),
+        messages_url("https://relay.example/v1/messages"),
         "https://relay.example/v1/messages"
     );
 }
@@ -198,10 +199,11 @@ async fn native_candidate_receives_beta_grants_and_an_unmodified_body() {
     );
 
     let body = messages_body();
-    let response =
-        send_anthropic_messages(&state, &headers, &stub_candidate("native"), &base, &body)
-            .await
-            .unwrap();
+    let mut native = stub_candidate("native");
+    native.anthropic_url = Some(base.clone());
+    let response = send_native_messages(&state, &headers, &native, body.clone())
+        .await
+        .unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -243,7 +245,7 @@ async fn native_candidate_answers_without_openai_conversion() {
         ),
     ]);
     let mut native = stub_candidate("native");
-    native.anthropic_base = Some("https://anthropic.example/v1".into());
+    native.anthropic_url = Some("https://anthropic.example/v1".into());
 
     let response = route_messages_with_candidates(
         &state,
@@ -288,7 +290,7 @@ async fn failed_native_candidate_falls_through_to_the_next_one() {
         ),
     ]);
     let mut native = stub_candidate("native");
-    native.anthropic_base = Some("https://anthropic.example/v1".into());
+    native.anthropic_url = Some("https://anthropic.example/v1".into());
 
     let response = route_messages_with_candidates(
         &state,
@@ -334,7 +336,7 @@ async fn native_stream_is_forwarded_frame_for_frame() {
             .unwrap(),
     )]);
     let mut native = stub_candidate("native");
-    native.anthropic_base = Some("https://anthropic.example/v1".into());
+    native.anthropic_url = Some("https://anthropic.example/v1".into());
 
     let mut body = messages_body();
     body["stream"] = json!(true);

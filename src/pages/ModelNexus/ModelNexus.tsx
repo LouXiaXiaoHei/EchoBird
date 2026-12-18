@@ -1,6 +1,13 @@
-// Model Nexus Page — Model cards, debug console, add/edit modal
 // Extracted from App.tsx with Provider pattern for shared state
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react';
 import { open as shellOpen } from '@tauri-apps/plugin-shell';
 import { readText as readClipboardText } from '@tauri-apps/plugin-clipboard-manager';
 import {
@@ -20,8 +27,8 @@ import {
   sortableKeyboardCoordinates,
   arrayMove,
 } from '@dnd-kit/sortable';
-import { X, Lock, Unlock, RefreshCw, GripVertical } from 'lucide-react';
-import { DirectoryRow } from '../../components/DirectoryRow';
+import { X, Lock, Unlock, RefreshCw, Gauge, GripVertical, ExternalLink } from 'lucide-react';
+import { BrandDeck, BrandDeckAddCard, BrandDeckCard } from '../../components/BrandDeckCard';
 import { SortableCard } from '../../components/SortableCard';
 import { ModelCard, ModelCardSkeleton, getModelIcon } from '../../components';
 import { ViewModeTabs } from '../../components/ViewModeTabs';
@@ -30,18 +37,36 @@ import { useToast } from '../../components/Toast';
 import { useI18n } from '../../hooks/useI18n';
 import * as api from '../../api/tauri';
 import { normalizeAnthropicUrl, normalizeOpenaiUrl } from '../../utils/normalizeUrl';
-import { useModelNexus } from './context';
+import { useModelNexus, type DirectoryVariant } from './context';
 import modelDirectory from '../../data/modelDirectory.json';
 import { useFreeModels } from '../FreeModels/provider';
 import { AccountModelFields } from './AccountModelFields';
 import { ApiModelFields } from './ApiModelFields';
 import { isVolcengineUrl } from './provider';
+import { VoiceApiFields } from '../VoiceInput/VoiceApiFields';
+import { saveVoiceSource } from '../VoiceInput/sources';
+import { useVoiceInputStore, voiceBusy } from '../../stores/voiceInputStore';
+import { useNavigationStore } from '../../stores/navigationStore';
+import type { TKey } from '../../i18n/types';
+import '../../components/brandCards.css';
+import './ModelNexus.css';
 export { ModelNexusProvider } from './provider';
+
+const BLANK_MODEL_FORM = { name: '', baseUrl: '', anthropicUrl: '', apiKey: '', modelId: '' };
 
 const isZhipuCnUrl = (baseUrl: string, anthropicUrl?: string | null) => {
   try {
     const url = new URL(baseUrl || anthropicUrl || '');
     return url.protocol === 'https:' && url.hostname === 'open.bigmodel.cn';
+  } catch {
+    return false;
+  }
+};
+
+const isZenMuxUrl = (baseUrl: string, anthropicUrl?: string | null) => {
+  try {
+    const url = new URL(baseUrl || anthropicUrl || '');
+    return url.origin === 'https://zenmux.ai' && !url.username && !url.password;
   } catch {
     return false;
   }
@@ -56,74 +81,60 @@ const isValidModelBaseUrl = (value: string) => {
   }
 };
 
-// ===== Title Actions (view mode tabs + ping/refresh button) =====
+// ===== Title Actions (test all speeds, refresh all usage) =====
 
 export function ModelNexusTitleActions() {
   const { t } = useI18n();
-  const { viewMode, setViewMode, pingAllModels, refreshAllUsage, isTesting, isRefreshingUsage } =
-    useModelNexus();
+  const { pingAllModels, refreshAllUsage, isTesting, isRefreshingUsage } = useModelNexus();
 
   return (
     <div className="ml-auto flex-shrink-0 flex items-center gap-3">
-      {/* View mode tabs */}
-      <ViewModeTabs
-        value={viewMode}
-        onChange={setViewMode}
-        options={[
-          { value: 'config', label: t('model.config') },
-          { value: 'usage', label: t('model.usage') },
-        ]}
-      />
-
-      {/* Action button - same height and style as tabs */}
-      {viewMode === 'config' ? (
-        <PageActionButton
-          icon={RefreshCw}
-          spinning={isTesting}
-          onClick={pingAllModels}
-          disabled={isTesting}
-          className="font-mono"
-        >
-          {t('btn.pingAll')}
-        </PageActionButton>
-      ) : (
-        <PageActionButton
-          icon={RefreshCw}
-          spinning={isRefreshingUsage}
-          onClick={refreshAllUsage}
-          disabled={isRefreshingUsage}
-          className="font-mono"
-        >
-          {t('btn.refreshUsage')}
-        </PageActionButton>
-      )}
+      <PageActionButton
+        icon={Gauge}
+        className="model-nexus-speed-test"
+        pending={isTesting}
+        onClick={pingAllModels}
+      >
+        <span className="grid">
+          <span className={`col-start-1 row-start-1 ${isTesting ? 'invisible' : ''}`}>
+            {t('btn.pingAll')}
+          </span>
+          <span className={`col-start-1 row-start-1 ${isTesting ? '' : 'invisible'}`}>
+            {t('btn.pingAllPending')}
+          </span>
+        </span>
+      </PageActionButton>
+      <PageActionButton
+        icon={RefreshCw}
+        spinning={isRefreshingUsage}
+        onClick={refreshAllUsage}
+        pending={isRefreshingUsage}
+        disabled={isRefreshingUsage}
+      >
+        {t('btn.refreshUsage')}
+      </PageActionButton>
     </div>
   );
 }
 
 export function ModelNexusMain() {
+  const { showToast } = useToast();
+  const orderPending = useRef(false);
   const { t } = useI18n();
   const {
     userModels,
     isLoadingModels,
-    viewMode,
     modelUsageData,
-    setTestOutput: _setTestOutput,
-    testProtocol: _testProtocol,
     modelLatencies,
     pingingModelIds,
-    modelTerminals: _modelTerminals,
-    isTesting: _isTesting,
-    editingModelId: _editingModelId,
     setEditingModelId,
     setNewModelForm,
     setShowAddModelModal,
-    setUserModels,
-    keyDestroyed: _keyDestroyed,
     handleCardEdit,
     handleCardDelete,
     openAkskModal,
     openZhipuTeamModal,
+    openZenMuxUsageModal,
     refreshSingleUsage,
     refreshingUsageIds,
     volcAkSkMissingIds,
@@ -131,7 +142,7 @@ export function ModelNexusMain() {
 
   // Drag-reorder: pointer (5px activation so plain clicks pass through) +
   // keyboard (a11y). On drop, reorder in place and persist the full visible
-  // order — a failed write just reverts on next reload (best-effort).
+  // order. Persistence failures restore the prior order and remain visible.
   // autoScroll is disabled on purpose: the grid lives in an overflow-y-auto
   // container and edge-drag auto-scroll felt janky. A DragOverlay (portal)
   // floats the dragged card above everything, so the scroll container never
@@ -157,15 +168,18 @@ export function ModelNexusMain() {
     setActiveDragId(null);
     const activeId = String(event.active.id);
     const overId = String(event.over?.id ?? '');
-    if (!overId || activeId === overId) return;
+    if (orderPending.current || !overId || activeId === overId) return;
     const oldIndex = userModels.findIndex((m) => m.internalId === activeId);
     const newIndex = userModels.findIndex((m) => m.internalId === overId);
     if (oldIndex < 0 || newIndex < 0) return;
     const next = arrayMove(userModels, oldIndex, newIndex);
-    setUserModels(next);
-    api.reorderModels(next.map((m) => m.internalId)).catch((err) => {
-      console.error('reorderModels failed:', err);
-    });
+    orderPending.current = true;
+    void api
+      .reorderModels(next.map((m) => m.internalId))
+      .catch((error) => showToast('error', String(error)))
+      .finally(() => {
+        orderPending.current = false;
+      });
   };
 
   const handleDragCancel = () => setActiveDragId(null);
@@ -176,10 +190,7 @@ export function ModelNexusMain() {
 
   // Model card body, shared by the grid item and the DragOverlay ghost (the
   // ghost is wrapped in pointer-events-none so its interactions are inert).
-  const renderModelCard = (model: (typeof userModels)[0]) => {
-    const protocols: ('openai' | 'anthropic')[] = [];
-    if (model.baseUrl) protocols.push('openai');
-    if (model.anthropicUrl) protocols.push('anthropic');
+  const renderModelCard = (model: (typeof userModels)[0], dragHandle?: ReactNode) => {
     const isDemo = model.modelType === 'DEMO';
     return (
       <ModelCard
@@ -189,24 +200,28 @@ export function ModelNexusMain() {
         baseUrl={model.baseUrl}
         anthropicUrl={model.anthropicUrl}
         modelId={model.modelId || ''}
-        protocols={protocols}
         latency={modelLatencies[model.internalId] ?? model.openaiLatency}
-        openaiTested={model.openaiTested}
-        anthropicTested={model.anthropicTested}
         isPinging={pingingModelIds.has(model.internalId)}
-        viewMode={viewMode}
         usageData={modelUsageData[model.internalId]}
-        dragHandlePad
+        dragHandle={dragHandle}
         onEdit={isDemo ? undefined : () => handleCardEdit(model)}
         onDelete={isDemo ? undefined : () => handleCardDelete(model.internalId)}
-        onRefresh={() => refreshSingleUsage(model.internalId)}
+        // The page's refresh button reads every model; a card offers its own
+        // refresh once it has usage to show, keeping the name room elsewhere.
+        onRefresh={
+          modelUsageData[model.internalId]?.quotas.length
+            ? () => refreshSingleUsage(model.internalId)
+            : undefined
+        }
         isRefreshingUsage={refreshingUsageIds.has(model.internalId)}
         onAccessKey={
           isVolcengineUrl(model.baseUrl, model.anthropicUrl)
             ? () => openAkskModal(model.internalId)
             : isZhipuCnUrl(model.baseUrl, model.anthropicUrl)
               ? () => openZhipuTeamModal(model.internalId)
-              : undefined
+              : isZenMuxUrl(model.baseUrl, model.anthropicUrl)
+                ? () => openZenMuxUsageModal(model.internalId)
+                : undefined
         }
         akSkMissing={volcAkSkMissingIds.has(model.internalId)}
       />
@@ -224,9 +239,9 @@ export function ModelNexusMain() {
           onDragCancel={handleDragCancel}
           autoScroll={false}
         >
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {/* Show skeleton when loading */}
-            {isLoadingModels ? (
+          <div className="model-nexus-grid model-nexus-grid-fill grid gap-4">
+            {/* Skeletons only on the first load; a later reload keeps the cards. */}
+            {isLoadingModels && userModels.length === 0 ? (
               <>
                 <ModelCardSkeleton />
                 <ModelCardSkeleton />
@@ -246,33 +261,24 @@ export function ModelNexusMain() {
                       id={model.internalId}
                       dragLabel={t('model.dragSort')}
                     >
-                      {(handle) => (
-                        <>
-                          {renderModelCard(model)}
-                          <span className="absolute top-2 left-2 z-10">{handle}</span>
-                        </>
-                      )}
+                      {(handle) => renderModelCard(model, handle)}
                     </SortableCard>
                   ))}
                 </SortableContext>
 
                 {/* Add new model button */}
                 <div
-                  className="h-48 border border-dashed border-cyber-border flex flex-col items-center justify-center hover:border-cyber-border cursor-pointer transition-all rounded-card text-cyber-text-secondary hover:text-cyber-text"
+                  className="brand-add-slot h-40 cursor-default"
                   onClick={() => {
-                    setNewModelForm({
-                      name: '',
-                      baseUrl: '',
-                      anthropicUrl: '',
-                      apiKey: '',
-                      modelId: '',
-                    });
+                    setNewModelForm(BLANK_MODEL_FORM);
                     setEditingModelId(null);
                     setShowAddModelModal(true);
                   }}
                 >
-                  <span className="font-bold tracking-wider">{t('btn.addModel')}</span>
-                  <span className="text-[10px] opacity-60 mt-1">OpenAI / Anthropic API</span>
+                  <span className="text-base font-bold tracking-wider">{t('btn.addModel')}</span>
+                  <span className="-mt-1 text-[10.5px] text-cyber-text-secondary/80">
+                    OpenAI / Anthropic API
+                  </span>
                 </div>
               </>
             )}
@@ -285,13 +291,12 @@ export function ModelNexusMain() {
                 style={{ width: activeDragWidth }}
                 className="pointer-events-none relative shadow-2xl"
               >
-                {renderModelCard(activeDragModel)}
-                <span
-                  aria-hidden="true"
-                  className="absolute top-2 left-2 z-10 p-0.5 text-cyber-text-muted/60"
-                >
-                  <GripVertical size={14} />
-                </span>
+                {renderModelCard(
+                  activeDragModel,
+                  <span aria-hidden="true" className="shrink-0 p-0.5 text-cyber-text-muted/60">
+                    <GripVertical size={14} />
+                  </span>
+                )}
               </div>
             )}
           </DragOverlay>
@@ -312,56 +317,116 @@ export function ModelNexusMain() {
 //   (offline, first install + firewall, etc.), and as the immediate
 //   first paint before the network round-trip lands.
 //
-// Per-entry fields (name / url / baseUrl / anthropicUrl / modelId /
-// region) and ordering rules (zh locale → 'cn' first, others → 'global'
-// first) are unchanged. Edit either the remote JSON or the bundled
+// Entries render in file order in every language; `region` stays in the
+// data only for older clients. Edit either the remote JSON or the bundled
 // JSON; remote wins when both are present.
 type DirectoryEntry = {
   name: string;
   url: string;
   baseUrl: string;
   anthropicUrl: string;
-  modelId: string;
-  // Optional list of model ids this vendor serves on the same endpoint (e.g.
-  // Volcengine exposes many). When present (≥2), clicking the row surfaces a
-  // dropdown in the Add-Model modal so users pick instead of hand-typing.
-  // model id list is the same across the OpenAI/Anthropic endpoints, so no
-  // per-protocol split is needed.
+  // Optional presets for services that cannot list models.
+  modelId?: string;
   modelIds?: string[];
   region: 'cn' | 'global';
+  group?: string;
+  edition?: string;
 };
 
 const BUNDLED_PROVIDERS: DirectoryEntry[] = modelDirectory.providers as DirectoryEntry[];
 
 const BUNDLED_RELAYS: DirectoryEntry[] = modelDirectory.relays as DirectoryEntry[];
 
-// Locale-aware reorder: zh* surfaces 'cn' entries first; everything else
-// surfaces 'global' first. Within each region we keep the curated JSON order
-// (Array.prototype.sort is stable in modern engines).
-function sortByLocale(list: DirectoryEntry[], locale: string): DirectoryEntry[] {
-  const cnFirst = locale.toLowerCase().startsWith('zh');
-  const weight = (e: DirectoryEntry) =>
-    cnFirst ? (e.region === 'cn' ? 0 : 1) : e.region === 'global' ? 0 : 1;
-  return [...list].sort((a, b) => weight(a) - weight(b));
+// Older remote/cache payloads can still contain obsolete model IDs.
+function directoryVariant(entry: DirectoryEntry): DirectoryVariant {
+  const preset = [...BUNDLED_PROVIDERS, ...BUNDLED_RELAYS].find(
+    (preset) => preset.baseUrl === entry.baseUrl && preset.anthropicUrl === entry.anthropicUrl
+  );
+  const hasPreset = !!(preset?.modelId || preset?.modelIds?.length);
+  const candidates = hasPreset ? (entry.modelIds ?? preset?.modelIds ?? []) : [];
+  const defaultId = hasPreset ? entry.modelId || preset?.modelId : undefined;
+  return {
+    name: entry.name,
+    label: editionInfo(entry).edition ?? entry.name,
+    url: entry.url,
+    baseUrl: entry.baseUrl,
+    anthropicUrl: entry.anthropicUrl,
+    modelIdOptions: defaultId
+      ? [defaultId, ...candidates.filter((id) => id !== defaultId)]
+      : candidates,
+  };
 }
 
-function ProviderRow({ entry, onAdd }: { entry: DirectoryEntry; onAdd: () => void }) {
-  const iconSrc = getModelIcon(entry.name, '');
-  const openSite = () => shellOpen(entry.url).catch(() => window.open(entry.url, '_blank'));
+const openSite = (url: string) => shellOpen(url).catch(() => window.open(url, '_blank'));
+
+// One provider or relay in the directory deck: the card adds a model, the
+// link icon opens the site.
+function DirectoryCard({ item, onAdd }: { item: ProviderItem; onAdd: () => void }) {
+  const first = item.entries[0];
+  // Several editions of one company list them after the name; the site is
+  // behind the link icon.
+  const editions =
+    item.entries.length > 1
+      ? item.entries.map((entry) => editionInfo(entry).edition ?? entry.name).join(' / ')
+      : undefined;
   return (
-    <DirectoryRow
-      name={entry.name}
-      url={entry.url}
-      iconSrc={iconSrc}
-      onOpen={openSite}
-      openLabel={`Open ${entry.name} website`}
-      add={{ onClick: onAdd, label: `Add model: ${entry.name}` }}
+    <BrandDeckCard
+      name={item.name}
+      detail={editions}
+      iconSrc={getModelIcon(first.name, '')}
+      label={`Add model: ${item.name}`}
+      onClick={onAdd}
+      open={
+        first.url
+          ? {
+              onClick: () => void openSite(first.url),
+              label: `Open ${item.name} website`,
+            }
+          : undefined
+      }
     />
   );
 }
 
+// Editions of one company (regions or plans) share a `group`. A remote or
+// cached directory without the field falls back to the bundled entry with
+// the same endpoints, so grouping does not wait for the remote update.
+function editionInfo(entry: DirectoryEntry): Pick<DirectoryEntry, 'group' | 'edition'> {
+  if (entry.group) return entry;
+  const bundled = [...BUNDLED_PROVIDERS, ...BUNDLED_RELAYS].find(
+    (b) => b.baseUrl === entry.baseUrl && b.anthropicUrl === entry.anthropicUrl
+  );
+  return { group: bundled?.group, edition: bundled?.edition };
+}
+
+type ProviderItem = { name: string; entries: DirectoryEntry[] };
+
+function groupProviders(entries: DirectoryEntry[]): ProviderItem[] {
+  const items: ProviderItem[] = [];
+  const grouped = new Map<string, ProviderItem>();
+  for (const entry of entries) {
+    const group = editionInfo(entry).group;
+    if (!group) {
+      items.push({ name: entry.name, entries: [entry] });
+      continue;
+    }
+    const existing = grouped.get(group);
+    if (existing) {
+      existing.entries.push(entry);
+    } else {
+      const item = { name: group, entries: [entry] };
+      grouped.set(group, item);
+      items.push(item);
+    }
+  }
+  // A group with only one edition present keeps that edition's own name.
+  return items.map((item) =>
+    item.entries.length === 1 ? { ...item, name: item.entries[0].name } : item
+  );
+}
+
 export function ModelNexusPanel() {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
 
   // Bundled JSON paints immediately, remote swaps in if newer content
   // is available. Failure modes (remote down + cache miss): backend
@@ -393,44 +458,43 @@ export function ModelNexusPanel() {
     };
   }, []);
 
-  // One scrolling list under two headed sections (no tab switcher). Group order
-  // flips with the UI language: zh locales put the 中转站 (cn) section on top;
-  // other locales surface the providers (global) section first, 中转站 below.
+  // One scrolling list under two headed sections: sponsored relays on top,
+  // providers below. Both keep the directory file order in every language.
   const sections = useMemo(() => {
-    const relaysSorted = sortByLocale(relays, locale);
-    const providersSorted = sortByLocale(providers, locale);
-    const cnFirst = locale.toLowerCase().startsWith('zh');
-    const ordered: { key: string; title: string; entries: DirectoryEntry[] }[] = cnFirst
-      ? [
-          { key: 'relays', title: t('model.relays'), entries: relaysSorted },
-          { key: 'providers', title: t('model.providers'), entries: providersSorted },
-        ]
-      : [
-          { key: 'providers', title: t('model.providers'), entries: providersSorted },
-          { key: 'relays', title: t('model.relays'), entries: relaysSorted },
-        ];
+    const ordered: { key: string; title: string; entries: DirectoryEntry[] }[] = [
+      { key: 'relays', title: t('model.relays'), entries: relays },
+      { key: 'providers', title: t('model.providers'), entries: providers },
+    ];
     // Hide a group the directory doesn't currently provide.
     return ordered.filter((s) => s.entries.length > 0);
-  }, [locale, providers, relays, t]);
+  }, [providers, relays, t]);
   const { setNewModelForm, setEditingModelId, setShowAddModelModal } = useModelNexus();
 
-  const handleAddFromEntry = useCallback(
-    (entry: DirectoryEntry) => {
-      const options = entry.modelIds ?? [];
+  const openAddModel = useCallback(
+    (entries: DirectoryEntry[]) => {
+      const variants = entries.map(directoryVariant);
+      const first = variants[0];
       setNewModelForm({
-        name: entry.name,
-        baseUrl: entry.baseUrl,
-        anthropicUrl: entry.anthropicUrl,
+        name: first.name,
+        baseUrl: first.baseUrl,
+        anthropicUrl: first.anthropicUrl,
         apiKey: '',
-        // Default to the curated default, else the first listed id, else blank.
-        modelId: entry.modelId || options[0] || '',
-        modelIdOptions: options,
+        // Discovery chooses the default; presets apply only when it is unsupported.
+        modelId: '',
+        modelIdOptions: first.modelIdOptions,
+        directoryVariants: variants.length > 1 ? variants : undefined,
       });
       setEditingModelId(null);
       setShowAddModelModal(true);
     },
     [setNewModelForm, setEditingModelId, setShowAddModelModal]
   );
+
+  const openBlankModel = () => {
+    setNewModelForm(BLANK_MODEL_FORM);
+    setEditingModelId(null);
+    setShowAddModelModal(true);
+  };
 
   return (
     <div className="flex-1 px-2 pb-2 overflow-y-auto">
@@ -443,11 +507,16 @@ export function ModelNexusPanel() {
             </span>
             <span className="flex-1 h-px bg-cyber-border/60" />
           </div>
-          <div className="space-y-2">
-            {section.entries.map((entry) => (
-              <ProviderRow key={entry.name} entry={entry} onAdd={() => handleAddFromEntry(entry)} />
+          {/* Relays first, then providers, each a deck of brand cards; the
+              light "add model" card opens the providers' deck. */}
+          <BrandDeck>
+            {section.key === 'providers' && (
+              <BrandDeckAddCard name={t('btn.addModel')} onClick={openBlankModel} />
+            )}
+            {groupProviders(section.entries).map((item) => (
+              <DirectoryCard key={item.name} item={item} onAdd={() => openAddModel(item.entries)} />
             ))}
-          </div>
+          </BrandDeck>
         </div>
       ))}
     </div>
@@ -456,10 +525,52 @@ export function ModelNexusPanel() {
 
 // ===== Add/Edit Model Modal =====
 
+function DirectoryVariantTabs({
+  variants,
+  baseUrl,
+  anthropicUrl,
+  onSelect,
+}: {
+  variants: DirectoryVariant[];
+  baseUrl: string;
+  anthropicUrl: string;
+  onSelect: (variant: DirectoryVariant) => void;
+}) {
+  const active = variants.find((v) => v.baseUrl === baseUrl && v.anthropicUrl === anthropicUrl);
+  const site = active?.url;
+  return (
+    <div className="flex items-stretch gap-2">
+      <ViewModeTabs
+        value={active?.name ?? ''}
+        options={variants.map((v) => ({ value: v.name, label: v.label }))}
+        onChange={(name) => {
+          const variant = variants.find((v) => v.name === name);
+          if (variant) onSelect(variant);
+        }}
+      />
+      {site && (
+        <button
+          type="button"
+          onClick={() => shellOpen(site).catch(() => window.open(site, '_blank'))}
+          aria-label={`Open ${active?.name} website`}
+          className="flex items-center justify-center px-1 text-cyber-text-secondary transition-colors hover:text-cyber-text"
+        >
+          <ExternalLink size={20} strokeWidth={2} aria-hidden="true" />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function AddModelModal() {
   const { t } = useI18n();
   const { showToast } = useToast();
   const [isSavingModel, setIsSavingModel] = useState(false);
+  const voiceState = useVoiceInputStore();
+  const activePage = useNavigationStore((state) => state.activePage);
+  const voiceAttempt = useRef(0);
+  const keyAttempt = useRef(0);
+  const [keyDecryptError, setKeyDecryptError] = useState<string | null>(null);
   const { addSelectedModel, updateSelectedModel } = useFreeModels();
   const {
     showAddModelModal,
@@ -469,6 +580,7 @@ export function AddModelModal() {
     newModelForm,
     setNewModelForm,
     keyDestroyed,
+    setKeyDestroyed,
     closeModelModal,
     setUserModels,
     updateUserModel,
@@ -477,7 +589,32 @@ export function AddModelModal() {
     setModelModalDestination,
   } = useModelNexus();
 
+  useLayoutEffect(() => {
+    voiceAttempt.current += 1;
+  }, [showAddModelModal, modelModalAnimatingOut, modelModalDestination, activePage]);
+  useLayoutEffect(() => {
+    keyAttempt.current += 1;
+  }, [
+    showAddModelModal,
+    modelModalAnimatingOut,
+    modelModalDestination,
+    activePage,
+    editingModelId,
+    newModelForm.apiKey,
+  ]);
+  useEffect(() => {
+    if (showAddModelModal && modelModalDestination === 'voiceInput' && activePage !== 'voice')
+      closeModelModal();
+  }, [showAddModelModal, modelModalDestination, activePage, closeModelModal]);
+
   if (!showAddModelModal) return null;
+  const voiceForm = modelModalDestination === 'voiceInput';
+  const voiceDisabled =
+    voiceForm &&
+    (!voiceState.snapshot ||
+      voiceState.saving ||
+      voiceState.pending ||
+      voiceBusy(voiceState.snapshot.phase));
 
   // One-click paste affordance for the modal's free-text fields. Plain text,
   // no button styling / hover effect — the label never changes. The `normalize`
@@ -518,7 +655,7 @@ export function AddModelModal() {
       }}
     >
       {/* Backdrop */}
-      <div className="absolute inset-0 bg-black/60" onClick={closeModelModal} />
+      <div className="absolute inset-0" onClick={closeModelModal} />
 
       <div
         role="dialog"
@@ -539,19 +676,21 @@ export function AddModelModal() {
                 ? newModelForm.accountSource
                   ? '编辑账号配置'
                   : t('model.editConfig')
-                : modelModalDestination === 'freeRouter'
-                  ? t(
-                      newModelForm.accountSource
-                        ? 'freeModels.addAccountToRouter'
-                        : 'freeModels.addToRouter'
-                    )
-                  : t('btn.addModel')}
+                : voiceForm
+                  ? t(newModelForm.accountSource ? 'voice.accountInput' : 'voice.addModel')
+                  : modelModalDestination === 'freeRouter'
+                    ? t(
+                        newModelForm.accountSource
+                          ? 'freeModels.addAccountToRouter'
+                          : 'freeModels.addToRouter'
+                      )
+                    : t('btn.addModel')}
             </span>
           </div>
           <button
             onClick={closeModelModal}
             aria-label={t('btn.close')}
-            className="text-cyber-text-secondary hover:text-cyber-text transition-colors"
+            className="text-cyber-text-secondary close-button transition-colors"
           >
             <X size={18} />
           </button>
@@ -574,19 +713,43 @@ export function AddModelModal() {
                 />
               </div>
             )}
+            {!newModelForm.accountSource && newModelForm.directoryVariants && (
+              <DirectoryVariantTabs
+                variants={newModelForm.directoryVariants}
+                baseUrl={newModelForm.baseUrl}
+                anthropicUrl={newModelForm.anthropicUrl}
+                onSelect={(variant) =>
+                  setNewModelForm((prev) => {
+                    const current = prev.directoryVariants?.find(
+                      (v) => v.baseUrl === prev.baseUrl && v.anthropicUrl === prev.anthropicUrl
+                    );
+                    return {
+                      ...prev,
+                      // Keep a name the user typed; replace only the edition's own name.
+                      name: !prev.name || prev.name === current?.name ? variant.name : prev.name,
+                      baseUrl: variant.baseUrl,
+                      anthropicUrl: variant.anthropicUrl,
+                      modelId: '',
+                      modelIdOptions: variant.modelIdOptions,
+                    };
+                  })
+                }
+              />
+            )}
             {newModelForm.accountSource ? (
               <AccountModelFields
                 source={newModelForm.accountSource}
                 modelId={newModelForm.modelId}
                 modelIdOptions={newModelForm.modelIdOptions}
                 setForm={setNewModelForm}
-                active={!modelModalAnimatingOut}
+                active={!modelModalAnimatingOut && (!voiceForm || activePage === 'voice')}
+                voice={voiceForm}
               />
             ) : (
               <>
                 <div>
                   <label className="block text-xs text-cyber-text-secondary mb-1">
-                    {t('model.openaiUrl')}
+                    {t(voiceForm ? 'voice.apiUrl' : 'model.openaiUrl')}
                   </label>
                   <div className="relative">
                     <input
@@ -596,45 +759,57 @@ export function AddModelModal() {
                       onChange={(e) =>
                         setNewModelForm((prev) => ({
                           ...prev,
-                          baseUrl: normalizeOpenaiUrl(e.target.value),
+                          baseUrl: voiceForm ? e.target.value : normalizeOpenaiUrl(e.target.value),
                         }))
                       }
                       className="w-full bg-cyber-input border border-cyber-border px-2 py-1.5 pr-16 text-xs text-cyber-text font-mono focus:border-cyber-border focus:outline-none rounded-button"
                     />
-                    {pasteButton('baseUrl', normalizeOpenaiUrl)}
+                    {pasteButton(
+                      'baseUrl',
+                      voiceForm ? (value) => value.trim() : normalizeOpenaiUrl
+                    )}
                   </div>
                 </div>
-                <div>
-                  <label className="block text-xs text-cyber-text-secondary mb-1">
-                    {t('model.anthropicUrl')}
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      placeholder="https://x.x.com/anthropic"
-                      value={newModelForm.anthropicUrl}
-                      onChange={(e) =>
-                        setNewModelForm((prev) => ({
-                          ...prev,
-                          anthropicUrl: normalizeAnthropicUrl(e.target.value),
-                        }))
-                      }
-                      className="w-full bg-cyber-input border border-cyber-border px-2 py-1.5 pr-16 text-xs text-cyber-text font-mono focus:border-cyber-border focus:outline-none rounded-button"
-                    />
-                    {pasteButton('anthropicUrl', normalizeAnthropicUrl)}
+                {!voiceForm && (
+                  <div>
+                    <label className="block text-xs text-cyber-text-secondary mb-1">
+                      {t('model.anthropicUrl')}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        placeholder="https://x.x.com/anthropic"
+                        value={newModelForm.anthropicUrl}
+                        onChange={(e) =>
+                          setNewModelForm((prev) => ({
+                            ...prev,
+                            anthropicUrl: normalizeAnthropicUrl(e.target.value),
+                          }))
+                        }
+                        className="w-full bg-cyber-input border border-cyber-border px-2 py-1.5 pr-16 text-xs text-cyber-text font-mono focus:border-cyber-border focus:outline-none rounded-button"
+                      />
+                      {pasteButton('anthropicUrl', normalizeAnthropicUrl)}
+                    </div>
                   </div>
-                </div>
+                )}
               </>
             )}
-            {!newModelForm.accountSource && (
-              <ApiModelFields
-                key={editingModelId ?? 'new'}
-                form={newModelForm}
-                setForm={setNewModelForm}
-                editing={!!editingModelId}
-                active={!modelModalAnimatingOut && !isSavingModel}
-              />
-            )}
+            {!newModelForm.accountSource &&
+              (voiceForm ? (
+                <VoiceApiFields
+                  form={newModelForm}
+                  setForm={setNewModelForm}
+                  active={!modelModalAnimatingOut && !isSavingModel && !voiceDisabled}
+                />
+              ) : (
+                <ApiModelFields
+                  key={editingModelId ?? 'new'}
+                  form={newModelForm}
+                  setForm={setNewModelForm}
+                  editing={!!editingModelId}
+                  active={!modelModalAnimatingOut && !isSavingModel}
+                />
+              ))}
             {!newModelForm.accountSource && (
               <div>
                 <label className="block text-xs text-cyber-text-secondary mb-1">
@@ -655,6 +830,19 @@ export function AddModelModal() {
                     className="w-full bg-cyber-input border border-cyber-border px-2 py-1.5 pr-20 text-xs text-cyber-text font-mono focus:border-cyber-border focus:outline-none rounded-button"
                     readOnly={newModelForm.apiKey.startsWith('enc:v1:')}
                   />
+                  {newModelForm.apiKey.startsWith('enc:v1:') &&
+                    (keyDestroyed || keyDecryptError === newModelForm.apiKey) && (
+                      <button
+                        type="button"
+                        className="absolute right-8 top-1/2 -translate-y-1/2 text-xs text-cyber-text-secondary"
+                        onClick={() => {
+                          setKeyDestroyed(false);
+                          setNewModelForm((current) => ({ ...current, apiKey: '' }));
+                        }}
+                      >
+                        {t('key.replace')}
+                      </button>
+                    )}
                   {/* One-click paste from clipboard — plain text affordance (no
                     border / button styling, no hover effect, label never
                     changes). Shown only while the key is editable (plaintext);
@@ -683,34 +871,28 @@ export function AddModelModal() {
                       type="button"
                       disabled={!newModelForm.apiKey}
                       onClick={async () => {
+                        const attempt = ++keyAttempt.current;
                         if (newModelForm.apiKey.startsWith('enc:v1:')) {
                           try {
                             const plain = await api.decryptSecret(newModelForm.apiKey);
+                            if (attempt !== keyAttempt.current) return;
                             const newKey = plain || '';
+                            setKeyDestroyed(false);
                             setNewModelForm((prev) => ({ ...prev, apiKey: newKey }));
-                            if (editingModelId) {
-                              setUserModels((prev) =>
-                                prev.map((m) =>
-                                  m.internalId === editingModelId ? { ...m, apiKey: newKey } : m
-                                )
-                              );
-                            }
                           } catch {
-                            setNewModelForm((prev) => ({ ...prev, apiKey: '' }));
+                            if (attempt === keyAttempt.current) {
+                              setKeyDecryptError(newModelForm.apiKey);
+                              showToast('error', t('key.decryptFailed'));
+                            }
                           }
                         } else {
                           try {
                             const encrypted = await api.encryptSecret(newModelForm.apiKey);
+                            if (attempt !== keyAttempt.current) return;
+                            setKeyDestroyed(false);
                             setNewModelForm((prev) => ({ ...prev, apiKey: encrypted }));
-                            if (editingModelId) {
-                              setUserModels((prev) =>
-                                prev.map((m) =>
-                                  m.internalId === editingModelId ? { ...m, apiKey: encrypted } : m
-                                )
-                              );
-                            }
-                          } catch {
-                            // stay plaintext on failure
+                          } catch (error) {
+                            if (attempt === keyAttempt.current) showToast('error', String(error));
                           }
                         }
                       }}
@@ -750,9 +932,9 @@ export function AddModelModal() {
           </button>
           <button
             type="button"
-            disabled={isSavingModel}
+            disabled={isSavingModel || voiceDisabled}
             onClick={async () => {
-              if (isSavingModel) return;
+              if (isSavingModel || voiceDisabled) return;
               if (
                 !newModelForm.accountSource &&
                 newModelForm.baseUrl.trim() &&
@@ -769,8 +951,13 @@ export function AddModelModal() {
                 return;
               }
               setIsSavingModel(true);
+              const attempt = voiceAttempt.current;
+              const isCurrent = () => voiceAttempt.current === attempt;
               try {
-                if (editingModelId) {
+                if (voiceForm) {
+                  await saveVoiceSource(newModelForm, isCurrent);
+                  if (!isCurrent()) return;
+                } else if (editingModelId) {
                   const updatedModel = await api.updateModel(editingModelId, {
                     name: newModelForm.name,
                     baseUrl: newModelForm.baseUrl,
@@ -821,7 +1008,13 @@ export function AddModelModal() {
                       throw error;
                     }
                   } else {
-                    setUserModels((prev) => [...prev, newModel]);
+                    setUserModels((prev) =>
+                      prev.some((model) => model.internalId === newModel.internalId)
+                        ? prev.map((model) =>
+                            model.internalId === newModel.internalId ? newModel : model
+                          )
+                        : [...prev, newModel]
+                    );
                   }
                 }
 
@@ -836,8 +1029,17 @@ export function AddModelModal() {
                 setShowAddModelModal(false);
                 setModelModalDestination('modelNexus');
               } catch (error) {
+                if (voiceForm && !isCurrent()) return;
                 console.error('Save model failed:', error);
-                showToast('error', t('error.requestFailed'));
+                const message = error instanceof Error ? error.message : String(error);
+                showToast(
+                  'error',
+                  t(
+                    voiceForm && message.startsWith('voice.error.')
+                      ? (message as TKey)
+                      : 'error.requestFailed'
+                  )
+                );
               } finally {
                 setIsSavingModel(false);
               }

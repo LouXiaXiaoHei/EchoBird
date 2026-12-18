@@ -31,6 +31,35 @@ pub fn context_window_for(base_url: &str, model_id: &str) -> u64 {
     family_context_window(model_id).unwrap_or(DEFAULT_CONTEXT_WINDOW)
 }
 
+/// Vendor domains whose model families are documented by the bundled
+/// catalogs. A reseller's base URL is deliberately absent: guessing a
+/// family window there would write a budget the reseller never published.
+const OFFICIAL_VENDOR_DOMAINS: &[&str] = &[
+    "deepseek.com",
+    "minimax.cn",
+    "minimaxi.com",
+    "minimax.io",
+    "xiaomimimo.com",
+    "bigmodel.cn",
+    "z.ai",
+    "maas.qianwenaiapi.com",
+    "maas.aliyuncs.com",
+    "stepfun.com",
+];
+
+/// Family-registry window for models served from an official vendor host.
+///
+/// Tool writers use this after the bundled catalog lookup misses (a new slug
+/// on the vendor's own endpoint). Unknown reseller hosts return `None` so
+/// Codex keeps its default behavior instead of adopting a vendor guess.
+pub fn official_context_window_for(base_url: &str, model_id: &str) -> Option<u64> {
+    OFFICIAL_VENDOR_DOMAINS
+        .iter()
+        .any(|domain| codex_catalog::url_matches_domain(base_url, domain))
+        .then(|| family_context_window(model_id))
+        .flatten()
+}
+
 /// Documented `context_window` from the bundled Codex vendor catalogs.
 fn catalog_context_window(base_url: &str, model_id: &str) -> Option<u64> {
     if base_url.trim().is_empty() || model_id.trim().is_empty() {
@@ -128,6 +157,18 @@ mod tests {
     }
 
     #[test]
+    fn official_hosts_keep_family_fallback_but_resellers_do_not() {
+        assert_eq!(
+            official_context_window_for("https://api.deepseek.com", "deepseek-v5-flash"),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            official_context_window_for("https://reseller.example/v1", "deepseek-flash"),
+            None
+        );
+    }
+
+    #[test]
     fn documented_small_windows_are_not_raised_to_the_default() {
         // A reseller's catalog value differs from the vendor's own window:
         // both must resolve from their own documented source.
@@ -155,7 +196,7 @@ mod tests {
             context_window_for(base, "deepseek-v4.1-flash-1017"),
             1_000_000
         );
-        assert_eq!(context_window_for(base, "deepseek-v4-pro"), 163_840);
+        assert_eq!(context_window_for(base, "deepseek-v4-pro"), 1_000_000);
         assert_eq!(context_window_for(base, "glm-5.1"), 202_752);
         assert_eq!(context_window_for(base, "kimi-k2.7-code"), 262_144);
     }

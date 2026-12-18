@@ -1,11 +1,13 @@
+import { useToast } from '../../components/Toast';
 import { useState } from 'react';
-import { X, ChevronDown } from 'lucide-react';
+import { X, ChevronDown, Plus, SquarePen, Trash2 } from 'lucide-react';
 import { useConfirm } from '../../components/ConfirmDialog';
 import { ViewModeTabs } from '../../components/ViewModeTabs';
 import { useI18n } from '../../hooks/useI18n';
 import * as api from '../../api/tauri';
 import { useMotherAgent } from './context';
 import { ConversationList } from './ConversationList';
+import '../../components/brandCards.css';
 
 // ===== Right Panel (aside area) — SERVERS =====
 export function MotherAgentPanel() {
@@ -21,6 +23,7 @@ export function MotherAgentPanel() {
     parasiteAgent,
   } = useMotherAgent();
   const confirm = useConfirm();
+  const { showToast } = useToast();
   const { t } = useI18n();
 
   // When parasite (Claude Code) is active, server selection is meaningless:
@@ -75,6 +78,7 @@ export function MotherAgentPanel() {
       {/* Header with tabs */}
       <div className="h-10 px-2 flex items-center justify-between bg-transparent">
         <ViewModeTabs
+          fullWidth
           value={panelTab}
           onChange={setPanelTab}
           options={[
@@ -94,7 +98,7 @@ export function MotherAgentPanel() {
           }}
         >
           {/* Backdrop */}
-          <div className="absolute inset-0 bg-black/60" onClick={() => setShowSSHModal(false)} />
+          <div className="absolute inset-0" onClick={() => setShowSSHModal(false)} />
 
           <div
             className="relative w-[400px] max-w-[90vw] border border-cyber-border/30 bg-cyber-surface shadow-2xl rounded-xl overflow-hidden"
@@ -111,7 +115,7 @@ export function MotherAgentPanel() {
               </div>
               <button
                 onClick={() => setShowSSHModal(false)}
-                className="text-cyber-text-secondary hover:text-cyber-text transition-colors"
+                className="text-cyber-text-secondary close-button transition-colors"
               >
                 <X size={18} />
               </button>
@@ -206,8 +210,8 @@ export function MotherAgentPanel() {
                           try {
                             const encrypted = await api.encryptSecret(sshForm.password);
                             setSSHForm((f) => ({ ...f, password: encrypted }));
-                          } catch {
-                            // stay plaintext on failure
+                          } catch (error) {
+                            showToast('error', String(error));
                           }
                         }
                       }}
@@ -299,20 +303,19 @@ export function MotherAgentPanel() {
                   if (!sshForm.host.trim()) return;
                   const host = sshForm.host.trim();
                   const username = sshForm.username.trim();
-                  // Auto-overwrite: remove existing server with same host + username
+                  // Replace the existing record in one durable write.
                   const existing = sshServers.find(
                     (s) => s.host === host && s.username === username
                   );
-                  if (existing) await removeSSHServer(existing.id);
                   const newServer = {
-                    id: Date.now().toString(),
+                    id: existing?.id ?? Date.now().toString(),
                     host,
                     port: sshForm.port || '22',
                     username,
                     password: sshForm.password,
                     alias: sshForm.alias.trim() || undefined,
                   };
-                  await addSSHServer(newServer);
+                  if (!(await addSSHServer(newServer))) return;
                   setSSHForm({
                     host: '',
                     port: '22',
@@ -346,29 +349,40 @@ export function MotherAgentPanel() {
             className={parasiteLocked ? 'pointer-events-none opacity-40 space-y-2' : 'space-y-2'}
             aria-disabled={parasiteLocked}
           >
+            {/* Add: the light card, as at the top of the conversation list */}
+            <button
+              onClick={() => {
+                setSSHForm({
+                  host: '',
+                  port: '22',
+                  username: '',
+                  password: '',
+                  alias: '',
+                  showPassword: false,
+                });
+                setSSHTestResult(null);
+                setShowSSHModal(true);
+              }}
+              type="button"
+              className="brand-new-row rounded-card"
+            >
+              <span className="brand-deck-plus" aria-hidden="true">
+                <Plus size={14} strokeWidth={3} />
+              </span>
+              {t('mother.addServer')}
+            </button>
             {/* Local server — always first */}
             <div
               onClick={() => !isProcessing && selectServer('local')}
-              className={`p-3 rounded transition-colors select-none flex items-center border bg-cyber-surface/60 ${isProcessing && selectedServerId !== 'local' ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'} ${
-                selectedServerId === 'local'
-                  ? 'border-cyber-accent'
-                  : 'border-transparent hover:bg-cyber-elevated/70'
+              className={`chat-row h-14 shrink-0 px-[11px] py-1 rounded-card select-none flex items-center ${isProcessing && selectedServerId !== 'local' ? 'opacity-40' : 'cursor-default'} ${
+                selectedServerId === 'local' ? 'is-active' : ''
               }`}
             >
-              <div className="mr-3">
-                <div
-                  className={`w-4 h-4 rounded-full border-2 relative ${selectedServerId === 'local' ? 'border-cyber-accent' : 'border-cyber-border'}`}
-                >
-                  {selectedServerId === 'local' && (
-                    <div className="w-2 h-2 rounded-full bg-cyber-accent absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
-                  )}
-                </div>
-              </div>
-              <div className="flex-1 min-w-0">
-                <div className="text-xs text-cyber-text-secondary mb-0.5 tracking-widest uppercase font-mono">
+              <div className="flex-1 min-w-0 grid grid-cols-[minmax(0,1fr)] auto-rows-[16px] items-center">
+                <div className="text-xs text-cyber-text-secondary leading-[16px] tracking-widest uppercase font-mono">
                   {t('mother.local')}
                 </div>
-                <div className="text-sm font-bold truncate text-cyber-text font-mono">
+                <div className="text-sm leading-[16px] font-bold truncate text-cyber-text font-mono">
                   127.0.0.1
                 </div>
               </div>
@@ -378,23 +392,12 @@ export function MotherAgentPanel() {
               <div
                 key={server.id}
                 onClick={() => !isProcessing && selectServer(server.id)}
-                className={`p-3 rounded transition-colors select-none flex items-center border bg-cyber-surface/60 ${isProcessing && selectedServerId !== server.id ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'} ${
-                  selectedServerId === server.id
-                    ? 'border-cyber-accent'
-                    : 'border-transparent hover:bg-cyber-elevated/70'
+                className={`chat-row h-14 shrink-0 px-[11px] py-1 rounded-card select-none flex items-center ${isProcessing && selectedServerId !== server.id ? 'opacity-40' : 'cursor-default'} ${
+                  selectedServerId === server.id ? 'is-active' : ''
                 }`}
               >
-                <div className="mr-3">
-                  <div
-                    className={`w-4 h-4 rounded-full border-2 relative ${selectedServerId === server.id ? 'border-cyber-accent' : 'border-cyber-border'}`}
-                  >
-                    {selectedServerId === server.id && (
-                      <div className="w-2 h-2 rounded-full bg-cyber-accent absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" />
-                    )}
-                  </div>
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-1 mb-0.5">
+                <div className="flex-1 min-w-0 grid grid-cols-[minmax(0,1fr)] auto-rows-[16px] items-center">
+                  <div className="flex min-w-0 items-center gap-1 leading-[16px]">
                     <span className="text-xs text-cyber-text-secondary tracking-widest uppercase font-mono truncate flex-1 min-w-0">
                       {server.alias || t('mother.local')}
                     </span>
@@ -410,9 +413,11 @@ export function MotherAgentPanel() {
                         });
                         if (ok) removeSSHServer(server.id);
                       }}
-                      className="text-xs font-mono text-cyber-text-muted/50 hover:text-red-500 transition-colors flex-shrink-0"
+                      type="button"
+                      aria-label={t('btn.delete')}
+                      className="flex h-5 w-5 flex-shrink-0 items-center justify-center text-cyber-text-muted transition-colors hover:text-red-500"
                     >
-                      [{t('btn.delete')}]
+                      <Trash2 size={13} aria-hidden="true" />
                     </button>
                     <button
                       onClick={async (e) => {
@@ -437,12 +442,14 @@ export function MotherAgentPanel() {
                         setSSHTestResult(null);
                         setShowSSHModal(true);
                       }}
-                      className="text-xs font-mono text-cyber-text-muted/50 hover:text-cyber-text transition-colors flex-shrink-0"
+                      type="button"
+                      aria-label={t('btn.edit')}
+                      className="flex h-5 w-5 flex-shrink-0 items-center justify-center text-cyber-text-muted transition-colors hover:text-cyber-text"
                     >
-                      [{t('btn.edit')}]
+                      <SquarePen size={13} aria-hidden="true" />
                     </button>
                   </div>
-                  <div className="text-sm font-bold truncate text-cyber-text font-mono">
+                  <div className="text-sm leading-[16px] font-bold truncate text-cyber-text font-mono">
                     {server.username ? `${server.username}@` : ''}
                     {server.host}
                     {server.port !== '22' ? `:${server.port}` : ''}
@@ -450,24 +457,6 @@ export function MotherAgentPanel() {
                 </div>
               </div>
             ))}
-            {/* Add button card */}
-            <button
-              onClick={() => {
-                setSSHForm({
-                  host: '',
-                  port: '22',
-                  username: '',
-                  password: '',
-                  alias: '',
-                  showPassword: false,
-                });
-                setSSHTestResult(null);
-                setShowSSHModal(true);
-              }}
-              className="w-full p-4 border border-dashed border-cyber-border/30 rounded hover:border-cyber-border/60 hover:bg-cyber-text/5 transition-all text-cyber-text/60 hover:text-cyber-text text-[14px] font-semibold"
-            >
-              + {t('mother.addServer')}
-            </button>
           </div>
         ) : (
           /* ── SSH GUIDE tab (accordion) ── */

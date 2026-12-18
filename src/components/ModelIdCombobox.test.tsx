@@ -114,8 +114,7 @@ function update(extra: Partial<Props>) {
 const input = () => renderer.root.findByType('input');
 const menus = () => renderer.root.findAll((node) => node.props.style?.position === 'fixed');
 const options = () => menus()[0].findAll((node) => typeof node.props.onMouseDown === 'function');
-const optionTexts = () =>
-  options().map((node) => node.findAllByType('span')[0]?.children[0] ?? node.children[0]);
+const optionTexts = () => options().map((node) => node.findAllByType('span')[0].children[0]);
 const button = (label: string) => renderer.root.findByProps({ 'aria-label': label });
 const key = (name: string) => {
   const preventDefault = vi.fn();
@@ -161,14 +160,18 @@ it('preserves arbitrary API model input and its plain-text paste action', () => 
 it('preserves API browse, search, keyboard selection and the positioned body portal', () => {
   mount({ value: 'gpt-a', options: ['gpt-a', 'gpt-b', 'claude-a', 'gpt-a'] });
   act(() => input().props.onFocus());
-  expect(options().map((node) => node.children[0])).toEqual(['gpt-a', 'gpt-b', 'claude-a']);
+  expect(optionTexts()).toEqual(['gpt-a', 'gpt-b', 'claude-a']);
   expect(portal.mock.calls[portal.mock.calls.length - 1]?.[1]).toBe(body);
   expect(menus()[0].props.style).toMatchObject({ left: 12, width: 240, top: 131, maxHeight: 240 });
   expect(menus()[0].props.className).toContain('z-[9999]');
+  expect(menus()[0].props.className).toContain(
+    'app-tooltip selection-popover model-selection-menu'
+  );
+  expect(options()[0].props['data-selected']).toBe(true);
   expect(menus()[0].props.className).not.toContain('model-id-combobox-menu');
   expect(menus()[0].props.style.transformOrigin).toBeUndefined();
   act(() => input().props.onChange({ target: { value: 'gpt' } }));
-  expect(options().map((node) => node.children[0])).toEqual(['gpt-a', 'gpt-b']);
+  expect(optionTexts()).toEqual(['gpt-a', 'gpt-b']);
   key('ArrowDown');
   key('ArrowDown');
   expect(key('Enter')).toHaveBeenCalledOnce();
@@ -327,12 +330,12 @@ it('shows reliable positive multipliers without rounding and prioritizes the fre
   act(() => input().props.onFocus());
   const badges = (index: number) => options()[index].findAllByType('span');
   expect(badges(0).map((node) => node.children)).toEqual([['free-id'], ['免费']]);
-  expect(badges(0)[1].props.className).toContain('text-cyber-accent');
+  expect(badges(0)[1].props.className).toContain('text-green-500');
   expect(badges(1).map((node) => node.children)).toEqual([['zero-id'], ['免费']]);
   expect(badges(2).map((node) => node.children)).toEqual([['Paid display name'], ['0.79×']]);
   expect(badges(2)[1].props.className).toContain('text-cyber-text-muted');
   expect(badges(3).map((node) => node.children)).toEqual([['precise-id'], ['1.23456789×']]);
-  for (let index = 4; index < options().length; index += 1) expect(badges(index)).toHaveLength(0);
+  for (let index = 4; index < options().length; index += 1) expect(badges(index)).toHaveLength(1);
   act(() => options()[2].props.onMouseDown({ button: 0, preventDefault: vi.fn() }));
   expect(props.onChange).toHaveBeenCalledExactlyOnceWith('paid-id');
   expect(input().props.value).toBe('Paid display name');
@@ -346,7 +349,7 @@ it('opens controlled compact choices from the card, focuses the trigger, and clo
   expect(menus()).toHaveLength(0);
   expect(focus).not.toHaveBeenCalled();
   act(() => button('Open from card').props.onClick());
-  expect(options().map((node) => node.children[0])).toEqual(['one', 'two']);
+  expect(optionTexts()).toEqual(['one', 'two']);
   expect(button('Route model').props['aria-expanded']).toBe(true);
   expect(focus).toHaveBeenCalledOnce();
   expect(props.onOpenChange).not.toHaveBeenCalled();
@@ -469,11 +472,11 @@ it('clears a hovered option when card mousedown and click close then reopen, whi
 
   await clickCard();
   act(() => options()[1].props.onMouseEnter());
-  expect(options()[1].props.className.split(' ')).toContain('bg-cyber-text/10');
+  expect(options()[1].props['data-active']).toBe(true);
   await clickCard();
   expect(menus()).toHaveLength(0);
   await clickCard();
-  expect(options()[1].props.className.split(' ')).not.toContain('bg-cyber-text/10');
+  expect(options()[1].props['data-active']).toBeUndefined();
   press('Enter');
   expect(props.onChange).not.toHaveBeenCalled();
   press('ArrowDown');
@@ -561,12 +564,12 @@ it('keeps all cached compact choices through display-label updates and viewport 
   expect(options()).toHaveLength(40);
   expect(menu.props.style.maxHeight).toBe(360);
   expect(menu.props.className).toContain('overflow-y-auto');
-  expect(options()[39].children).toEqual(['Short name']);
+  expect(optionTexts()[39]).toBe('Short name');
 
   const longLabel = 'provider/a-long-display-label-with-a-version-and-release-identifier';
   await updateControlled({ optionLabels: { [ids[39]]: longLabel } });
   expect(menus()[0]).toBe(menu);
-  expect(options()[39].children).toEqual([longLabel]);
+  expect(optionTexts()[39]).toBe(longLabel);
   expect(menus()[0].props.style.width).toBe('max-content');
   expect(props.onChange).not.toHaveBeenCalled();
 
@@ -577,7 +580,7 @@ it('keeps all cached compact choices through display-label updates and viewport 
   });
   expect(options()).toHaveLength(40);
   expect(menus()[0]).toBe(menu);
-  expect(options()[39].children).toEqual([longLabel]);
+  expect(optionTexts()[39]).toBe(longLabel);
   const resize = vi
     .mocked(window.addEventListener)
     .mock.calls.find(([name]) => name === 'resize')?.[1] as (() => void) | undefined;
@@ -589,7 +592,7 @@ it('keeps all cached compact choices through display-label updates and viewport 
   expect(menu.props.style.bottom).toBe(121);
   expect(menu.props.style.maxHeight).toBe(91);
   expect(menu.props.style.bottom + menu.props.style.maxHeight).toBe(212);
-  expect(menu.props.style.maxWidth).toBe('calc(100vw - 16px)');
+  expect(menu.props.style.maxWidth).toBe('min(320px, calc(100vw - 16px))');
   expect(options()).toHaveLength(40);
 
   Object.assign(window, { innerWidth: 800, innerHeight: 800 });
@@ -623,11 +626,7 @@ it('shows labels while select-only choices preserve distinct IDs with duplicate 
   expect(props.onChange).not.toHaveBeenCalled();
   expect(renderer.root.findAllByType('button')).toHaveLength(1);
   act(() => input().props.onFocus());
-  expect(options().map((node) => node.children[0])).toEqual([
-    'Same account',
-    'Same account',
-    'unlabelled-id',
-  ]);
+  expect(optionTexts()).toEqual(['Same account', 'Same account', 'unlabelled-id']);
   const preventDefault = vi.fn();
   act(() => options()[1].props.onMouseDown({ button: 0, preventDefault }));
   expect(props.onChange).toHaveBeenCalledExactlyOnceWith('second-id');
@@ -641,7 +640,7 @@ it('searches display labels and still commits the selected ID', () => {
     optionLabels: { 'opaque-one': 'Claude account', 'opaque-two': 'Codex account' },
   });
   act(() => input().props.onChange({ target: { value: 'codex' } }));
-  expect(options().map((node) => node.children[0])).toEqual(['Codex account']);
+  expect(optionTexts()).toEqual(['Codex account']);
   key('ArrowDown');
   key('Enter');
   expect(props.onChange).toHaveBeenLastCalledWith('opaque-two');
@@ -663,9 +662,12 @@ it('marks supplied free metadata while preserving plain option and selected labe
       .findAllByType('span')
       .map((node) => node.children)
   ).toEqual([['Hy3'], ['免费']]);
-  expect(options()[1].children).toEqual(['paid-model']);
-  expect(options()[2].children).toEqual(['unknown-model']);
-  expect(options()).toHaveLength(3);
+  expect(optionTexts()).toEqual(['Hy3', 'paid-model', 'unknown-model']);
+  expect(
+    options()
+      .slice(1)
+      .map((row) => row.findAllByType('span').length)
+  ).toEqual([1, 1]);
   expect(props.onChange).not.toHaveBeenCalled();
 });
 
@@ -704,7 +706,7 @@ it('stably puts free models first without changing a manually entered ID', () =>
   for (const row of options().slice(0, 5)) {
     const badge = row.findAllByType('span')[1];
     expect(badge.children).toEqual(['免费']);
-    expect(badge.props.className).toContain('text-cyber-accent');
+    expect(badge.props.className).toContain('text-green-500');
   }
   expect(input().props.value).toBe('manual/Unlisted-ID');
   expect(props.onChange).not.toHaveBeenCalled();
@@ -746,7 +748,7 @@ it('lets explicit paid metadata override the free name and updates without selec
   expect(optionTexts()).toEqual(['model-free', 'paid-model']);
   update({ paidModelIds: ['model-free'] });
   expect(optionTexts()).toEqual(['paid-model', 'model-free']);
-  expect(options()[1].findAllByType('span')).toHaveLength(0);
+  expect(options()[1].findAllByType('span')).toHaveLength(1);
   expect(input().props.value).toBe('model-free');
   expect(props.onChange).not.toHaveBeenCalled();
 });
@@ -760,7 +762,7 @@ it('keeps non-model IDs in source order when name inference is disabled but hono
   });
   act(() => input().props.onFocus());
   expect(optionTexts()).toEqual(['paid-provider', 'free-account', 'free-provider']);
-  for (const row of options()) expect(row.findAllByType('span')).toHaveLength(0);
+  for (const row of options()) expect(row.findAllByType('span')).toHaveLength(1);
   update({
     freeModelIds: ['free-provider'],
     optionMultipliers: { 'paid-provider': 0 },
@@ -768,7 +770,7 @@ it('keeps non-model IDs in source order when name inference is disabled but hono
   expect(optionTexts()).toEqual(['paid-provider', 'free-provider', 'free-account']);
   expect(options()[0].findAllByType('span')[1].children).toEqual(['免费']);
   expect(options()[1].findAllByType('span')[1].children).toEqual(['免费']);
-  expect(options()[2].findAllByType('span')).toHaveLength(0);
+  expect(options()[2].findAllByType('span')).toHaveLength(1);
   expect(input().props.value).toBe('free-account');
   expect(props.onChange).not.toHaveBeenCalled();
 });
@@ -963,13 +965,19 @@ it('keeps compact route choices usable for short and long IDs, within the viewpo
   };
   expect(JSON.stringify(renderer.toJSON())).toContain(shortId);
   act(() => trigger().props.onClick());
-  expect(options().map((node) => node.children[0])).toEqual([shortId, longId]);
+  expect(optionTexts()).toEqual([shortId, longId]);
+  for (const row of options()) {
+    expect(row.props.className).toContain('grid-cols-[minmax(0,1fr)_3rem]');
+    expect(row.findAllByType('span')[0].props.className).toContain('truncate');
+  }
+  expect(options()[0].props['data-selected']).toBe(true);
+  expect(options()[1].props['data-selected']).toBeUndefined();
+  expect(options().flatMap((row) => row.findAllByType('svg'))).toHaveLength(0);
   expect(portal.mock.calls[portal.mock.calls.length - 1]?.[1]).toBe(body);
   const menuPosition = menus()[0].props.style;
   expect(menuPosition.left).toBeGreaterThanOrEqual(8);
   expect(menuPosition.width).toBe('max-content');
-  expect(menuPosition.minWidth).toBe('min(52px, calc(100vw - 16px))');
-  expect(menuPosition.maxWidth).toBe('calc(100vw - 16px)');
+  expect(menuPosition.maxWidth).toBe('min(320px, calc(100vw - 16px))');
   expect(menuPosition['--model-menu-left']).toBe('740px');
   expect(menuPosition.top).toBeUndefined();
   expect(menuPosition.transformOrigin).toBe('bottom');
@@ -996,7 +1004,7 @@ it('keeps compact route choices usable for short and long IDs, within the viewpo
   expect(JSON.stringify(renderer.toJSON())).toContain(longId);
   expect(menus()).toHaveLength(0);
   press('ArrowDown');
-  expect(options().map((node) => node.children[0])).toEqual([shortId, longId]);
+  expect(optionTexts()).toEqual([shortId, longId]);
   press('ArrowDown');
   expect(press('Enter')).toHaveBeenCalledOnce();
   expect(vi.mocked(props.onChange).mock.calls.map(([id]) => id)).toEqual([longId, shortId]);
@@ -1016,4 +1024,28 @@ it('keeps compact route choices usable for short and long IDs, within the viewpo
   expect(props.onChange).toHaveBeenCalledTimes(2);
   update({ disabled: false });
   expect(menus()).toHaveLength(0);
+});
+
+it('retains the free badge after selection and clears it when switching to a paid model', () => {
+  mountControlled({
+    value: 'paid-model',
+    options: ['hy3', 'paid-model'],
+    freeModelIds: ['hy3'],
+    freeLabel: '免费',
+    showSelectedFreeLabel: true,
+  });
+  const badge = () =>
+    button('Route model').findAllByProps({
+      className: 'shrink-0 font-sans text-green-500',
+    });
+  expect(badge()).toHaveLength(0);
+  act(() => button('Open from card').props.onClick());
+  act(() => options()[0].props.onMouseDown({ button: 0, preventDefault: vi.fn() }));
+  expect(props.onChange).toHaveBeenCalledExactlyOnceWith('hy3');
+  expect(badge()[0].children).toEqual(['免费']);
+  expect(menus()).toHaveLength(0);
+  act(() => button('Open from card').props.onClick());
+  act(() => options()[1].props.onMouseDown({ button: 0, preventDefault: vi.fn() }));
+  expect(props.onChange).toHaveBeenLastCalledWith('paid-model');
+  expect(badge()).toHaveLength(0);
 });

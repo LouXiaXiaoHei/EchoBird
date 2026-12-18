@@ -1,4 +1,4 @@
-import type { ModelConfig, ReasoningEffort } from '../../api/types';
+import type { AssistantReplySummary, ModelConfig, ReasoningEffort } from '../../api/types';
 import type { BubbleChip } from '../../components/chat/ChatBubble';
 import type { ChatConversation } from '../../hooks/useChatPersistence';
 
@@ -6,13 +6,21 @@ import type { ChatConversation } from '../../hooks/useChatPersistence';
 
 export type ChatMessage =
   | { type: 'user'; text: string; chips?: BubbleChip[] }
-  | { type: 'assistant'; text: string }
+  | {
+      type: 'assistant';
+      messageId: string;
+      text: string;
+      replySummary?: AssistantReplySummary;
+      incomplete?: boolean;
+    }
   | {
       type: 'tool_call';
       id: string;
       name: string;
       args: string;
       status: 'running' | 'done' | 'failed';
+      executing?: boolean;
+      liveOutput?: string;
       output?: string;
     }
   | { type: 'error'; text: string; i18nKey?: string }
@@ -39,11 +47,15 @@ export interface MotherAgentCtx {
   chatOutput: ChatMessage[];
   conversations: ChatConversation<ChatMessage>[];
   activeConversationId: string;
+  contextSize?: number;
+  contextSizeEditable: boolean;
+  setContextSize: (size: number) => void;
   createConversation: () => void;
   selectConversation: (id: string) => void;
   deleteConversation: (id: string) => Promise<void>;
   agentState: string;
   isProcessing: boolean;
+  turnStartedAt?: number;
   isResetting: boolean;
   agentModelData: ModelConfig | undefined;
   reasoningLevels: ReasoningEffort[];
@@ -54,7 +66,7 @@ export interface MotherAgentCtx {
   chatCursorPos: number;
   setChatCursorPos: (v: number) => void;
   chatInputRef: React.RefObject<HTMLTextAreaElement>;
-  chatEndRef: React.RefObject<HTMLDivElement>;
+  chatPrefillRef: React.MutableRefObject<{ text: string; cursor: number } | null>;
   handleChatSend: () => void;
   sendMessage: (msg: string, displayText?: string, chips?: BubbleChip[]) => void;
 
@@ -72,7 +84,7 @@ export interface MotherAgentCtx {
     username: string;
     password: string;
     alias?: string;
-  }) => void;
+  }) => Promise<boolean>;
   removeSSHServer: (id: string) => void;
   selectedServerId: string;
   selectServer: (id: string) => void;

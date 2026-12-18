@@ -77,10 +77,7 @@ pub async fn fetch_store_models() -> Vec<serde_json::Value> {
     let cache_path = cache_dir.join("store-models.json");
 
     // 1. Try remote
-    if let Ok(resp) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .unwrap_or_default()
+    if let Ok(resp) = crate::services::http_transport::catalog()
         .get(remote_url)
         .header("User-Agent", "Echobird/1.1")
         .send()
@@ -338,7 +335,7 @@ async fn download_model_inner(
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| file_name.clone());
         let save_path = PathBuf::from(&download_dir).join(&basename);
-        let temp_path = save_path.with_file_name(format!("{}.downloading", &basename));
+        let temp_path = save_path.with_file_name(format!("{}.downloading", basename));
 
         // Skip shards already fully present on disk (e.g. resuming after
         // app restart, or partial completion before). isDownloaded check

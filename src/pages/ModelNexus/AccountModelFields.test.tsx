@@ -1,3 +1,4 @@
+import { enableAccountPlugins } from '../../test/accountPlugins';
 import { useLayoutEffect, useState, type ComponentProps } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -24,6 +25,7 @@ vi.mock('../../api/accountProxy', async (original) => ({
   ...(await original<typeof import('../../api/accountProxy')>()),
   listProxyAccounts: vi.fn(),
   getAccountProxyModels: vi.fn(),
+  getAccountSpeechModels: vi.fn(),
 }));
 
 let renderer: ReactTestRenderer;
@@ -35,11 +37,13 @@ function Harness({
   modelId = '',
   active = true,
   provider = 'codex',
+  voice = false,
 }: {
   accountId?: string;
   modelId?: string;
   active?: boolean;
   provider?: AccountProvider;
+  voice?: boolean;
 }) {
   const [form, setForm] = useState<NewModelForm>({
     name: 'Codex',
@@ -59,9 +63,93 @@ function Harness({
       modelIdOptions={form.modelIdOptions}
       setForm={setForm}
       active={active}
+      voice={voice}
     />
   );
 }
+
+it('uses the saved WorkBuddy speech ID without fetching chat models or querying quota', async () => {
+  const accountId = 'a'.repeat(64);
+  vi.mocked(api.listProxyAccounts).mockResolvedValue([
+    { source: { provider: 'workBuddy', accountId }, label: 'Speech account' },
+  ]);
+  await act(async () => {
+    renderer = create(<Harness provider="workBuddy" voice />);
+  });
+  expect(current.accountSource).toEqual({ provider: 'workBuddy', accountId });
+  expect(current.modelId).toBe(`workbuddy:${accountId}`);
+  expect(field('accountProxy.provider').props.options).toEqual([
+    'claudeCode',
+    'codex',
+    'workBuddy',
+    'workBuddyAi',
+    'dumate',
+    'doubaowork',
+    'antigravity',
+    'trae',
+    'traecn',
+    'minimax',
+    'qoder',
+    'qoderCn',
+    'kilo',
+    'codeArts',
+    'devin',
+    'cursor',
+    'grokbot',
+    'qwenworkcn',
+    'qwenwork',
+  ]);
+  expect(field('model.modelId').props.onRefresh).toBeUndefined();
+  expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+  expect(api.getAccountSpeechModels).not.toHaveBeenCalled();
+  expect(setItem).not.toHaveBeenCalled();
+});
+
+it.each(['qwenworkcn', 'qwenwork'] as const)(
+  'reuses saved %s speech identity and plan without discovering text models',
+  async (provider) => {
+    const accountId = 'b'.repeat(64);
+    vi.mocked(api.listProxyAccounts).mockResolvedValue([
+      {
+        source: { provider, accountId },
+        label: 'Saved user · Organization',
+        plan: 'qwen-office-pro',
+      },
+    ]);
+    await act(async () => {
+      renderer = create(<Harness provider={provider} voice />);
+    });
+    expect(current.name).toBe('Saved user · Organization');
+    expect(current.modelId).toBe(`${provider}:${accountId}`);
+    expect(field('accountProxy.account').props.optionLabels[accountId]).toBe(
+      `Saved user · Organization · ${provider === 'qwenwork' ? 'Pro' : 'agent.qwenworkPro'}`
+    );
+    expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+    expect(api.getAccountSpeechModels).not.toHaveBeenCalled();
+    expect(setItem).not.toHaveBeenCalled();
+  }
+);
+
+it('discovers Kilo speech models and offers explicit refresh without writing text cache', async () => {
+  const accountId = 'a'.repeat(64);
+  const source = { provider: 'kilo' as const, accountId };
+  const selector = `kilo:${accountId}:speech-model`;
+  vi.mocked(api.listProxyAccounts).mockResolvedValue([{ source, label: 'Speech account' }]);
+  vi.mocked(api.getAccountSpeechModels).mockResolvedValue([selector]);
+  api.cacheAccountProxyModels(source, ['text-model']);
+  setItem.mockClear();
+  await act(async () => {
+    renderer = create(<Harness provider="kilo" voice />);
+  });
+  expect(api.getAccountSpeechModels).toHaveBeenCalledExactlyOnceWith(source);
+  expect(api.getAccountProxyModels).not.toHaveBeenCalled();
+  expect(current.modelId).toBe(selector);
+  expect(api.getCachedAccountProxyModels(source)).toEqual(['text-model']);
+  expect(setItem).not.toHaveBeenCalled();
+  await act(async () => field('model.modelId').props.onRefresh());
+  expect(api.getAccountSpeechModels).toHaveBeenCalledTimes(2);
+});
+
 async function open(accountId = '', modelId = '', provider: AccountProvider = 'codex') {
   await act(async () => {
     renderer = create(<Harness accountId={accountId} modelId={modelId} provider={provider} />, {
@@ -81,6 +169,7 @@ function field(label: string) {
     .find((node) => node.props.ariaLabel === label)!;
 }
 beforeEach(() => {
+  enableAccountPlugins();
   stored = new Map();
   setItem = vi.fn((key: string, value: string) => stored.set(key, value));
   vi.stubGlobal('localStorage', { getItem: (key: string) => stored.get(key) ?? null, setItem });
@@ -535,9 +624,9 @@ it('renders an old Qoder native selection through cached labels without fetching
   expect(renderer.root.findByType('input').props.value).toBe('Cantus');
   act(() => renderer.root.findByType('input').props.onFocus());
   const selected = renderer.root.find(
-    (node) => node.type === 'div' && node.props.onMouseDown && node.children[0] === 'Cantus'
+    (node) => node.type === 'div' && node.props.onMouseDown && node.props['data-selected']
   );
-  expect(selected.props.className).toContain('bg-cyber-text/15');
+  expect(selected.findByType('span').children).toEqual(['Cantus']);
   await act(async () => selected.props.onMouseDown({ button: 0, preventDefault: vi.fn() }));
   expect(current.modelId).toBe('cmodel');
   expect(api.getCachedAccountProxyModels(source)).toEqual(['Cantus', 'Qwen3.8-Max']);

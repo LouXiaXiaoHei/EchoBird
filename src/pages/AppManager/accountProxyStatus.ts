@@ -19,11 +19,17 @@ export function accountProxyStatus(
   provider: AccountProvider
 ): AccountProxyStatus {
   switch (provider) {
+    case 'cursor':
+      return context.cursorAccounts;
+    case 'grokbot':
+      return context.grokBotAccounts;
     case 'doubaowork':
     case 'dola':
       return context.doubaoAccountGroups[provider];
     case 'dumate':
       return context.dumateAccounts;
+    case 'commandcode':
+      return context.commandCodeAccounts;
     case 'claudeCode':
       return context.claudeCodeAccounts;
     case 'codex':
@@ -56,6 +62,9 @@ export function accountProxyStatus(
       return context.qoderAccountGroups.qoder;
     case 'qoderCn':
       return context.qoderAccountGroups.qodercn;
+    case 'qwenwork':
+    case 'qwenworkcn':
+      return context.qwenWorkAccountGroups[provider];
     case 'grok':
       return context.grokAccounts;
     case 'cline':
@@ -70,5 +79,7 @@ export function accountProxyStatus(
       return context.codeArtsAccounts;
     case 'devin':
       return context.devinAccounts;
+    default:
+      throw new Error('Unsupported account source');
   }
 }

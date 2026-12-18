@@ -359,9 +359,6 @@ export function AiPulsePanel() {
 
   return (
     <>
-      <div className="px-3 py-2 mb-1 bg-transparent">
-        <div className="text-[15px] font-semibold text-cyber-text">{t('pulse.archive')}</div>
-      </div>
       <div className="flex-1 px-2 overflow-y-auto pb-4 page-scroll">
         {cachedDates.length === 0 ? (
           <div className="px-3 py-8 text-center text-[14px] text-cyber-text-muted leading-relaxed">
@@ -396,10 +393,10 @@ export function AiPulsePanel() {
                           <button
                             key={d}
                             onClick={() => selectDate(d)}
-                            className={`w-full flex items-center px-2 py-1.5 rounded text-[14px] font-mono transition-colors ${
+                            className={`w-full flex items-center px-[7px] py-[5px] rounded border-2 text-[14px] font-mono transition-colors ${
                               isActive
-                                ? 'bg-cyber-accent/15 text-cyber-text border border-cyber-accent/40'
-                                : 'text-cyber-text-secondary hover:bg-cyber-elevated hover:text-cyber-text border border-transparent'
+                                ? 'bg-cyber-accent/20 text-cyber-text border-transparent'
+                                : 'text-cyber-text-secondary hover:bg-cyber-elevated hover:text-cyber-text border-transparent'
                             }`}
                           >
                             <span>{d.slice(8)}</span>

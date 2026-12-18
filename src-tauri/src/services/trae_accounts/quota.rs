@@ -61,9 +61,9 @@ fn pack_expiry(pack: &Value) -> Option<i64> {
 
 fn visible(pack: &Value, now: i64) -> bool {
     pack["is_hide"] != true
-        && !pack_expiry(pack).is_some_and(|expiry| expiry <= now)
-        && !native::timestamp(&pack["entitlement_base_info"]["start_time"])
-            .is_some_and(|start| start > now)
+        && pack_expiry(pack).is_none_or(|expiry| expiry > now)
+        && native::timestamp(&pack["entitlement_base_info"]["start_time"])
+            .is_none_or(|start| start <= now)
 }
 
 fn consumed(pack: &Value, key: &str) -> Option<f64> {
@@ -172,13 +172,12 @@ fn confirmed_reward_only(
             };
             consumed_total += used;
             !visible(pack, now)
-                || number(&base["currency"])
-                    .map_or(true, |currency| ![0.0, 1.0].contains(&currency))
+                || number(&base["currency"]).is_none_or(|currency| ![0.0, 1.0].contains(&currency))
                 || number(&base["available_endpoint"]) != Some(0.0)
                 || !pack["group_type"]
                     .as_u64()
                     .is_some_and(|group| (1..=5).contains(&group))
-                || number(&quota["credits_limit"]).map_or(true, |limit| limit < 0.0)
+                || number(&quota["credits_limit"]).is_none_or(|limit| limit < 0.0)
         })
     {
         return false;

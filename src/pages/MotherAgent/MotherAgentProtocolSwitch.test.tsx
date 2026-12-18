@@ -1,4 +1,4 @@
-import React, { useLayoutEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as api from '../../api/tauri';
@@ -198,7 +198,11 @@ describe('Mother Agent protocol switching', () => {
   it('uses one saved conversation and context for OpenAI → Anthropic → OpenAI explicit sends', async () => {
     await mount();
     const initial = state.chatOutput;
-    expect(initial).toContainEqual({ type: 'assistant', text: 'Earlier assistant result' });
+    expect(initial).toContainEqual({
+      type: 'assistant',
+      messageId: expect.any(String),
+      text: 'Earlier assistant result',
+    });
     expect(state.activeConversationId).toBe('saved-conversation');
     const first = await send('Continue with OpenAI');
     expect(first).toMatchObject({
@@ -243,11 +247,11 @@ describe('Mother Agent protocol switching', () => {
     expect(state.chatOutput).toEqual([
       ...initial,
       { type: 'user', text: 'Continue with OpenAI', chips: undefined },
-      { type: 'assistant', text: 'OpenAI answer' },
+      { type: 'assistant', messageId: expect.any(String), text: 'OpenAI answer' },
       { type: 'user', text: 'Continue with Anthropic', chips: undefined },
-      { type: 'assistant', text: 'Anthropic answer' },
+      { type: 'assistant', messageId: expect.any(String), text: 'Anthropic answer' },
       { type: 'user', text: 'Continue with OpenAI again', chips: undefined },
-      { type: 'assistant', text: 'OpenAI resumed' },
+      { type: 'assistant', messageId: expect.any(String), text: 'OpenAI resumed' },
     ]);
     act(() => {
       vi.advanceTimersByTime(800);
@@ -316,7 +320,12 @@ describe('Mother Agent protocol switching', () => {
       output: 'Original run evidence',
       success: true,
     });
-    expect(state.chatOutput).toContainEqual({ type: 'assistant', text: 'Still the original run' });
+    expect(state.chatOutput).toContainEqual({
+      type: 'assistant',
+      messageId: expect.any(String),
+      text: 'Still the original run',
+      incomplete: true,
+    });
     expect(state.chatOutput).toContainEqual({
       type: 'tool_call',
       id: 'live-tool',
@@ -346,3 +355,36 @@ describe('Mother Agent protocol switching', () => {
     expectNoContextOrClientWrites();
   });
 });
+
+it.each([
+  ['mother.hintAnalyzeResiduals', 'echobird-residual-cleanup'],
+  ['mother.hintAnalyzeDiskSpace', 'echobird-disk-space'],
+])('sends the internal workflow only on explicit native send (%s)', async (label, marker) => {
+  await mount();
+  await select(openai);
+  const draft = `${label}\nKeep my games and videos.`;
+  act(() => state.setChatInput(draft));
+  expect(api.sendAgentMessage).not.toHaveBeenCalled();
+  await act(async () => state.handleChatSend());
+  const request = vi.mocked(api.sendAgentMessage).mock.lastCall![0];
+  expect(request.message).toContain(`<${marker}>`);
+  expect(request.message).toContain('Target machine: local computer');
+  expect(request.message.startsWith(draft)).toBe(true);
+  expect(state.chatOutput).toContainEqual({ type: 'user', text: draft, chips: undefined });
+  expect(state.chatInput).toBe('');
+  expect(api.parasiteSendMessage).not.toHaveBeenCalled();
+  expect(api.applyModelToTool).not.toHaveBeenCalled();
+});
+
+it.each(['mother.hintAnalyzeResiduals', 'mother.hintAnalyzeDiskSpace'])(
+  'leaves Claude Code maintenance messages unchanged (%s)',
+  async (message) => {
+    vi.mocked(api.parasiteListInstalled).mockResolvedValue(['claudecode']);
+    vi.mocked(api.parasiteSendMessage).mockResolvedValue(undefined);
+    await mount();
+    act(() => state.setParasiteAgent('claudecode'));
+    await act(async () => state.sendMessage(message));
+    expect(api.parasiteSendMessage).toHaveBeenCalledWith(expect.objectContaining({ message }));
+    expect(api.sendAgentMessage).not.toHaveBeenCalled();
+  }
+);

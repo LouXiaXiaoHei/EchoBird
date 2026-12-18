@@ -1,11 +1,14 @@
 // Local conversation history. Model context is persisted separately by the backend.
 import { useState, useRef, useEffect, useCallback } from 'react';
 import type { BubbleChip } from '../components/chat/ChatBubble';
+import type { AssistantReplySummary } from '../api/types';
 
 export interface DiskMsg {
   role: string;
   content: string;
   chips?: BubbleChip[];
+  replySummary?: AssistantReplySummary;
+  incomplete?: boolean;
 }
 
 export interface ChatConversation<T> {
@@ -16,19 +19,37 @@ export interface ChatConversation<T> {
   createdAt: number;
   updatedAt: number;
   messages: T[];
-  messageCount?: number;
+  userMessageCount?: number;
+  /** Token context window chosen before the first message; absent on legacy history. */
+  contextSize?: number;
 }
 
 interface ConversationState<T> {
   activeConversationId: string;
   conversations: ChatConversation<T>[];
+  defaultContextSize: number;
 }
 
 export const CONVERSATIONS_STORAGE_KEY = 'echobird:agent:conversations';
 export const conversationBodyKey = (id: string) => `echobird:agent:conversation:${id}`;
 const LEGACY_PREFIX = 'echobird:chat:agent_';
+const DEFAULT_CONTEXT_SIZE = 32768;
+export const CHAT_CONTEXT_OPTIONS = [
+  8192,
+  16384,
+  DEFAULT_CONTEXT_SIZE,
+  65536,
+  131072,
+  262144,
+  524288,
+  1048576,
+] as const;
 
-function newConversation<T>(serverId: string): ChatConversation<T> {
+function isContextSize(value: unknown): value is number {
+  return CHAT_CONTEXT_OPTIONS.some((option) => option === value);
+}
+
+function newConversation<T>(serverId: string, contextSize: number): ChatConversation<T> {
   const id = crypto.randomUUID();
   return {
     id,
@@ -38,7 +59,8 @@ function newConversation<T>(serverId: string): ChatConversation<T> {
     createdAt: Date.now(),
     updatedAt: Date.now(),
     messages: [],
-    messageCount: 0,
+    userMessageCount: 0,
+    contextSize,
   };
 }
 
@@ -50,8 +72,8 @@ function readMessages(value: unknown): DiskMsg[] {
     : [];
 }
 
-const countDiskMessages = (messages: DiskMsg[]) =>
-  messages.filter((message) => message.role !== 'system' && message.role !== 'tool').length;
+const countDiskUserMessages = (messages: DiskMsg[]) =>
+  messages.reduce((count, message) => count + Number(message.role === 'user'), 0);
 
 function loadConversations<T>(
   fromDisk: (m: DiskMsg) => T,
@@ -68,9 +90,24 @@ function loadConversations<T>(
   };
   const lazy = (conversation: ChatConversation<T>, read: () => DiskMsg[]) => {
     let messages: T[] | undefined;
-    Object.defineProperty(conversation, 'messages', {
-      enumerable: true,
-      get: () => (messages ??= read().map(fromDisk)),
+    let userMessageCount = conversation.userMessageCount;
+    Object.defineProperties(conversation, {
+      messages: {
+        enumerable: true,
+        get: () => {
+          if (!messages) {
+            const body = read();
+            userMessageCount ??= countDiskUserMessages(body);
+            messages = body.map(fromDisk);
+          }
+          return messages;
+        },
+      },
+      userMessageCount: {
+        enumerable: true,
+        // Older indexes have a count of both sides. Read their body only when needed.
+        get: () => (userMessageCount ??= countDiskUserMessages(read())),
+      },
     });
     return conversation;
   };
@@ -95,7 +132,7 @@ function loadConversations<T>(
             const messages = readMessages(c.messages);
             pending.set(c.id, messages);
             conversations.push(
-              lazy({ ...c, messages: [], messageCount: countDiskMessages(messages) }, () =>
+              lazy({ ...c, messages: [], userMessageCount: countDiskUserMessages(messages) }, () =>
                 readBody(id)
               )
             );
@@ -106,10 +143,10 @@ function loadConversations<T>(
                 {
                   ...c,
                   messages: [],
-                  messageCount:
-                    Number.isInteger(c.messageCount) && c.messageCount >= 0
-                      ? c.messageCount
-                      : countDiskMessages(readBody(id)),
+                  userMessageCount:
+                    Number.isInteger(c.userMessageCount) && c.userMessageCount >= 0
+                      ? c.userMessageCount
+                      : undefined,
                 },
                 () => readBody(id)
               )
@@ -120,7 +157,24 @@ function loadConversations<T>(
           const active =
             conversations.find((c) => c.id === saved.activeConversationId) ??
             [...conversations].sort((a, b) => b.updatedAt - a.updatedAt)[0];
-          return { conversations, activeConversationId: active.id };
+          const savedDefaultContextSize: unknown = saved.defaultContextSize;
+          let defaultContextSize: number;
+          if (isContextSize(savedDefaultContextSize)) {
+            defaultContextSize = savedDefaultContextSize;
+          } else {
+            // Older indexes only recorded manual changes on the conversations themselves.
+            const latestCustom = conversations.reduce<ChatConversation<T> | undefined>(
+              (latest, conversation) =>
+                isContextSize(conversation.contextSize) &&
+                conversation.contextSize !== DEFAULT_CONTEXT_SIZE &&
+                conversation.updatedAt > (latest?.updatedAt ?? -Infinity)
+                  ? conversation
+                  : latest,
+              undefined
+            );
+            defaultContextSize = latestCustom?.contextSize ?? DEFAULT_CONTEXT_SIZE;
+          }
+          return { conversations, activeConversationId: active.id, defaultContextSize };
         }
       }
     }
@@ -151,7 +205,7 @@ function loadConversations<T>(
               createdAt: Date.now(),
               updatedAt: Date.now(),
               messages: [],
-              messageCount: countDiskMessages(diskMessages),
+              userMessageCount: countDiskUserMessages(diskMessages),
             },
             () => readBody(`legacy-${serverId}`)
           )
@@ -165,22 +219,26 @@ function loadConversations<T>(
   }
   let active = conversations.find((c) => c.serverId === 'local');
   if (!active) {
-    active = newConversation<T>('local');
+    active = newConversation<T>('local', DEFAULT_CONTEXT_SIZE);
     conversations.push(active);
   }
-  return { conversations, activeConversationId: active.id };
+  return {
+    conversations,
+    activeConversationId: active.id,
+    defaultContextSize: DEFAULT_CONTEXT_SIZE,
+  };
 }
 
 export function useChatPersistence<T>({
   toDisk,
   fromDisk,
   debounceMs = 800,
-  countMessage,
+  countUserMessage,
 }: {
   toDisk: (msg: T) => DiskMsg | null;
   fromDisk: (msg: DiskMsg) => T;
   debounceMs?: number;
-  countMessage?: (message: T) => boolean;
+  countUserMessage?: (message: T) => boolean;
 }) {
   const [storageState] = useState(() => {
     const pending = new Map<string, DiskMsg[]>();
@@ -212,6 +270,7 @@ export function useChatPersistence<T>({
           JSON.stringify({
             version: 2,
             activeConversationId: value.activeConversationId,
+            defaultContextSize: value.defaultContextSize,
             conversations: value.conversations.map((c) => ({
               id: c.id,
               serverId: c.serverId,
@@ -219,9 +278,10 @@ export function useChatPersistence<T>({
               title: c.title,
               createdAt: c.createdAt,
               updatedAt: c.updatedAt,
-              messageCount: bodies.has(c.id)
-                ? countDiskMessages(bodies.get(c.id)!)
-                : (c.messageCount ?? c.messages.length),
+              ...(c.contextSize ? { contextSize: c.contextSize } : {}),
+              userMessageCount: bodies.has(c.id)
+                ? countDiskUserMessages(bodies.get(c.id)!)
+                : c.userMessageCount,
               // A partially migrated index retains every not-yet-written body.
               ...(!storageState.stored.has(c.id) && { messages: bodies.get(c.id) }),
             })),
@@ -292,11 +352,11 @@ export function useChatPersistence<T>({
       const active = prev.conversations.find((c) => c.id === prev.activeConversationId)!;
       const messages = typeof value === 'function' ? value(active.messages) : value;
       if (messages === active.messages) return;
-      const messageCount = messages.reduce((total, message) => {
-        if (countMessage) return total + Number(countMessage(message));
-        const disk = toDisk(message);
-        return total + Number(!!disk && disk.role !== 'system' && disk.role !== 'tool');
-      }, 0);
+      const userMessageCount = messages.reduce(
+        (total, message) =>
+          total + Number(countUserMessage?.(message) ?? toDisk(message)?.role === 'user'),
+        0
+      );
       let title = '';
       for (const message of messages) {
         const diskMessage = toDisk(message);
@@ -308,11 +368,33 @@ export function useChatPersistence<T>({
       update({
         ...prev,
         conversations: prev.conversations.map((c) =>
-          c.id === active.id ? { ...c, messages, messageCount, title, updatedAt: Date.now() } : c
+          c.id === active.id
+            ? { ...c, messages, userMessageCount, title, updatedAt: Date.now() }
+            : c
         ),
       });
     },
-    [toDisk, update, countMessage]
+    [toDisk, update, countUserMessage]
+  );
+
+  const setContextSize = useCallback(
+    (size: number) => {
+      if (!isContextSize(size)) return;
+      const prev = stateRef.current;
+      const active = prev.conversations.find((c) => c.id === prev.activeConversationId);
+      if (!active || active.contextSize === undefined || active.messages.length > 0) return;
+      if (size === active.contextSize && size === prev.defaultContextSize) return;
+      update({
+        ...prev,
+        defaultContextSize: size,
+        conversations: prev.conversations.map((conversation) =>
+          conversation.id === active.id
+            ? { ...conversation, contextSize: size, updatedAt: Date.now() }
+            : conversation
+        ),
+      });
+    },
+    [update]
   );
 
   const selectConversation = useCallback(
@@ -329,8 +411,9 @@ export function useChatPersistence<T>({
   const createConversation = useCallback(
     (serverId: string) => {
       flush();
-      const c = newConversation<T>(serverId);
-      update({ activeConversationId: c.id, conversations: [c, ...stateRef.current.conversations] });
+      const prev = stateRef.current;
+      const c = newConversation<T>(serverId, prev.defaultContextSize);
+      update({ ...prev, activeConversationId: c.id, conversations: [c, ...prev.conversations] });
       flush();
     },
     [flush, update]
@@ -363,12 +446,12 @@ export function useChatPersistence<T>({
           .filter((c) => c.serverId === deleted.serverId)
           .sort((a, b) => b.updatedAt - a.updatedAt)[0];
         if (!active) {
-          active = newConversation<T>(deleted.serverId);
+          active = newConversation<T>(deleted.serverId, prev.defaultContextSize);
           conversations.unshift(active);
         }
         activeConversationId = active.id;
       }
-      const next = { conversations, activeConversationId };
+      const next = { ...prev, conversations, activeConversationId };
       const discardNewBodies = () => {
         for (const c of conversations) {
           if (prev.conversations.some((previous) => previous.id === c.id)) continue;
@@ -423,6 +506,7 @@ export function useChatPersistence<T>({
       .filter((c) => c.serverId === activeConversation.serverId)
       .sort((a, b) => b.updatedAt - a.updatedAt),
     setMessages,
+    setContextSize,
     selectConversation,
     createConversation,
     selectServer,

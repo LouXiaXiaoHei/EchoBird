@@ -344,12 +344,12 @@ fn mode_permits_model(row: &Value, mode: &Value) -> bool {
     let id = identifier(&row["model_item_key"]).or_else(|| identifier(&row["item_id"]));
     row["conversation_mode_list"]
         .as_array()
-        .map_or(true, |modes| {
+        .is_none_or(|modes| {
             modes
                 .iter()
                 .any(|value| identifier(value).as_ref() == Some(&mode_id))
         })
-        && mode["support_models"].as_array().map_or(true, |models| {
+        && mode["support_models"].as_array().is_none_or(|models| {
             models.iter().any(|value| {
                 identifier(&value["model_item_key"])
                     .or_else(|| identifier(&value["item_id"]))

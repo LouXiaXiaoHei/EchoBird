@@ -14,8 +14,9 @@ pub async fn start_tool(
     tool_id: String,
     start_command: Option<String>,
     cwd: Option<String>,
-) -> Result<(), String> {
-    process_manager::start_tool(&tool_id, start_command.as_deref(), cwd.as_deref()).await?;
+) -> Result<Option<crate::services::codex_session_merge::HistoryMergeNotice>, String> {
+    let history_notice =
+        process_manager::start_tool(&tool_id, start_command.as_deref(), cwd.as_deref()).await?;
     if tool_id == "claudescience" {
         use tauri_plugin_shell::ShellExt;
         let url = process_manager::claude_science_url().await?;
@@ -24,7 +25,30 @@ pub async fn start_tool(
             .open(url.as_str(), None)
             .map_err(|e| format!("Failed to open Claude Science: {e}"))?;
     }
-    Ok(())
+    Ok(history_notice)
+}
+
+// ─── CLI launch settings ───
+
+#[tauri::command]
+pub async fn get_cli_launch_settings(
+) -> std::collections::HashMap<String, crate::services::cli_launch::CliLaunchSettings> {
+    crate::services::cli_launch::load()
+}
+
+#[tauri::command]
+pub async fn save_cli_launch_settings(
+    settings: std::collections::HashMap<String, crate::services::cli_launch::CliLaunchSettings>,
+) -> Result<(), String> {
+    crate::services::cli_launch::save(&settings)
+}
+
+#[tauri::command]
+pub async fn get_cli_launch_options(
+) -> Result<crate::services::cli_launch::CliLaunchOptions, String> {
+    tauri::async_runtime::spawn_blocking(crate::services::cli_launch::options)
+        .await
+        .map_err(|e| format!("Terminal detection failed: {e}"))
 }
 
 // ─── Local LLM Server ───
@@ -95,14 +119,27 @@ pub async fn clear_llm_custom_command() -> Result<(), String> {
     local_llm::custom_command::clear()
 }
 
-// ─── In-app self-update (Windows): download installer + launch + exit ───
+// ─── Self-update: download installer and finish according to the platform ───
 
 #[tauri::command]
-pub async fn download_and_install_update(
+pub async fn download_update(
     app_handle: tauri::AppHandle,
     version: String,
-) -> Result<(), String> {
-    crate::services::self_update::download_and_install(app_handle, version).await
+) -> Result<bool, String> {
+    crate::services::self_update::download(app_handle, version).await
+}
+
+#[tauri::command]
+pub async fn is_update_downloaded(version: String) -> Result<bool, String> {
+    crate::services::self_update::is_downloaded(version).await
+}
+
+#[tauri::command]
+pub async fn install_downloaded_update(
+    app_handle: tauri::AppHandle,
+    version: String,
+) -> Result<bool, String> {
+    crate::services::self_update::install(app_handle, version).await
 }
 
 #[tauri::command]
@@ -116,13 +153,17 @@ pub fn get_download_dir() -> String {
 }
 
 #[tauri::command]
-pub fn scan_gguf_files(dir: String) -> Vec<GgufFile> {
-    local_llm::scan_gguf_files(&dir, 5)
+pub async fn scan_gguf_files(dir: String) -> Result<Vec<GgufFile>, String> {
+    tauri::async_runtime::spawn_blocking(move || local_llm::scan_gguf_files(&dir, 5))
+        .await
+        .map_err(|e| format!("Model scan task join failed: {e}"))
 }
 
 #[tauri::command]
-pub fn scan_hf_models(dir: String) -> Vec<HfModelEntry> {
-    local_llm::scan_hf_models(&dir, 5)
+pub async fn scan_hf_models(dir: String) -> Result<Vec<HfModelEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || local_llm::scan_hf_models(&dir, 5))
+        .await
+        .map_err(|e| format!("Model scan task join failed: {e}"))
 }
 
 #[tauri::command]
@@ -269,5 +310,48 @@ pub async fn list_engine_release_options(
         // ship a picker for them yet — return empty so the frontend
         // degrades to its auto-latest install path.
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn background_model_scans_preserve_results_and_read_new_files_on_rescan() {
+        let root =
+            std::env::temp_dir().join(format!("echobird-model-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let hf = root.join("hf-model");
+        std::fs::create_dir(&hf).unwrap();
+        std::fs::write(root.join("first.gguf"), b"GGUF").unwrap();
+        std::fs::write(hf.join("config.json"), r#"{"model_type":"fixture"}"#).unwrap();
+        std::fs::write(hf.join("weights.safetensors"), b"weights").unwrap();
+        let dir = root.to_string_lossy().into_owned();
+        let (gguf, models) =
+            tokio::join!(scan_gguf_files(dir.clone()), scan_hf_models(dir.clone()));
+        let gguf = gguf.unwrap();
+        assert_eq!(gguf.len(), 1);
+        assert_eq!(gguf[0].file_name, "first.gguf");
+        assert_eq!(gguf[0].file_size, 4);
+        let models = models.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_name, "fixture");
+        assert_eq!(models[0].total_size, 7);
+        std::fs::write(root.join("second.gguf"), b"new").unwrap();
+        assert_eq!(scan_gguf_files(dir).await.unwrap().len(), 2);
+        let missing = root.join("missing").to_string_lossy().into_owned();
+        assert!(scan_gguf_files(missing.clone()).await.unwrap().is_empty());
+        assert!(scan_hf_models(missing).await.unwrap().is_empty());
+        for file in [
+            "first.gguf",
+            "second.gguf",
+            "hf-model/config.json",
+            "hf-model/weights.safetensors",
+        ] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+        std::fs::remove_dir(hf).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

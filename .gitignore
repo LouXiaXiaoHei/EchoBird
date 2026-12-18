@@ -17,6 +17,7 @@ node_modules/
 # Build output
 dist/
 dist-electron/
+/build/website/
 out/
 release/
 
@@ -64,6 +65,7 @@ lint-output.txt
 .electron-cache
 
 # One-off / scratch files (do not commit)
+/dev-tools/pet-supply-art/
 tmp/
 .agent/
 # Local scratch scripts, except the scheduled free-model maintainer.
@@ -71,11 +73,24 @@ scripts/*
 !scripts/build_en_pulse.py
 !scripts/filter_pulse.py
 !scripts/refresh_free_models.py
+!scripts/vendor-website-assets.py
+!scripts/prepare-website.mjs
+!scripts/build-pet-renderer.mjs
+!scripts/verify-dependency-patches.mjs
+!scripts/sync-catalogs.mjs
+!scripts/release-notes.mjs
+!scripts/refresh-mirror-notes.mjs
 !scripts/tests/
 scripts/tests/*
 !scripts/tests/test_refresh_free_models.py
 !scripts/tests/test_filter_pulse.py
 !scripts/tests/website_download.test.mjs
+!scripts/tests/plugin_sdk.test.mjs
+!scripts/tests/usage_island_styles.test.mjs
+!scripts/tests/dependency_patches.test.mjs
+!scripts/tests/pet_renderer.test.mjs
+!scripts/tests/catalogs.test.mjs
+!scripts/tests/release_notes.test.mjs
 
 # llama-server binaries (downloaded during CI build)
 electron/tools/llama-server/bin/

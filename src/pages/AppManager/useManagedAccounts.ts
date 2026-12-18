@@ -1,9 +1,12 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { accountError, isAccountAuthorizationError } from '../../utils/accountError';
 import { useConfirm } from '../../components/ConfirmDialog';
 import { useI18n } from '../../hooks/useI18n';
+import { useAutoImportStore } from '../../stores/autoImportStore';
 import { useNavigationStore } from '../../stores/navigationStore';
 import { useRewardClaimStore } from '../../stores/rewardClaimStore';
+import { useUsageIslandVisible } from '../../stores/usageIslandStore';
 
 export const BROWSER_LOGIN_TIMEOUT_SECONDS = 10 * 60;
 
@@ -47,6 +50,11 @@ export function useManagedAccounts<A extends ManagedAccount, L extends ManagedLo
 ) {
   const { t } = useI18n();
   const activePage = useNavigationStore((state) => state.activePage);
+  // While the floating island keeps every group loaded, moving between pages without
+  // accounts is not a new visit. Leaving the app or account page still is.
+  const islandOpen = useUsageIslandVisible();
+  const visitedPage =
+    islandOpen && activePage !== 'apps' && activePage !== 'accounts' ? 'background' : activePage;
   const confirm = useConfirm();
   const [rows, setRows] = useState<Record<string, A[]>>({});
   const [selection, setSelection] = useState<Record<string, string | null>>({});
@@ -59,7 +67,7 @@ export function useManagedAccounts<A extends ManagedAccount, L extends ManagedLo
   const [loadedScopes, setLoadedScopes] = useState(new Set<string>());
   const [listFailed, setListFailed] = useState(false);
   const [mutationRevision, setMutationRevision] = useState(0);
-  const navigation = `${scope}:${activePage}:${navigationKey}:${enabled}`;
+  const navigation = `${scope}:${visitedPage}:${navigationKey}:${enabled}`;
   // A repeated visit is pending before its zero-delay account read starts.
   const listKey = useMemo(() => Symbol(navigation), [navigation]);
   const [refreshing, setRefreshing] = useState(new Set<string>());
@@ -129,29 +137,44 @@ export function useManagedAccounts<A extends ManagedAccount, L extends ManagedLo
       });
   };
 
-  const reload = useCallback(async () => {
-    const current = generation.current;
-    const request = ++listRequest.current;
-    setLoading(true);
-    setListFailed(false);
-    try {
-      const result = await clientRef.current.list();
-      if (current !== generation.current || request !== listRequest.current) return;
-      setRows((prev) => ({ ...prev, [scope]: result }));
-      setLoadedScopes((prev) => (prev.has(scope) ? prev : new Set(prev).add(scope)));
-      return result;
-    } catch (error) {
-      if (current === generation.current && request === listRequest.current) {
-        setListFailed(true);
-        throw error;
+  const reload = useCallback(
+    async (savedOnly = false) => {
+      const current = generation.current;
+      const request = ++listRequest.current;
+      setLoading(true);
+      setListFailed(false);
+      try {
+        const result = savedOnly
+          ? await invoke<A[]>('list_auto_import_accounts', { scope })
+          : await clientRef.current.list();
+        if (current !== generation.current || request !== listRequest.current) return;
+        setRows((prev) => ({ ...prev, [scope]: result }));
+        setLoadedScopes((prev) => (prev.has(scope) ? prev : new Set(prev).add(scope)));
+        return result;
+      } catch (error) {
+        if (current === generation.current && request === listRequest.current) {
+          setListFailed(true);
+          throw error;
+        }
+      } finally {
+        if (current === generation.current && request === listRequest.current) {
+          setLoading(false);
+          setSettledListKey(listKey);
+        }
       }
-    } finally {
-      if (current === generation.current && request === listRequest.current) {
-        setLoading(false);
-        setSettledListKey(listKey);
-      }
-    }
-  }, [scope, listKey]);
+    },
+    [scope, listKey]
+  );
+
+  useEffect(
+    () =>
+      useAutoImportStore.subscribe((state, previous) => {
+        if (state.revision !== previous.revision && enabled) {
+          void reload(true).catch(() => {});
+        }
+      }),
+    [enabled, reload, scope]
+  );
 
   const invalidateList = () => {
     listRequest.current += 1;
@@ -208,7 +231,7 @@ export function useManagedAccounts<A extends ManagedAccount, L extends ManagedLo
       if (previous?.login.loginId)
         void previous.client.cancel(previous.login.loginId).catch(() => {});
     };
-  }, [activePage, enabled, navigationKey, reload, scope, stop]);
+  }, [visitedPage, enabled, navigationKey, reload, scope, stop]);
 
   const select = (id: string | null) => {
     revision.current += 1;

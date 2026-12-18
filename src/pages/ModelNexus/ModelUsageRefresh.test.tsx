@@ -150,12 +150,10 @@ describe('Model usage refresh and credential changes', () => {
     expect(showToast).toHaveBeenCalledOnce();
     expect(context.isRefreshingUsage).toBe(false);
   });
-  it('preserves quota for a name-only edit and passive view switching', async () => {
+  it('preserves quota for a name-only edit', async () => {
     await open();
     act(() => context.setModelUsageData({ model: balance(17) }));
     await edit({ name: 'Renamed' });
-    act(() => context.setViewMode('usage'));
-    act(() => context.setViewMode('config'));
     expect(context.userModels[0].name).toBe('Renamed');
     expect(context.modelUsageData.model.quotas[0].balance).toBe(17);
     expect(api.queryModelUsage).not.toHaveBeenCalled();
@@ -206,6 +204,17 @@ describe('Model usage refresh and credential changes', () => {
     expect(context.modelUsageData.model).toBeUndefined();
     expect(context.refreshingUsageIds.size).toBe(0);
   });
+  it('keeps the model and quota visible when durable deletion fails', async () => {
+    await open();
+    act(() => context.setModelUsageData({ model: balance(17) }));
+    vi.mocked(api.deleteModel).mockRejectedValueOnce('Cannot save models');
+    await act(async () => {
+      await context.handleCardDelete('model');
+    });
+    expect(context.userModels).toHaveLength(1);
+    expect(context.modelUsageData.model).toEqual(balance(17));
+    expect(showToast).toHaveBeenCalledWith('error', 'Cannot save models');
+  });
   it('reports mixed batch failures once, updates successes and keeps failed caches', async () => {
     vi.mocked(api.getModels).mockResolvedValue([
       original,
@@ -249,6 +258,15 @@ describe('Model usage refresh and credential changes', () => {
       'model.quota.refreshUnsupported Test'
     );
     expect(context.isRefreshingUsage).toBe(false);
+  });
+  it('does not report an unconfigured usage source as a failed request', async () => {
+    await open();
+    vi.mocked(api.queryModelUsage).mockResolvedValueOnce({ success: false });
+    await act(async () => {
+      await context.refreshAllUsage();
+    });
+    expect(context.modelUsageData.model).toBeUndefined();
+    expect(showToast).not.toHaveBeenCalled();
   });
   it('suppresses same-tick duplicate batches and ignores obsolete batch results', async () => {
     await open();
@@ -378,4 +396,71 @@ describe('Model usage refresh and credential changes', () => {
       expect(showToast).not.toHaveBeenCalled();
     }
   );
+});
+
+it('header bridge waits for real usage completion and reports failures for immediate retry', async () => {
+  vi.stubGlobal('window', new EventTarget());
+  try {
+    // Reuse this suite's provider harness through a real bridge listener.
+    let context!: ReturnType<typeof useModelNexus>;
+    const BridgeHarness = () => {
+      context = useModelNexus();
+      return null;
+    };
+    let renderer!: ReactTestRenderer;
+    vi.mocked(api.getModels).mockResolvedValue([{ ...original }]);
+    let complete!: (result: api.UsageResult) => void;
+    vi.mocked(api.queryModelUsage).mockReturnValueOnce(
+      new Promise((resolve) => {
+        complete = resolve;
+      })
+    );
+    await act(async () => {
+      renderer = create(
+        <ModelNexusProvider>
+          <BridgeHarness />
+        </ModelNexusProvider>
+      );
+    });
+    let result!: Promise<boolean>;
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('echobird-refresh-model-usage', {
+          detail: {
+            respond: (value: Promise<boolean>) => {
+              result = value;
+            },
+          },
+        })
+      );
+    });
+    expect(context.isRefreshingUsage).toBe(true);
+    let done = false;
+    void result.then(() => {
+      done = true;
+    });
+    await Promise.resolve();
+    expect(done).toBe(false);
+    await act(async () => {
+      complete({ success: false, error: 'offline' });
+      expect(await result).toBe(false);
+    });
+    vi.mocked(api.queryModelUsage).mockResolvedValue({ success: true, data: { quotas: [] } });
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('echobird-refresh-model-usage', {
+          detail: {
+            respond: (value: Promise<boolean>) => {
+              result = value;
+            },
+          },
+        })
+      );
+      expect(await result).toBe(true);
+    });
+    expect(api.queryModelUsage).toHaveBeenCalledTimes(2);
+    act(() => renderer.unmount());
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

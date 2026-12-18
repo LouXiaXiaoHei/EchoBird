@@ -1,4 +1,5 @@
-import type { AppManagerContextType } from '../AppManager/context';
+import { accountAvailable, nativeAccountApplications } from '../../hooks/useAccountCapability';
+import type { AccountDirectoryContextType } from '../../features/accounts/context';
 import type { ManagedAccount } from '../AppManager/useManagedAccounts';
 import type { AntigravityQuota, TraeAccount, WorkBuddyAccount } from '../../api/tauri';
 import type { TKey } from '../../i18n';
@@ -15,7 +16,6 @@ import {
   qoderRewardStatus,
   qoderSubscriptionExpiry,
 } from '../AppManager/qoderAccountDisplay';
-import { traeClaimedToday, traeClaimUnavailable } from '../AppManager/traeDailyCredits';
 import { clineBalanceLabel } from '../AppManager/clineAccountDisplay';
 import {
   qwenWorkIdentity,
@@ -51,11 +51,15 @@ export interface AccountCardData {
   metrics: AccountMetric[];
   refreshing: boolean;
   pending?: boolean;
+  /** A cached row whose account plugin is no longer installed. */
+  cachedOnly?: boolean;
   authorizationFailed: boolean;
   refresh: (onError?: (error: unknown) => void) => Promise<void>;
   claim?: (onError?: (error: unknown) => void) => Promise<unknown>;
+  warmUp?: (onError?: (error: unknown) => void) => Promise<unknown>;
   claimDisabled?: boolean;
   dailyClaimedAt?: number | null;
+  deviceClaimedAt?: number | null;
   dailyClaimed?: boolean;
   claimStatusExpiresAt?: number;
   showUnclaimed?: boolean;
@@ -68,6 +72,8 @@ export interface AccountProvider {
   icon: string;
   website?: string;
   installed: boolean;
+  /** The application's account plugin is not installed or enabled. */
+  pluginMissing?: boolean;
   busy: boolean;
   loading: boolean;
   loaded?: boolean;
@@ -75,6 +81,8 @@ export interface AccountProvider {
   mutationRevision?: number;
   remainingSeconds: number;
   waitingLabel?: string;
+  /** Replaces "Add Account" for providers whose accounts are added differently. */
+  addLabel?: string;
   add: () => void;
   cancelLogin: () => void;
   accounts: AccountCardData[];
@@ -101,8 +109,22 @@ interface AccountGroup<A> {
   remove: (account: A) => Promise<void>;
 }
 
+// Accounts are managed in EchoBird, so refresh, claim and delete work without the
+// client. These providers sign in through the client itself, so adding an
+// account still needs it installed.
+const LOGIN_NEEDS_CLIENT = [
+  'grok',
+  'copilot',
+  'devin',
+  'dumate',
+  'qwenworkcn',
+  'qwenwork',
+  'doubaowork',
+  'dola',
+];
+
 export function accountCenterProviders(
-  context: AppManagerContextType,
+  context: AccountDirectoryContextType,
   t: (key: TKey) => string,
   locale: string
 ): AccountProvider[] {
@@ -184,55 +206,69 @@ export function accountCenterProviders(
       | 'metrics'
       | 'subscriptionEndAt'
       | 'claim'
+      | 'warmUp'
       | 'claimDisabled'
       | 'dailyClaimedAt'
+      | 'deviceClaimedAt'
       | 'dailyClaimed'
       | 'claimStatusExpiresAt'
       | 'showUnclaimed'
     >
-  ): AccountProvider => ({
-    id,
-    name,
-    icon,
-    website: context.detectedTools.find((tool) => toolIds.includes(tool.id) && tool.website)
-      ?.website,
-    installed: context.detectedTools.some((tool) => toolIds.includes(tool.id) && tool.installed),
-    busy: group.busy,
-    loading: group.loading,
-    loaded: group.loaded,
-    readFailed: group.readFailed,
-    mutationRevision: group.mutationRevision,
-    remainingSeconds: group.remainingSeconds,
-    waitingLabel: undefined,
-    add: () => void group.add(),
-    cancelLogin: group.cancelLogin,
-    accounts: group.accounts.map((account) => {
-      const summary = describe(account);
-      const free = isFreePlan(summary.plan);
-      return {
-        id: account.id,
-        ...summary,
-        subscriptionEndAt:
-          free && summary.subscriptionEndAt == null ? undefined : summary.subscriptionEndAt,
-        metrics:
-          id !== 'trae' &&
-          id !== 'traecn' &&
-          id !== 'kiro' &&
-          free &&
-          summary.metrics.every(
-            (metric) => metric.value === '—' && metric.percent == null && metric.resetAt == null
-          )
-            ? []
-            : summary.metrics,
-        refreshing: group.refreshing.has(account.id),
-        authorizationFailed: group.authorizationFailedIds.has(account.id),
-        refresh: async (onError) => {
-          await group.refresh(account, undefined, onError);
-        },
-        remove: () => void group.remove(account),
-      };
-    }),
-  });
+  ): AccountProvider => {
+    const installed = context.detectedTools.some(
+      (tool) => toolIds.includes(tool.id) && tool.installed
+    );
+    return {
+      id,
+      name,
+      icon,
+      website: context.detectedTools.find((tool) => toolIds.includes(tool.id) && tool.website)
+        ?.website,
+      installed,
+      pluginMissing: nativeAccountApplications.includes(id) && !accountAvailable(id),
+      busy: group.busy,
+      loading: group.loading,
+      loaded: group.loaded,
+      readFailed: group.readFailed,
+      mutationRevision: group.mutationRevision,
+      remainingSeconds: group.remainingSeconds,
+      waitingLabel: undefined,
+      add: () => {
+        if (!installed && LOGIN_NEEDS_CLIENT.includes(id)) {
+          context.setApplyError(t('accountCenter.installClientFirst').replace('{name}', name));
+        } else {
+          void group.add();
+        }
+      },
+      cancelLogin: group.cancelLogin,
+      accounts: group.accounts.map((account) => {
+        const summary = describe(account);
+        const free = isFreePlan(summary.plan);
+        return {
+          id: account.id,
+          ...summary,
+          subscriptionEndAt:
+            free && summary.subscriptionEndAt == null ? undefined : summary.subscriptionEndAt,
+          metrics:
+            id !== 'trae' &&
+            id !== 'traecn' &&
+            id !== 'kiro' &&
+            free &&
+            summary.metrics.every(
+              (metric) => metric.value === '—' && metric.percent == null && metric.resetAt == null
+            )
+              ? []
+              : summary.metrics,
+          refreshing: group.refreshing.has(account.id),
+          authorizationFailed: group.authorizationFailedIds.has(account.id),
+          refresh: async (onError) => {
+            await group.refresh(account, undefined, onError);
+          },
+          remove: () => void group.remove(account),
+        };
+      }),
+    };
+  };
   return [
     provider(
       'codex',
@@ -292,23 +328,36 @@ export function accountCenterProviders(
           quota(account.fiveHour?.remainingPercent, account.fiveHour?.resetAt, '5h'),
           quota(account.sevenDay?.remainingPercent, account.sevenDay?.resetAt, '7d'),
         ],
+        warmUp:
+          accountAvailable('claudecode', 'account.warmup') && !isFreePlan(account.plan)
+            ? (onError) => context.claudeCodeAccounts.warmUp(account, onError)
+            : undefined,
       })
     ),
-    provider(
-      'claudedesktop',
-      context.detectedTools.find((tool) => tool.id === 'claudedesktop')?.name ?? 'Claude Desktop',
-      '/icons/tools/claudedesktop.svg',
-      ['claudedesktop'],
-      context.claudeDesktopAccounts,
-      (account) => ({
-        identity: account.email,
-        plan: account.plan,
-        metrics: [
-          quota(account.fiveHour?.remainingPercent, account.fiveHour?.resetAt, '5h'),
-          quota(account.sevenDay?.remainingPercent, account.sevenDay?.resetAt, '7d'),
-        ],
-      })
-    ),
+    {
+      // Claude Desktop cannot be signed in from here; it saves snapshots instead.
+      ...provider(
+        'claudedesktop',
+        context.detectedTools.find((tool) => tool.id === 'claudedesktop')?.name ?? 'Claude Desktop',
+        '/icons/tools/claudedesktop.svg',
+        ['claudedesktop'],
+        context.claudeDesktopAccounts,
+        (account) => ({
+          identity: account.email,
+          plan: account.plan,
+          metrics: [
+            quota(account.fiveHour?.remainingPercent, account.fiveHour?.resetAt, '5h'),
+            quota(account.sevenDay?.remainingPercent, account.sevenDay?.resetAt, '7d'),
+          ],
+          warmUp:
+            accountAvailable('claudedesktop', 'account.warmup') && !isFreePlan(account.plan)
+              ? (onError) => context.claudeDesktopAccounts.warmUp(account, onError)
+              : undefined,
+        })
+      ),
+      addLabel: t('agent.accountSnapshot'),
+      waitingLabel: t('agent.accountSnapshotSaving'),
+    },
     provider(
       'dsh',
       'DeepSeek Harness',
@@ -339,7 +388,19 @@ export function accountCenterProviders(
         (account) => ({
           identity: account.name,
           plan: account.plan,
-          metrics: creditMetrics(account),
+          metrics: account.enterpriseUsage
+            ? [
+                account.enterpriseUsage.unlimited
+                  ? { label: t('agent.baseCredits'), value: '∞', resetAt: account.baseResetAt }
+                  : credits(
+                      t('agent.baseCredits'),
+                      account.baseRemaining,
+                      account.baseTotal,
+                      account.baseResetAt
+                    ),
+                credits(t('model.quota.used'), account.enterpriseUsage.used),
+              ]
+            : creditMetrics(account),
           ...(edition === 'workbuddy'
             ? {
                 claim: (onError) =>
@@ -418,16 +479,13 @@ export function accountCenterProviders(
             metrics,
             ...(edition === 'traecn'
               ? {
-                  claim: async (onError) => {
-                    const group = context.traeAccountGroups.traecn;
-                    if (traeClaimUnavailable(account, group.accounts)) return;
-                    const updated = await group.claimDaily(account, onError);
-                    return updated != null && traeClaimedToday(updated.deviceClaimedAt);
-                  },
-                  claimDisabled:
-                    context.traeAccountGroups.traecn.refreshing.size > 0 ||
-                    traeClaimUnavailable(account, context.traeAccountGroups.traecn.accounts),
+                  claim:
+                    account.rewardEnabled === false
+                      ? undefined
+                      : (onError) => context.traeAccountGroups.traecn.claimDaily(account, onError),
+                  claimDisabled: context.traeAccountGroups.traecn.refreshing.size > 0,
                   dailyClaimedAt: account.dailyClaimedAt,
+                  deviceClaimedAt: account.deviceClaimedAt,
                   showUnclaimed: account.rewardEnabled === true,
                 }
               : {}),
@@ -454,7 +512,7 @@ export function accountCenterProviders(
       'cursor',
       'Cursor',
       '/icons/tools/cursor.svg',
-      ['cursor'],
+      ['cursor', 'cursorcli'],
       context.cursorAccounts,
       (account) => ({
         identity: account.email,
@@ -739,13 +797,35 @@ export function accountCenterProviders(
           ? 'https://www.kimi.com/code/'
           : 'https://www.kimi.ai/code/',
     },
+    ...(context.commandCodeAccounts
+      ? [
+          provider(
+            'commandcode',
+            'CommandCode',
+            '/icons/tools/commandcode.svg',
+            ['commandcode'],
+            context.commandCodeAccounts,
+            (account) => ({
+              identity: account.email || account.name || account.id,
+              plan: account.plan,
+              metrics: [credits(t('agent.credits'), account.remaining, account.total)],
+            })
+          ),
+        ]
+      : []),
     provider(
       'grok',
       'Grok Build',
       '/icons/tools/grok.svg',
       ['grok'],
       context.grokAccounts,
-      (account) => ({ identity: account.email, plan: account.plan, metrics: [] })
+      (account) => ({
+        identity: account.email,
+        plan: account.plan,
+        metrics: account.quota
+          ? [quota(account.quota.remainingPercent, account.quota.resetAt)]
+          : [],
+      })
     ),
     provider(
       'grokbot',

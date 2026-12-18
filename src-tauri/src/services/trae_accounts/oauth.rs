@@ -428,7 +428,7 @@ pub(super) async fn ensure_fresh(
 }
 
 fn refresh_required(auth: &Value, force: bool, now: i64) -> bool {
-    force || !native::timestamp(&auth["expiredAt"]).is_some_and(|expiry| expiry > now + 60)
+    force || native::timestamp(&auth["expiredAt"]).is_none_or(|expiry| expiry <= now + 60)
 }
 
 pub(super) async fn ensure_fresh_with_force(

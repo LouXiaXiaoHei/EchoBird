@@ -5,15 +5,32 @@ Read this before modifying code.
 
 ## Project shape
 
-Tauri desktop app: React + TypeScript + Vite frontend in `src/`, Rust backend
-in `src-tauri/`. Two-tier tool/feature registries often ship in **both** a
-bundled copy and a remote copy (e.g. `src/data/<x>.json` vs
+EchoBird targets Windows, macOS, and Linux desktop. React + TypeScript + Vite
+frontend lives in `src/`, and the Rust backend lives in `src-tauri/`. The desktop
+binary links `echobird_lib` as an `rlib`; verify native desktop build and packaging
+when changing library output types.
+
+Two-tier tool/feature registries often ship in **both** a bundled copy and a remote copy (e.g. `src/data/<x>.json` vs
 `docs/api/<...>/index.json`) — when adding or editing an entry, update **both**
 files unless told otherwise; they share one schema and the remote wins at
 runtime. Prettier governs the frontend JSON/TS; rustfmt governs `src-tauri/`.
 
 Keep internal development reports, research notes, and integration playbooks
 in the ignored `internal-docs/` directory. `docs/` is the public website.
+
+## Main branch workflow
+
+- Work directly on the checkout of `main` by default. Use one development
+  workflow per project. Create a development branch, separate worktree, or
+  parallel chat only when the user explicitly requests it.
+- Before editing, check the current branch and existing changes. Preserve any
+  work already in progress. If access or existing changes block work on
+  `main`, report the specific blocker.
+- Commit authorized changes directly to `main`. When pushing or releasing,
+  confirm the intended commits are on `origin/main`. Integrate any intended
+  changes still on other branches or worktrees before delivery.
+- Stage explicit task-owned paths and inspect the staged diff before committing.
+  Each commit must contain the changes for its stated task.
 
 ## Desktop interaction rules
 
@@ -110,9 +127,9 @@ npm test                 # vitest
 
 **Rust** (`src-tauri/`, or pass `--manifest-path src-tauri/Cargo.toml`):
 ```bash
-cargo fmt --check        # FORMAT FIRST. `cargo fmt` to auto-fix.
-cargo clippy --all-targets --all-features -- -D warnings   # CI denies warnings
-cargo test
+cargo fmt --all --check  # FORMAT FIRST. `cargo fmt --all` to auto-fix.
+cargo clippy --workspace --all-targets --all-features -- -D warnings   # CI denies warnings
+cargo test --workspace
 ```
 
 Run **all of them**, every push. A green `cargo check`/`cargo test` does NOT
@@ -131,7 +148,7 @@ clippy/test, not optional.
 
 ## Verification habits
 
-- After writing Rust: `cargo fmt`, then `cargo clippy --all-targets --all-features -- -D warnings`, then `cargo test`.
+- After writing Rust: `cargo fmt --all`, then `cargo clippy --workspace --all-targets --all-features -- -D warnings`, then `cargo test --workspace`.
 - After writing TS/TSX/JSON: `npm run format` (or `format:check`), `npm run typecheck`, `npm run lint`.
 - The `winreg` crate's `FromRegValue for String` does **not** auto-expand
   `REG_EXPAND_SZ` — values like `%USERPROFILE%\...` come back literal. Expand
@@ -180,6 +197,19 @@ clippy/test, not optional.
 - Passive account-loading failures must preserve cached rows and must not open
   a blocking dialog. Explicit login, refresh, apply, and delete failures remain
   visible. Include these expectations in navigation regression tests.
+
+## Release scope and worktrees
+
+- Before tagging a release, reconcile the requested release scope with the
+  active task and linked chats or worktrees. List each intended fix with its
+  source branch and commit, including completed fixes still on local branches.
+- Integrate the intended fixes onto current `origin/main` before tagging.
+  For each fix, record its commit on main, including the resulting commit if
+  cherry-picked or rebased. Surface any intended fix that cannot be included
+  before publishing.
+- Check that every recorded commit is an ancestor of the exact release tag
+  with `git merge-base --is-ancestor <commit> <tag>`. Confirm the packaging
+  run builds that tag's commit and include the verified scope in the handoff.
 
 ## Commit policy
 

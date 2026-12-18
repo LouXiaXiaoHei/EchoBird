@@ -15,17 +15,17 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 it.each([undefined, 'invalid', 'false'])(
-  'keeps character flow as the default for %s',
+  'defaults to basalt without writing preferences for %s',
   async (value) => {
     if (value) saved.set('echobird_background', value);
     saved.set('echobird_easter_egg', 'false');
     const { useBackgroundStore } = await import('./backgroundStore');
-    expect(useBackgroundStore.getState().mode).toBe('characters');
+    expect(useBackgroundStore.getState().mode).toBe('basalt');
     expect(write).not.toHaveBeenCalled();
   }
 );
 
-it.each(['none', 'characters', 'carbon', 'monogram'] as const)(
+it.each(['none', 'characters', 'carbon', 'basalt', 'monogram'] as const)(
   'restores %s after restart independently of the Easter Egg preference',
   async (mode) => {
     saved.set('echobird_easter_egg', 'false');
@@ -51,7 +51,7 @@ it('keeps explicit choices usable if storage cannot be read or written', async (
     },
   });
   const { useBackgroundStore } = await import('./backgroundStore');
-  expect(useBackgroundStore.getState().mode).toBe('characters');
+  expect(useBackgroundStore.getState().mode).toBe('basalt');
   expect(() => useBackgroundStore.getState().setMode('none')).not.toThrow();
   expect(useBackgroundStore.getState().mode).toBe('none');
 });
