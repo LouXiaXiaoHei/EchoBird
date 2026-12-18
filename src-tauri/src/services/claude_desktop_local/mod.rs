@@ -562,6 +562,8 @@ async fn route(
         if !authenticated {
             return StatusCode::UNAUTHORIZED.into_response();
         }
+        let session_headers =
+            crate::services::commandcode_session::forwarded_headers(request.headers());
         let Ok(body) = axum::body::to_bytes(Body::new(request.into_body()), 32 * 1024 * 1024).await
         else {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
@@ -575,6 +577,7 @@ async fn route(
             .header("authorization", format!("Bearer {}", context.token))
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
+            .headers(session_headers)
             .body(body)
             .send()
             .await;

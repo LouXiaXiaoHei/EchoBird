@@ -1,7 +1,7 @@
 use axum::{
     body::Body,
     extract::State,
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -35,8 +35,8 @@ struct Relay {
 }
 
 /// Claude Desktop route — POST /v1/messages. Relay: claudedesktop.json.
-pub async fn handle_messages(state: State<AppState>, body: Bytes) -> Response {
-    handle_messages_with(state, body, RELAY_FILENAME).await
+pub async fn handle_messages(state: State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    handle_messages_with(state, &headers, body, RELAY_FILENAME).await
 }
 
 /// Claude Code route — POST /claudecode/v1/messages. Relay: claudecode.json.
@@ -44,12 +44,20 @@ pub async fn handle_messages(state: State<AppState>, body: Bytes) -> Response {
 /// Claude Desktop independent — the user can point each at a different
 /// upstream without one clobbering the other, even though both speak the
 /// same Anthropic Messages API and would otherwise collide on /v1/messages.
-pub async fn handle_messages_claudecode(state: State<AppState>, body: Bytes) -> Response {
-    handle_messages_with(state, body, RELAY_FILENAME_CLAUDECODE).await
+pub async fn handle_messages_claudecode(
+    state: State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_messages_with(state, &headers, body, RELAY_FILENAME_CLAUDECODE).await
 }
 
-pub async fn handle_messages_claudescience(state: State<AppState>, body: Bytes) -> Response {
-    handle_messages_with(state, body, RELAY_FILENAME_CLAUDESCIENCE).await
+pub async fn handle_messages_claudescience(
+    state: State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_messages_with(state, &headers, body, RELAY_FILENAME_CLAUDESCIENCE).await
 }
 
 pub async fn handle_models_claudescience() -> Response {
@@ -99,6 +107,7 @@ fn science_models_response(relay: &Relay) -> Response {
 
 async fn handle_messages_with(
     State(state): State<AppState>,
+    headers: &HeaderMap,
     body: Bytes,
     relay_filename: &str,
 ) -> Response {
@@ -212,24 +221,29 @@ async fn handle_messages_with(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let upstream_req = state
-        .http_client
-        .post(&upstream_url)
-        .header(header::CONTENT_TYPE, "application/json")
-        // Anthropic auth: providers accept either x-api-key or Bearer.
-        // Send both — some "compatible" upstreams check the wrong one.
-        .header("x-api-key", &relay.api_key)
-        .header(header::AUTHORIZATION, format!("Bearer {}", relay.api_key))
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .header(
-            header::ACCEPT,
-            if is_stream {
-                "text/event-stream"
-            } else {
-                "application/json"
-            },
-        )
-        .json(&req_body);
+    let upstream_req = crate::services::commandcode_session::apply_request(
+        state
+            .http_client
+            .post(&upstream_url)
+            .header(header::CONTENT_TYPE, "application/json")
+            // Anthropic auth: providers accept either x-api-key or Bearer.
+            // Send both — some "compatible" upstreams check the wrong one.
+            .header("x-api-key", &relay.api_key)
+            .header(header::AUTHORIZATION, format!("Bearer {}", relay.api_key))
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header(
+                header::ACCEPT,
+                if is_stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .json(&req_body),
+        Some(headers),
+        &req_body,
+        &upstream_url,
+    );
 
     let upstream_resp = match upstream_req.send().await {
         Ok(r) => r,
@@ -423,6 +437,7 @@ mod tests {
         ]});
         let response = handle_messages_with(
             State(state.clone()),
+            &HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&body).unwrap()),
             path.to_str().unwrap(),
         )
@@ -437,6 +452,7 @@ mod tests {
         forced["tool_choice"] = json!({"type":"tool","name":"native_advisor"});
         let response = handle_messages_with(
             State(state.clone()),
+            &HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&forced).unwrap()),
             path.to_str().unwrap(),
         )
@@ -447,6 +463,7 @@ mod tests {
         forced_client["tool_choice"] = json!({"type":"tool","name":"advisor"});
         let response = handle_messages_with(
             State(state),
+            &HeaderMap::new(),
             Bytes::from(serde_json::to_vec(&forced_client).unwrap()),
             path.to_str().unwrap(),
         )

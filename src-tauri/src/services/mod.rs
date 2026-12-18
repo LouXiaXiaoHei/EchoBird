@@ -38,6 +38,7 @@ mod codex_keychain;
 pub mod codex_runtime;
 pub mod codex_session_merge;
 pub mod commandcode_accounts;
+pub(crate) mod commandcode_session;
 pub(crate) mod connection_probe;
 pub mod copilot_accounts;
 pub mod cue_accounts;

@@ -368,6 +368,7 @@ impl LlmClient {
             // with `Request is missing x-opencode-session`. This path talks to
             // the provider directly, so the smart router cannot add them.
             super::smart_router::apply_go_headers_to(&mut headers, &url_owned, &go_seed);
+            super::commandcode_session::apply_to_headers(&mut headers, None, body, &url_owned);
             let mut request = http.post(&url_owned).headers(headers).json(body);
             if via_router {
                 let receipt = AssistantUsage::register();
@@ -682,6 +683,12 @@ impl LlmClient {
             headers.insert("X-Title", HeaderValue::from_static("EchoBird"));
             // See the OpenAI path above: Go also fronts the /messages endpoint.
             super::smart_router::apply_go_headers_to(&mut headers, &url_owned, &go_seed);
+            super::commandcode_session::apply_to_headers(
+                &mut headers,
+                None,
+                &body_owned,
+                &url_owned,
+            );
             let mut request = http.post(&url_owned).headers(headers).json(&body_owned);
             if via_router {
                 let receipt = AssistantUsage::register();

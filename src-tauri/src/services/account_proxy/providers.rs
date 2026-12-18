@@ -1177,8 +1177,38 @@ pub(super) async fn route(
     provider: AccountProvider,
     credentials: Value,
     model: &str,
+    body: Value,
+    client: &reqwest::Client,
+) -> Result<Response, ProxyError> {
+    route_inner(provider, credentials, model, body, client, None).await
+}
+
+pub(super) async fn route_with_headers(
+    provider: AccountProvider,
+    credentials: Value,
+    model: &str,
+    body: Value,
+    client: &reqwest::Client,
+    inbound_headers: &HeaderMap,
+) -> Result<Response, ProxyError> {
+    route_inner(
+        provider,
+        credentials,
+        model,
+        body,
+        client,
+        Some(inbound_headers),
+    )
+    .await
+}
+
+async fn route_inner(
+    provider: AccountProvider,
+    credentials: Value,
+    model: &str,
     mut body: Value,
     client: &reqwest::Client,
+    inbound_headers: Option<&HeaderMap>,
 ) -> Result<Response, ProxyError> {
     let streaming = body["stream"].as_bool().unwrap_or(false);
     if matches!(
@@ -1202,6 +1232,8 @@ pub(super) async fn route(
         protocol::reject_structured_output(&body)?;
     }
     let api = base(provider, &credentials);
+    let commandcode_session = (provider == AccountProvider::CommandCode)
+        .then(|| crate::services::commandcode_session::session_id(inbound_headers, &body));
     let mut request = match protocol {
         WireProtocol::Trae => unreachable!("Trae uses its own gateway"),
         WireProtocol::Responses => protocol::chat_to_responses(&body, model),
@@ -1283,6 +1315,10 @@ pub(super) async fn route(
         request.header("anthropic-version", "2023-06-01")
     } else {
         request
+    };
+    let request = match commandcode_session {
+        Some(session) => request.header(crate::services::commandcode_session::HEADER_NAME, session),
+        None => request,
     };
     let request = if provider == AccountProvider::OpenDesign && protocol == WireProtocol::Anthropic
     {
@@ -4655,6 +4691,111 @@ mod tests {
 #[cfg(test)]
 mod commandcode_tests {
     use super::*;
+    use axum::{extract::State, http::HeaderMap, routing::post, Router};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    type SeenSession = Arc<Mutex<Option<String>>>;
+
+    async fn session_server() -> (u16, SeenSession, tokio::task::JoinHandle<()>) {
+        let seen: SeenSession = Arc::new(Mutex::new(None));
+        let app = Router::new()
+            .route(
+                "/provider/v1/chat/completions",
+                post(
+                    |State(seen): State<SeenSession>, headers: HeaderMap| async move {
+                        *seen.lock().await = headers
+                            .get("commandcode-session-id")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        (
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "text/event-stream",
+                            )],
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        )
+                    },
+                ),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (port, seen, server)
+    }
+
+    fn commandcode_body() -> Value {
+        json!({
+            "model": "fixture-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": false
+        })
+    }
+
+    fn commandcode_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn commandcode_route_with_headers_forwards_the_session_id() {
+        let (port, seen, server) = session_server().await;
+        let credentials = json!({
+            "accessToken": "fixture-commandcode-key",
+            "baseUrl": format!("http://127.0.0.1:{port}/provider/v1")
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            crate::services::commandcode_session::HEADER_NAME,
+            "client-session".parse().unwrap(),
+        );
+        let response = route_with_headers(
+            AccountProvider::CommandCode,
+            credentials,
+            "fixture-model",
+            commandcode_body(),
+            &commandcode_client(),
+            &headers,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(seen.lock().await.as_deref(), Some("client-session"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn commandcode_route_without_inbound_header_derives_a_stable_session_id() {
+        let (port, seen, server) = session_server().await;
+        let credentials = json!({
+            "accessToken": "fixture-commandcode-key",
+            "baseUrl": format!("http://127.0.0.1:{port}/provider/v1")
+        });
+        let client = commandcode_client();
+        for _ in 0..2 {
+            let response = route_with_headers(
+                AccountProvider::CommandCode,
+                credentials.clone(),
+                "fixture-model",
+                commandcode_body(),
+                &client,
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let session = seen.lock().await.clone().expect("session header");
+        assert!(session.starts_with("echobird-"));
+        assert_eq!(
+            session,
+            crate::services::commandcode_session::session_id(None, &commandcode_body())
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn commandcode_uses_its_api_key_and_openai_chat_endpoint() {
         let provider = AccountProvider::CommandCode;

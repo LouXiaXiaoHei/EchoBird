@@ -1277,7 +1277,10 @@ async fn send_candidate(
             &candidate.model_id,
             body.clone(),
             protocol,
-            final_candidate,
+            AccountRouteContext {
+                inbound_headers: headers,
+                final_candidate,
+            },
         )
         .await;
         let mut response = match result {
@@ -1431,6 +1434,11 @@ async fn refresh_rejected_account(
 #[derive(Clone, Copy)]
 struct NativeResponses;
 
+struct AccountRouteContext<'a> {
+    inbound_headers: &'a HeaderMap,
+    final_candidate: bool,
+}
+
 async fn send_account_request(
     state: &AppState,
     source: &crate::models::model::AccountSource,
@@ -1438,7 +1446,7 @@ async fn send_account_request(
     model: &str,
     body: Value,
     protocol: RouteProtocol,
-    final_candidate: bool,
+    context: AccountRouteContext<'_>,
 ) -> Result<Response, crate::services::account_proxy::ProxyError> {
     if protocol == RouteProtocol::Responses {
         if let Some(mut response) = crate::services::account_proxy::route_responses(
@@ -1453,23 +1461,25 @@ async fn send_account_request(
             response.extensions_mut().insert(NativeResponses);
             return Ok(response);
         }
-        let chat = responses_chat_request(&body, final_candidate)?;
-        let response = crate::services::account_proxy::route(
+        let chat = responses_chat_request(&body, context.final_candidate)?;
+        let response = crate::services::account_proxy::route_with_headers(
             source.provider,
             credentials,
             model,
             chat.clone(),
             &state.http_client,
+            context.inbound_headers,
         )
         .await?;
         return responses_from_chat(response, &chat).await;
     }
-    crate::services::account_proxy::route(
+    crate::services::account_proxy::route_with_headers(
         source.provider,
         credentials,
         model,
         body,
         &state.http_client,
+        context.inbound_headers,
     )
     .await
 }
@@ -1603,6 +1613,12 @@ async fn send_native_messages(
         // send both so the request is not rejected for using the other one.
         request = request.header("x-api-key", key).bearer_auth(key);
     }
+    request = crate::services::commandcode_session::apply_request(
+        request,
+        Some(inbound_headers),
+        &body,
+        &url,
+    );
     let upstream = request
         .json(&body)
         .send()
@@ -1651,13 +1667,14 @@ async fn send_api_request(
             body["max_tokens"] = value;
         }
     }
+    let url = if protocol == RouteProtocol::Responses {
+        responses_url(&candidate.base_url)
+    } else {
+        chat_completions_url(&candidate.base_url)
+    };
     let mut request = state
         .http_client
-        .post(if protocol == RouteProtocol::Responses {
-            responses_url(&candidate.base_url)
-        } else {
-            chat_completions_url(&candidate.base_url)
-        })
+        .post(&url)
         .header(header::CONTENT_TYPE, "application/json")
         .header("HTTP-Referer", "https://echobird.ai")
         .header("X-OpenRouter-Title", "EchoBird")
@@ -1673,6 +1690,8 @@ async fn send_api_request(
     // unless it comes from the app itself. Applied last so the Go user agent
     // wins over the caller's.
     request = zen_free::apply_go_headers(request, headers, &body, &candidate.base_url);
+    request =
+        crate::services::commandcode_session::apply_request(request, Some(headers), &body, &url);
     let upstream = request
         .send()
         .await

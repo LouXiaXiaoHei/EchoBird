@@ -197,7 +197,7 @@ async fn responses(State(state): State<AppState>, headers: HeaderMap, body: Byte
     let stream = request["stream"].as_bool().unwrap_or(false);
     let mut upstream = state
         .http
-        .post(url)
+        .post(url.clone())
         .header(
             header::ACCEPT,
             if stream {
@@ -210,6 +210,12 @@ async fn responses(State(state): State<AppState>, headers: HeaderMap, body: Byte
     if let Some(key) = relay.api_key.as_deref().filter(|key| !key.is_empty()) {
         upstream = upstream.bearer_auth(key);
     }
+    upstream = crate::services::commandcode_session::apply_request(
+        upstream,
+        Some(&headers),
+        &chat,
+        url.as_str(),
+    );
     let response = match upstream.send().await {
         Ok(response) => response,
         Err(error) => return failure(StatusCode::BAD_GATEWAY, &error.to_string()),

@@ -34,7 +34,10 @@ pub(crate) mod voice;
 pub(crate) mod workbuddy_voice;
 mod zcode;
 
-use axum::{http::StatusCode, response::Response};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::Response,
+};
 use serde_json::Value;
 
 use crate::models::model::AccountProvider;
@@ -210,6 +213,36 @@ pub async fn route(
     body: Value,
     client: &reqwest::Client,
 ) -> Result<Response, ProxyError> {
+    route_inner(provider, credentials, model, body, client, None).await
+}
+
+pub async fn route_with_headers(
+    provider: AccountProvider,
+    credentials: Value,
+    model: &str,
+    body: Value,
+    client: &reqwest::Client,
+    inbound_headers: &HeaderMap,
+) -> Result<Response, ProxyError> {
+    route_inner(
+        provider,
+        credentials,
+        model,
+        body,
+        client,
+        Some(inbound_headers),
+    )
+    .await
+}
+
+async fn route_inner(
+    provider: AccountProvider,
+    credentials: Value,
+    model: &str,
+    body: Value,
+    client: &reqwest::Client,
+    inbound_headers: Option<&HeaderMap>,
+) -> Result<Response, ProxyError> {
     require_text_provider(provider)?;
     if matches!(
         provider,
@@ -234,6 +267,9 @@ pub async fn route(
         bridge::route(credentials, model, body).await
     } else if provider == AccountProvider::Zcode {
         zcode::route(credentials, model, body, client).await
+    } else if let Some(inbound_headers) = inbound_headers {
+        providers::route_with_headers(provider, credentials, model, body, client, inbound_headers)
+            .await
     } else {
         providers::route(provider, credentials, model, body, client).await
     }
