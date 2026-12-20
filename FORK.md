@@ -24,7 +24,7 @@
 | macOS 也能在应用内更新（下载 dmg 并交给 Finder） | `src-tauri/src/services/self_update.rs` |
 | 去掉 release 流程里上游私有的 Antigravity OAuth 硬门禁（缺 secret 也能构建） | `.github/workflows/release.yml` |
 | 发布版本 manifest 为 release 资产 `index.json` | `.github/workflows/sync-version-manifest.yml` |
-| 每天自动合并上游 `main`，冲突时开 issue | `.github/workflows/sync-upstream.yml` |
+| 自动单向合并上游 `main`，有实质变更时自动构建、发布 preview 包并更新更新清单（见「上游同步与自动发版」） | `.github/workflows/sync-upstream.yml`、`.github/workflows/release.yml`、`scripts/fork-release.mjs` |
 
 版本检查会按顺序尝试三个源，任一可用即可：
 
@@ -50,7 +50,10 @@
    "应用已损坏/无法打开"。如果打了带后缀的包发现 mac 打不开，把 `version`
    换成纯数字重新出包即可（tag 仍可保留后缀）。
 
-## 发版流程
+## 发版流程（手动）
+
+给 fork 自己的改动（或需要自测后再发布时）用的手动流程。上游同步触发的自动发版
+见下一节「上游同步与自动发版」，两者共用同一套 `release.yml`。
 
 1. 改 `src-tauri/tauri.conf.json` 的 `version`（例：`6.0.6` → `6.1.0`），同时把版本号写进 `docs/api/version/index.json` 的 `version` 与 `releaseNotesI18n`（发版日志）。
 2. 提交并推送 `main`。
@@ -83,7 +86,45 @@ xattr -dr com.apple.quarantine /Applications/EchoBird.app
 不需要任何私有 secret。上游的 Antigravity OAuth 凭据若未配置，
 `antigravity_accounts/quota.rs` 会退回公开默认值（编译期 `option_env!`）。
 
-## 上游同步
+## 上游同步与自动发版
 
-`sync-upstream.yml` 每天 03:17 UTC（也可手动触发）把 `edison7009/EchoBird@main`
-以 merge 方式并入本仓库；有冲突时**不推送**，改为开一个 issue 提示手工解决。
+`Sync Upstream`（`.github/workflows/sync-upstream.yml`）每天 03:17 UTC 自动运行，也可在
+Actions 页面手动触发；它把 `edison7009/EchoBird@main` **单向**以 merge 方式并入本仓库
+（只进不出，不会向上游推送任何东西），并按以下规则自动走完整条流水线：
+
+1. **合并**：上游有新提交时创建 merge commit 并推送到 `main`。`docs/pulse/*` 和
+   `docs/api/version/index.json` 的冲突自动取上游版本（前者是两边机器人都在刷新的缓存，
+   后者由下一步脚本重写说明并把版本号按住）；其它文件的真实冲突会**中止合并、不推
+   任何东西**，并开 issue 列出冲突文件，手工解决后关闭即可（issue 复用同一条）。
+2. **判断是否值得发版**：只改 `docs/pulse/`、`docs/screenshots/`、`README*.md` 的更新
+   只合并、不发新包（pulse 缓存两边每 2 小时刷新一次，不值得为它重打安装包）。出现
+   其它变更（代码、依赖、脚本、版本清单说明等）才进入发版。手动触发时可勾选
+   `force_release` 强制发版。
+3. **升版本**（`scripts/fork-release.mjs`）：
+   - 上游版本还没追上当前核心号（如 fork `6.5.9-lxxh-preview.1`、上游 `6.5.8`）：
+     只递增预览号 → `6.5.9-lxxh-preview.2`。
+   - 上游发布版本追平或超过当前核心号（如上游发布 `6.5.9`）：核心号再往上抬一位并
+     重置预览号 → `6.5.10-lxxh-preview.1`，保证装了上游正式版的人也能收到更新。
+   - 同一提交里更新 `package.json` / `package-lock.json` / `src-tauri/tauri.conf.json`、
+     生成 12 种语言的 release notes 写入 `docs/api/version/index.json`（**`version` 仍按
+     住在下一个步骤发布成功前的上一个已发布版本**，只刷新说明）、在 `CHANGELOG.md` 顶部
+     追加本次记录，提交 `chore(release): 发布 <版本>` 并打 tag `v<版本>` 推送。
+4. **CI**（复用 `ci.yml`，必须通过）：用 workflow token 推送的提交不会触发 `push` 类
+   工作流，所以这里显式调用而不是依赖 push 事件。CI 失败则不发版，由 issue 记录。
+5. **构建并自动发布**（复用 `release.yml`，`publish=true`）：5 平台矩阵构建。结束后
+   - 校验 Windows NSIS 与 macOS arm64 / x64 安装包确实已上传且非空（缺任何一个都拒绝
+     发布、保留草稿并开 issue）；
+   - 把本次的 `index.json` 作为资产传到 release、同步 release 说明、把 release 翻为正式发布；
+   - 最后才提交 manifest 的 `version` / `releaseDate` 到 `main`。
+   顺序保证应用内更新不会出现「提示有新版本但资产还没传完」的空窗。
+6. 任何一步失败都会开 issue 留下运行链接与失败环节；草稿 release 不会被失败的操作
+   开启，manifest 也不会被提前改写。
+
+注意：
+
+- 仓库 Actions 被 GitHub 停用时 workflow 不会运行（fork 常见：继承自上游的定时工作流
+  和重型构建容易触发 "scale of GitHub Actions usage" 限制），需要在登录状态下到
+  Actions 页面重新启用；若没有可用按钮，按 GitHub 提示联系 Support 解除。
+- 当前 release 清单里 `docs/api/version/index.json` 的 `version` 仍停在较早版本（旧版
+  发布时没跑 `Sync Version Manifest`）；需要让已装用户收到当时那次发布提示时，到 Actions
+  手动运行 **Sync Version Manifest** 并填入对应 tag 即可。
