@@ -8,6 +8,18 @@ fork。与上游的整体差异见 [FORK.md](FORK.md)；这里按版本记录**�
 
 ---
 
+## 6.5.9-lxxh-preview.2 — 2026-12-20
+
+**修复 Auto Router 单候选 403 冷却导致的一小时 503，补齐 OpenCode Go 会话头**
+
+- 修复 Auto Router 仅剩一个可用候选时，候选级鉴权失败（403/401）会冷却 60 分钟，期间所有请求直接返回 `503 All Auto Router models are cooling down` 且从不尝试上游的问题：
+  - 候选级鉴权冷却现在仍作为最后兜底尝试上游，单次 403 不再造成一小时黑洞；
+  - 账号级凭据冷却与 OpenCode Zen 的显式拒绝（含 `Retry-After`）继续被尊重；
+  - 503 冷却拒绝路径补充告警日志，记录候选列表与 `zen_refused` 状态，便于排查。
+- OpenCode Go：
+  - 识别 `/inference/go` API 基址（此前只认 `/zen/go`）；
+  - Anthropic native messages 直通路径补齐 `x-opencode-session` 等会话头，避免 `Request is missing x-opencode-session`。
+
 ## 6.5.9-lxxh-preview.1 — 2026-12-18
 
 **同步上游最新改动，并兼容 CommandCode 会话 ID**
