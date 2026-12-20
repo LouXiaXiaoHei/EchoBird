@@ -79,6 +79,7 @@ scripts/*
 !scripts/verify-dependency-patches.mjs
 !scripts/sync-catalogs.mjs
 !scripts/release-notes.mjs
+!scripts/fork-release.mjs
 !scripts/refresh-mirror-notes.mjs
 !scripts/tests/
 scripts/tests/*

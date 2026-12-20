@@ -15,6 +15,30 @@ on:
         type: choice
         options: [all, macos-arm]
         default: all
+      publish:
+        description: Publish the draft automatically after CI passed and installers are verified, then update the version manifest
+        type: boolean
+        default: false
+  # Called as a reusable workflow by Sync Upstream. publish=true opts into the
+  # fully automatic publish + manifest update at the end of the build; the
+  # manual tag-push / dispatch paths keep publish=false (draft stops for
+  # manual testing and publication, as documented in FORK.md).
+  workflow_call:
+    inputs:
+      tag:
+        description: Existing release tag to build
+        required: true
+        type: string
+      platforms:
+        description: Platforms to build
+        required: false
+        type: string
+        default: all
+      publish:
+        description: Publish the draft and update the version manifest automatically
+        required: false
+        type: boolean
+        default: false
 
 # Opt into Node.js 24 runner for all JavaScript-based actions before the
 # 2026-06-02 forced switch (mirrors the same opt-in in ci.yml).
@@ -308,3 +332,110 @@ jobs:
   # to race the publish: a 5-15 min window where in-app auto-updater told
   # users "v4.8.6 available" but clicking download 404'd because the
   # GitHub Release was still draft.
+
+  # Auto-release path, used by Sync Upstream (called with publish=true) after
+  # CI has passed on the release commit. Manual tag pushes / workflow_dispatch
+  # runs leave publish=false and still stop at an unpublished draft, preserving
+  # the manual test-before-publish flow documented in FORK.md.
+  #
+  # Order matters: index.json is attached to the draft and the release is
+  # flipped public BEFORE the manifest commit is pushed to main. Apps polling
+  # either the release asset or the branch copy therefore never see a "new
+  # version available" that points at assets which are not downloadable yet.
+  publish:
+    needs: [create-release, release, rename-assets]
+    if: ${{ !cancelled() && inputs.publish == true && needs.create-release.result == 'success' && needs.rename-assets.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Verify installers and publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+
+          # Locate the draft release and require the installers the in-app
+          # updater relies on (Windows NSIS, both macOS architectures). Linux
+          # bundles are best-effort and stay optional.
+          gh api --paginate "repos/${REPO}/releases" > /tmp/releases.json
+          jq -e --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true)] | length == 1' /tmp/releases.json >/dev/null
+          jq --arg tag "$TAG" '[.[] | select(.tag_name == $tag and .draft == true)][0]' /tmp/releases.json > /tmp/draft.json
+          if ! jq -e --arg ver "$VERSION" '
+            ([.assets[] | select(.state == "uploaded" and .size > 0) | .name]) as $names
+            | ($names | index("EchoBird_\($ver)_Windows_x64-setup.exe")) != null
+            and ($names | index("EchoBird_\($ver)_macOS_arm64.dmg")) != null
+            and ($names | index("EchoBird_\($ver)_macOS_x64.dmg")) != null
+          ' /tmp/draft.json >/dev/null; then
+            echo "::error::Required Windows/macOS installers are missing from draft ${TAG}; refusing to publish."
+            jq -r '.assets[] | "\(.name) state=\(.state) size=\(.size)"' /tmp/draft.json || true
+            exit 1
+          fi
+          echo "Verified draft has the required installers:"
+          jq -r '.assets[] | select(.state == "uploaded" and .size > 0) | "  \(.name) (\(.size) bytes)"' /tmp/draft.json
+
+          # Finalize the manifest (the version + date were held during the
+          # build so installed apps kept seeing the previous version) and
+          # render the release body from the notes the sync bump commit wrote.
+          node scripts/fork-release.mjs finalize-manifest --version "$VERSION" --date "$RELEASE_DATE"
+          node --input-type=module - <<'JS'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { renderReleaseBody } from './scripts/release-notes.mjs';
+          const manifest = JSON.parse(readFileSync('docs/api/version/index.json', 'utf8'));
+          const body = renderReleaseBody(manifest.releaseNotesI18n ?? {});
+          if (body) writeFileSync('/tmp/release-body.md', body + '\n');
+          JS
+
+          # Attach index.json to the draft first: it becomes public atomically
+          # together with the release.
+          gh release upload "$TAG" docs/api/version/index.json --repo "$REPO" --clobber
+          if [ -s /tmp/release-body.md ]; then
+            gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/release-body.md
+          fi
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
+          echo "Published ${TAG}; the in-app update manifest now advertises ${VERSION}."
+
+          # Push the manifest bump to main last. The fork's pulse bot may push
+          # concurrently, so retry from a fresh origin/main each attempt.
+          if [[ ! "$RELEASE_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "::error::Invalid release date: ${RELEASE_DATE}"
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          for attempt in 1 2 3 4 5; do
+            git fetch origin main
+            git reset --hard origin/main
+            node scripts/fork-release.mjs finalize-manifest --version "$VERSION" --date "$RELEASE_DATE"
+            git add docs/api/version/index.json
+            if git diff --staged --quiet; then
+              echo "Manifest already up to date on main."
+              exit 0
+            fi
+            git commit -m "docs: publish ${TAG} release notes"
+            if git push origin HEAD:main; then
+              echo "Committed the manifest bump for ${TAG} to main."
+              exit 0
+            fi
+            echo "Manifest push rejected (attempt ${attempt}); retrying..."
+            sleep 5
+          done
+          echo "::error::Could not push the manifest commit for ${TAG} to main after 5 attempts."
+          exit 1

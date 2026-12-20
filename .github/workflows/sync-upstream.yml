@@ -1,14 +1,29 @@
 name: Sync Upstream
 
-# Keeps this fork close to edison7009/EchoBird so the fork's own features keep
-# working on top of upstream's fixes.
+# Keeps this fork tracking edison7009/EchoBird and — when upstream ships
+# meaningful changes — builds and publishes a fresh fork preview release.
 #
-# Merge (not rebase): the fork's commits stay intact and upstream's history is
-# pulled in with a merge commit, so a conflict is a normal, resolvable state
-# rather than a rewritten history that would break everyone's clone.
-#
-# A clean merge is pushed straight to main, which triggers CI. A conflict is
-# aborted and reported as an issue — never half-merged, never force-pushed.
+# Pipeline (one orchestrated run, so every step is gated on the previous one):
+#   1. sync    — merge upstream main into this fork's main (merge commit, never
+#                rebase or force-push). Conflicts in generated data files
+#                (docs/pulse/*) and the upstream-owned manifest notes are
+#                resolved by taking upstream's side; any other conflict aborts
+#                the merge, pushes nothing and opens an issue for a human.
+#   2. classify— commits touching only docs/pulse, docs/screenshots or READMEs
+#                are merged but do NOT trigger a release (pulse caches refresh
+#                every 2h on BOTH sides). Anything else bumps the fork preview
+#                version (scripts/fork-release.mjs), refreshes CHANGELOG and
+#                release notes, and pushes main + tag v<version>.
+#   3. ci      — reusable call to ci.yml. A push made with GITHUB_TOKEN never
+#                triggers push-based workflows, so CI is invoked explicitly
+#                instead of hoping the push event fires it.
+#   4. release — reusable call to release.yml with publish=true: builds the
+#                installer matrix, then publishes the GitHub release and flips
+#                the in-app update manifest only after CI passed and the
+#                Windows / macOS installers are confirmed on the draft.
+#   5. report  — a conflict or failed CI/release opens (or updates) one tracking
+#                issue with the run URL; the draft release is never published
+#                by a failed run.
 
 on:
   schedule:
@@ -16,6 +31,11 @@ on:
     # else's cron at :00.
     - cron: '17 3 * * *'
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: Build and publish a release even if upstream only changed data/docs files
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,65 +52,231 @@ env:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    outputs:
+      status: ${{ steps.plan.outputs.status }}
+      merged: ${{ steps.plan.outputs.merged }}
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      conflicts: ${{ steps.plan.outputs.conflicts }}
     steps:
       - name: Checkout fork main
         uses: actions/checkout@v7
         with:
           ref: main
-          # Full history: the merge-base test below needs upstream's commits to
-          # be present locally, not just the fork's.
+          # Full history: the merge-base test and the three-way merge need
+          # upstream's commits to be present locally, not just the fork's.
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Merge upstream main
-        id: merge
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Merge upstream main and plan release
+        id: plan
+        env:
+          FORCE_RELEASE: ${{ inputs.force_release }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
           git fetch upstream "${UPSTREAM_BRANCH}" --no-tags
+          UPSTREAM_SHA=$(git rev-parse FETCH_HEAD)
 
-          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
             echo "Already up to date with upstream."
-            echo "status=current" >> "$GITHUB_OUTPUT"
+            {
+              echo "status=current"
+              echo "merged=false"
+              echo "release=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # Conflict policy: abort and report. A human decides how the fork's
-          # changes interact with upstream's — silently resolving risks
-          # dropping either side's work.
-          if git merge --no-ff --no-edit FETCH_HEAD; then
-            echo "status=merged" >> "$GITHUB_OUTPUT"
+          BASE=$(git merge-base HEAD "$UPSTREAM_SHA")
+          echo "Upstream brings $(git rev-list --count "$BASE".."$UPSTREAM_SHA") commit(s) since ${BASE:0:7}."
+
+          # Snapshot the currently published manifest BEFORE merging: the in-app
+          # updater must keep seeing this version until the new release is
+          # public, even if upstream's manifest (with a newer version) comes in
+          # through the merge.
+          PUBLISHED_VERSION=$(jq -r '.version // empty' docs/api/version/index.json)
+          PUBLISHED_DATE=$(jq -r '.releaseDate // empty' docs/api/version/index.json)
+
+          # Generated pulse caches / docs-only changes are merged but are not a
+          # reason to cut a new installer. `force_release` overrides the gate.
+          MEANINGFUL=$(node scripts/fork-release.mjs meaningful --base "$BASE" --head "$UPSTREAM_SHA")
+          echo "Upstream introduces meaningful (non-data) changes: ${MEANINGFUL}"
+
+          CONFLICT_LIST=""
+          MERGE_STATUS="merged"
+          if ! git merge --no-ff --no-edit "$UPSTREAM_SHA"; then
+            mapfile -t CONFLICTS < <(git diff --name-only --diff-filter=U)
+            AUTO=true
+            for path in "${CONFLICTS[@]}"; do
+              if ! node scripts/fork-release.mjs is-auto-resolvable "$path"; then
+                AUTO=false
+              fi
+            done
+            if [ "$AUTO" != true ]; then
+              CONFLICT_LIST="${CONFLICTS[*]}"
+              git merge --abort || true
+              {
+                echo "status=conflict"
+                echo "merged=false"
+                echo "release=false"
+                echo "conflicts=${CONFLICT_LIST}"
+              } >> "$GITHUB_OUTPUT"
+              echo "::warning title=Upstream sync::Merge conflict in ${CONFLICT_LIST} — nothing was pushed; see the tracking issue."
+              exit 0
+            fi
+            # Conflict policy for generated/upstream-owned files: take upstream's
+            # copy. Real source conflicts never reach this branch.
+            echo "Auto-resolving conflicts in: ${CONFLICTS[*]}"
+            for path in "${CONFLICTS[@]}"; do
+              git checkout --theirs -- "$path"
+              git add -- "$path"
+            done
+            git commit --no-edit
+            MERGE_STATUS="merged-auto-resolved"
+          fi
+          git commit --amend -q -m "merge: 同步上游 ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}（${BASE:0:7}..${UPSTREAM_SHA:0:7}）"
+
+          RELEASE=false
+          if [ "$MEANINGFUL" = true ] || [ "${FORCE_RELEASE:-}" = true ]; then
+            RELEASE=true
+          fi
+
+          NEW_VERSION=""
+          UPSTREAM_VERSION=""
+          if [ "$RELEASE" = true ]; then
+            CURRENT=$(jq -r '.version' src-tauri/tauri.conf.json)
+            UPSTREAM_VERSION=$(git show "${UPSTREAM_SHA}:docs/api/version/index.json" | jq -r '.version // empty' || true)
+            if [ -z "$UPSTREAM_VERSION" ]; then
+              UPSTREAM_VERSION="$CURRENT"
+            fi
+            TAKEN=$(git ls-remote --tags origin 'refs/tags/v*' | awk -F/ '{sub(/\^{}$/, "", $NF); print $NF}' | sort -u | paste -sd, -)
+            NEW_VERSION=$(node scripts/fork-release.mjs next-version "$CURRENT" "$UPSTREAM_VERSION" --taken "$TAKEN")
+            echo "Bumping fork version ${CURRENT} -> ${NEW_VERSION} (upstream version ${UPSTREAM_VERSION})."
+            node scripts/fork-release.mjs bump \
+              --version "$NEW_VERSION" \
+              --upstream-version "$UPSTREAM_VERSION" \
+              --base "$BASE" \
+              --head "$UPSTREAM_SHA" \
+              --published-version "$PUBLISHED_VERSION" \
+              --published-date "$PUBLISHED_DATE"
+            git add package.json package-lock.json src-tauri/tauri.conf.json docs/api/version/index.json CHANGELOG.md
+            git commit -m "chore(release): 发布 ${NEW_VERSION}"
+            git tag "v${NEW_VERSION}"
           else
-            git merge --abort || true
-            echo "status=conflict" >> "$GITHUB_OUTPUT"
-            git diff --name-only HEAD FETCH_HEAD > /tmp/upstream-changed.txt || true
-            exit 0
+            echo "Only generated data / docs changed upstream — merged without cutting a release."
           fi
 
-      - name: Push merge commit
-        if: steps.merge.outputs.status == 'merged'
-        run: |
-          set -euo pipefail
-          git push origin HEAD:main
-          echo "Pushed upstream merge to main."
+          # The fork's own Refresh Pulse Data workflow also pushes to main every
+          # two hours, so our push can be rejected if it raced us. Re-integrate
+          # origin/main (preferring our side for conflicting bot data files) and
+          # retry instead of failing the whole run.
+          push_main() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                return 0
+              fi
+              echo "Push to main rejected (attempt ${attempt}); integrating origin/main and retrying..."
+              git fetch origin main
+              git merge --no-edit -X ours FETCH_HEAD
+            done
+            return 1
+          }
+          push_main
 
-      - name: Open an issue when the merge conflicts
-        if: steps.merge.outputs.status == 'conflict'
+          if [ "$RELEASE" = true ]; then
+            push_tag() {
+              local attempt
+              for attempt in 1 2 3; do
+                if git push origin "refs/tags/v${NEW_VERSION}"; then
+                  return 0
+                fi
+                sleep 5
+              done
+              return 1
+            }
+            push_tag
+          fi
+
+          {
+            echo "status=${MERGE_STATUS}"
+            echo "merged=true"
+            echo "release=${RELEASE}"
+            echo "version=${NEW_VERSION}"
+            echo "tag=${NEW_VERSION:+v${NEW_VERSION}}"
+            echo "conflicts="
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Upstream sync"
+            echo ""
+            echo "- Merge: \`${MERGE_STATUS}\` (\`${BASE:0:7}..${UPSTREAM_SHA:0:7}\`)"
+            if [ "$RELEASE" = true ]; then
+              echo "- Release: \`v${NEW_VERSION}\` (upstream \`${UPSTREAM_VERSION}\`); CI and release build follow below"
+            else
+              echo "- Release: skipped (only generated data / docs changed upstream)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  ci:
+    needs: sync
+    if: ${{ needs.sync.outputs.release == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [sync, ci]
+    if: ${{ needs.sync.outputs.release == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.sync.outputs.tag }}
+      platforms: all
+      publish: true
+    secrets: inherit
+
+  report:
+    needs: [sync, ci, release]
+    if: ${{ always() && (needs.sync.outputs.status == 'conflict' || needs.sync.result == 'failure' || (needs.sync.outputs.release == 'true' && (needs.ci.result != 'success' || needs.release.result != 'success'))) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update a tracking issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          SYNC_RESULT: ${{ needs.sync.result }}
+          SYNC_STATUS: ${{ needs.sync.outputs.status }}
+          CONFLICTS: ${{ needs.sync.outputs.conflicts }}
+          CI_RESULT: ${{ needs.ci.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+          VERSION: ${{ needs.sync.outputs.version }}
+          TAG: ${{ needs.sync.outputs.tag }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          TITLE="Upstream sync needs a manual merge"
-          # Reuse an existing open issue instead of piling one up per run.
-          EXISTING=$(gh issue list --repo "$REPO" --state open \
-            --search "$TITLE in:title" --json number --jq '.[0].number // empty')
-          BODY=$(cat <<'EOF'
-          Automatic merge of `edison7009/EchoBird@main` into this fork conflicted,
-          so nothing was pushed. The fork is unchanged and safe.
+          if [ "$SYNC_STATUS" = "conflict" ]; then
+            TITLE="Upstream sync needs a manual merge"
+            BODY=$(cat <<'EOF'
+          Automatic merge of `edison7009/EchoBird@main` into this fork conflicted in
+          files this pipeline does not auto-resolve, so nothing was pushed. The fork
+          is unchanged and safe.
+
+          Run: RUN_URL_PLACEHOLDER
+          Conflicting files: CONFLICTS_PLACEHOLDER
 
           Resolve locally:
 
@@ -101,13 +287,45 @@ jobs:
           ```
 
           Then close this issue — the next nightly run will confirm the fork is
-          back in sync.
+          back in sync. (Generated data files under `docs/pulse/` and
+          `docs/api/version/index.json` are resolved automatically and never land here.)
           EOF
           )
+            BODY="${BODY//RUN_URL_PLACEHOLDER/$RUN_URL}"
+            BODY="${BODY//CONFLICTS_PLACEHOLDER/${CONFLICTS:-unknown}}"
+          else
+            TITLE="Automated upstream release failed"
+            BODY=$(cat <<'EOF'
+          The Sync Upstream pipeline merged upstream but did not finish the
+          automated release, so no draft was published and the in-app update
+          manifest still advertises the previous version.
+
+          Run: RUN_URL_PLACEHOLDER
+          Sync: SYNC_RESULT_PLACEHOLDER   CI: CI_RESULT_PLACEHOLDER   Release: RELEASE_RESULT_PLACEHOLDER
+          Version: VERSION_PLACEHOLDER   Tag: TAG_PLACEHOLDER
+
+          What to check:
+          - A red `CI` step means the merged upstream code failed typecheck/lint/tests
+            or the Rust checks on this fork; fix the fork's compatibility and push.
+          - A red `Release` step means an installer failed to build or upload. The
+            draft release keeps whatever uploaded successfully and is NOT public.
+            Re-run the Release workflow manually with the tag and `publish: true`
+            once fixed, or publish it by hand and run Sync Version Manifest.
+          - Nothing in the manifest was flipped by the failed run, so installed
+            apps keep seeing the previous version.
+          EOF
+          )
+            BODY="${BODY//RUN_URL_PLACEHOLDER/$RUN_URL}"
+            BODY="${BODY//SYNC_RESULT_PLACEHOLDER/$SYNC_RESULT}"
+            BODY="${BODY//CI_RESULT_PLACEHOLDER/$CI_RESULT}"
+            BODY="${BODY//RELEASE_RESULT_PLACEHOLDER/$RELEASE_RESULT}"
+            BODY="${BODY//VERSION_PLACEHOLDER/${VERSION:-unknown}}"
+            BODY="${BODY//TAG_PLACEHOLDER/${TAG:-none}}"
+          fi
+          EXISTING=$(gh issue list --repo "$REPO" --state open \
+            --search "$TITLE in:title" --json number --jq '.[0].number // empty')
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --repo "$REPO" \
-              --body "Still conflicting as of $(date -u +%Y-%m-%d)."
+            gh issue comment "$EXISTING" --repo "$REPO" --body "$BODY"
           else
             gh issue create --repo "$REPO" --title "$TITLE" --body "$BODY"
           fi
-          echo "::warning title=Upstream sync::Merge conflict — see the tracking issue."
