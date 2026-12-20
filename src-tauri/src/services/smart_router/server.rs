@@ -1613,6 +1613,10 @@ async fn send_native_messages(
         // send both so the request is not rejected for using the other one.
         request = request.header("x-api-key", key).bearer_auth(key);
     }
+    // OpenCode Go gates on the CLI session headers on its Anthropic endpoint
+    // too; this passthrough path bypasses send_api_request, so it must add the
+    // same headers itself or Go answers `Request is missing x-opencode-session`.
+    request = zen_free::apply_go_headers(request, inbound_headers, &body, &url);
     request = crate::services::commandcode_session::apply_request(
         request,
         Some(inbound_headers),
@@ -1803,6 +1807,15 @@ async fn route_with_policy(
                     .is_some_and(|until| *until > now)
             })
         });
+        log::warn!(
+            "[SmartRouter] rejecting request with 503: {} configured candidate(s) unavailable ({}), zen_refused={refused}",
+            configured_candidates.len(),
+            configured_candidates
+                .iter()
+                .map(|candidate| candidate.internal_id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             if refused {

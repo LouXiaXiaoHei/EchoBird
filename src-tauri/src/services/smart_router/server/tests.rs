@@ -1013,6 +1013,65 @@ async fn falls_back_after_rate_limit() {
 }
 
 #[tokio::test]
+async fn candidate_auth_cooldown_still_attempts_upstream_instead_of_503() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Json(json!({
+                    "id": "chatcmpl-auth-recovery",
+                    "model": body["model"],
+                    "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                }))
+            }
+        }),
+    );
+    let addr = spawn_mock(upstream).await;
+    let state = AppState::for_tests().unwrap();
+    let sole = candidate(addr, "sole");
+    mark_failure(&state, &sole, FailureClass::Authentication, None);
+    assert!(prioritized_candidates(&state, vec![sole.clone()]).is_empty());
+
+    let response = route_chat_with_candidates(
+        &state,
+        &inbound_headers(),
+        json!({"model": SMART_ROUTER_MODEL_ID, "messages": [], "stream": false}),
+        vec![sole],
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(state.route_memory.lock().unwrap().candidates.is_empty());
+}
+
+#[test]
+fn account_authentication_cooldown_is_not_bypassed_as_last_resort() {
+    use crate::models::model::{AccountProvider, AccountSource};
+    let state = AppState::for_tests().unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+    let keyed = candidate(addr, "keyed");
+    mark_failure(&state, &keyed, FailureClass::Authentication, None);
+    assert_eq!(
+        soonest_recovering(&state, &[keyed])
+            .expect("candidate-scoped auth cooldown is last-resort eligible")
+            .internal_id,
+        "keyed"
+    );
+
+    let mut bound = candidate(addr, "bound");
+    bound.account_source = Some(AccountSource {
+        provider: AccountProvider::Kilo,
+        account_id: "auth-locked".into(),
+    });
+    mark_failure(&state, &bound, FailureClass::Authentication, None);
+    assert!(soonest_recovering(&state, &[bound]).is_none());
+}
+
+#[tokio::test]
 async fn missing_bound_account_never_uses_its_url_or_key_and_falls_back() {
     use crate::models::model::{AccountProvider, AccountSource};
     let hits = Arc::new(AtomicUsize::new(0));

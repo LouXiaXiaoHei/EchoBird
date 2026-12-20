@@ -138,16 +138,26 @@ fn inject_core_tools(body: &mut Value) {
 }
 
 /// True for the paid OpenCode "Go" plan, which is served from the same origin
-/// as Zen (`opencode.ai`) under the `/zen/go` prefix.
+/// as Zen (`opencode.ai`) under the `/zen/go` CLI prefix or the documented
+/// `/inference/go` API base.
 ///
 /// Go rejects API-key traffic that lacks the CLI's session headers with
 /// `Request is missing x-opencode-session`. The keyless Zen path below sets
-/// them itself; API-key traffic goes through `send_api_request`, which applies
-/// them via [`apply_go_headers`].
+/// them itself; API-key traffic goes through `send_api_request` or
+/// `send_native_messages`, which apply them via [`apply_go_headers`].
 pub(super) fn is_opencode_go(base_url: &str) -> bool {
-    url::Url::parse(base_url).ok().is_some_and(|url| {
-        url.host_str() == Some("opencode.ai")
-            && url.path().trim_end_matches('/').starts_with("/zen/go")
+    url::Url::parse(base_url)
+        .ok()
+        .is_some_and(|url| url.host_str() == Some("opencode.ai") && is_opencode_go_path(url.path()))
+}
+
+fn is_opencode_go_path(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    ["/zen/go", "/inference/go"].iter().any(|base| {
+        path == *base
+            || path
+                .strip_prefix(base)
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -296,9 +306,29 @@ fn go_headers_carry_every_field_the_gate_requires() {
 }
 
 #[test]
+fn go_headers_follow_the_documented_api_base() {
+    for base in [
+        "https://opencode.ai/zen/go/v1",
+        "https://opencode.ai/inference/go",
+        "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        "https://opencode.ai/inference/go/anthropic/v1/messages",
+    ] {
+        let mut headers = HeaderMap::new();
+        apply_go_headers_to(&mut headers, base, "seed-1");
+        assert!(
+            headers.contains_key("x-opencode-session"),
+            "{base} must receive Go headers"
+        );
+    }
+}
+
+#[test]
 fn go_headers_stay_off_other_providers() {
     for base in [
         "https://opencode.ai/zen/v1",
+        "https://opencode.ai/zen/gopher",
+        "https://opencode.ai/inference/v1",
+        "https://opencode.ai/inference/go-vip",
         "https://api.commandcode.ai/provider/v1",
         "https://api.openai.com/v1",
     ] {

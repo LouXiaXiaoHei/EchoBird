@@ -47,6 +47,43 @@ pub(super) fn soonest_recovering(state: &AppState, candidates: &[Candidate]) -> 
         })
         .min_by_key(|candidate| recovery_at(candidate).unwrap_or(u64::MAX))
         .cloned()
+        .or_else(|| {
+            // A 403/401 on a plain API-key candidate carries no upstream
+            // Retry-After and can be edge/WAF noise rather than a bad key.
+            // Keeping it excluded for the full hour-long auth cooldown turned
+            // one transient 403 into an hour of 503s with zero attempts.
+            // Account-wide auth locks stay respected (they usually mean the
+            // shared credential really is invalid).
+            candidates
+                .iter()
+                .filter(|candidate| candidate_authentication_cooldown(&memory, candidate, now))
+                .min_by_key(|candidate| recovery_at(candidate).unwrap_or(u64::MAX))
+                .cloned()
+        })
+}
+
+fn candidate_authentication_cooldown(
+    memory: &RouteMemory,
+    candidate: &Candidate,
+    now: u64,
+) -> bool {
+    if memory
+        .zen_refused_until
+        .get(&candidate.internal_id)
+        .is_some_and(|until| *until > now)
+    {
+        return false;
+    }
+    if applicable_account_health(memory, candidate)
+        .and_then(|health| health.cooldown_until_ms)
+        .is_some_and(|until| until > now)
+    {
+        return false;
+    }
+    candidate_health(memory, candidate).is_some_and(|health| {
+        health.failure == Some(FailureClass::Authentication)
+            && health.cooldown_until_ms.is_some_and(|until| until > now)
+    })
 }
 
 pub(super) fn candidate_health<'a>(
