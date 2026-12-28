@@ -216,7 +216,7 @@ async fn handle_messages_with(
     //   3. otherwise                          → append "/v1/messages"
     //      (canonical Anthropic-spec path)
     let upstream_url = messages_url(&relay.base_url);
-    super::commandcode::order_tool_results(&upstream_url, &mut req_body);
+    super::commandcode::normalize_tool_results(&upstream_url, &mut req_body);
     let is_stream = req_body
         .get("stream")
         .and_then(|v| v.as_bool())

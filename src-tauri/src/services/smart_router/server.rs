@@ -1580,7 +1580,7 @@ async fn send_native_messages(
     }
 
     let url = messages_url(base);
-    crate::services::anthropic_proxy::commandcode::order_tool_results(&url, &mut body);
+    crate::services::anthropic_proxy::commandcode::normalize_tool_results(&url, &mut body);
     let mut request = state
         .http_client
         .post(&url)

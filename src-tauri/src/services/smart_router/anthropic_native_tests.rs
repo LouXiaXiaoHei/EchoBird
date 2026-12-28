@@ -238,10 +238,12 @@ async fn only_commandcode_reorders_interleaved_tool_results_on_the_wire() {
         .unwrap();
     let mut native = stub_candidate("native");
     native.model_id = "deepseek/deepseek-v4.1-flash".into();
-    let first = json!({"type":"tool_result","tool_use_id":"a","content":"one"});
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"fixture"}});
+    let first = json!({"type":"tool_result","tool_use_id":"a","content":[image]});
     let second = json!({"type":"tool_result","tool_use_id":"b","content":"two","is_error":true});
     let note = json!({"type":"text","text":"notification","cache_control":{"type":"ephemeral"}});
     let mut body = messages_body();
+    body["model"] = json!(native.model_id);
     body["messages"] = json!([
         {"role":"user","content":"start"},
         {"role":"assistant","content":[
@@ -253,7 +255,9 @@ async fn only_commandcode_reorders_interleaved_tool_results_on_the_wire() {
         {"role":"user","content":[second]}
     ]);
     let mut expected = body.clone();
-    expected["messages"][3]["content"] = json!([second]);
+    let marker = json!({"type":"text","text":"[Tool image 1]"});
+    expected["messages"][2]["content"][0]["content"] = json!([marker]);
+    expected["messages"][3]["content"] = json!([second, marker, image]);
     expected["messages"][4]["content"] = json!([note]);
     for (url, expected_body) in [
         (
