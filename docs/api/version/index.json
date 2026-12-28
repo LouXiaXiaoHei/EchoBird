@@ -1,19 +1,19 @@
 {
   "version": "6.5.8",
   "releaseDate": "2026-12-15",
-  "releaseNotes": "### Command Code\n- 修复 Claude Code 并行调用工具后，通知文本夹在工具结果之间导致 Command Code 反复返回 HTTP 400 的问题。仅调整发给 Command Code 的消息顺序，保留本地历史和其他供应商的请求。",
+  "releaseNotes": "### Command Code\n- 修复 Command Code 的 DeepSeek V4.1 Flash 在工具读取图片后反复返回 HTTP 400 的问题。保留图片和本地历史，其他模型与供应商不受影响。",
   "releaseNotesI18n": {
-    "zh-cn": "### Command Code\n- 修复 Claude Code 并行调用工具后，通知文本夹在工具结果之间导致 Command Code 反复返回 HTTP 400 的问题。仅调整发给 Command Code 的消息顺序，保留本地历史和其他供应商的请求。",
-    "zh-tw": "### Command Code\n- 修正 Claude Code 並行呼叫工具後，通知文字夾在工具結果之間導致 Command Code 反覆回傳 HTTP 400 的問題。只調整傳給 Command Code 的訊息順序，保留本機歷史和其他供應商的請求。",
-    "en": "### Command Code\n- Fixed repeated HTTP 400 errors from Command Code when Claude Code inserted notifications between parallel tool results. Only requests to Command Code are reordered. Local history and requests to other providers stay unchanged.",
-    "ja": "### Command Code\n- Claude Code が並列ツールの結果の間に通知を挿入すると、Command Code が HTTP 400 を繰り返し返す問題を修正しました。順序を調整するのは Command Code への送信時のみで、ローカル履歴や他のプロバイダーへのリクエストは変更しません。",
-    "ko": "### Command Code\n- Claude Code가 병렬 도구 실행 결과 사이에 알림을 삽입할 때 Command Code에서 HTTP 400 오류가 반복되는 문제를 해결했습니다. Command Code로 보내는 요청의 순서만 조정하며 로컬 기록과 다른 제공업체의 요청은 그대로 유지합니다.",
-    "es": "### Command Code\n- Se corrigieron los errores HTTP 400 recurrentes de Command Code cuando Claude Code insertaba avisos entre los resultados de herramientas ejecutadas en paralelo. Solo se reordenan las solicitudes a Command Code. Se conservan el historial local y las solicitudes a otros proveedores.",
-    "fr": "### Command Code\n- Correction des erreurs HTTP 400 répétées lorsque Claude Code insérait des notifications entre les résultats d’outils lancés en parallèle. Seuls les messages envoyés à Command Code sont réordonnés. L’historique local et les requêtes aux autres fournisseurs restent inchangés.",
-    "de": "### Command Code\n- Wiederholte HTTP-400-Fehler bei Command Code behoben, wenn Claude Code Benachrichtigungen zwischen parallelen Werkzeugergebnissen einfügte. Nur Nachrichten an Command Code werden umgeordnet. Der lokale Verlauf und Anfragen an andere Anbieter bleiben unverändert.",
-    "pt": "### Command Code\n- Corrigimos os erros HTTP 400 recorrentes do Command Code quando o Claude Code inseria notificações entre resultados de ferramentas executadas em paralelo. Apenas as mensagens enviadas ao Command Code são reordenadas. O histórico local e as solicitações a outros provedores permanecem inalterados.",
-    "ru": "### Command Code\n- Исправлены повторяющиеся ошибки HTTP 400 в Command Code при вставке уведомлений Claude Code между результатами параллельных вызовов инструментов. Порядок меняется только при отправке в Command Code. Локальная история и запросы к другим поставщикам остаются без изменений.",
-    "vi": "### Command Code\n- Đã sửa lỗi HTTP 400 lặp lại khi Claude Code chèn thông báo giữa các kết quả gọi công cụ song song. Chỉ thay đổi thứ tự tin nhắn gửi tới Command Code. Lịch sử cục bộ và yêu cầu gửi đến các nhà cung cấp khác vẫn được giữ nguyên.",
-    "tr": "### Command Code\n- Claude Code paralel araç sonuçlarının arasına bildirim eklediğinde Command Code tarafında tekrarlanan HTTP 400 hatası giderildi. Yalnızca Command Code’a gönderilen iletiler yeniden sıralanır. Yerel geçmiş ve diğer sağlayıcılara giden istekler değişmez."
+    "zh-cn": "### Command Code\n- 修复 Command Code 的 DeepSeek V4.1 Flash 在工具读取图片后反复返回 HTTP 400 的问题。保留图片和本地历史，其他模型与供应商不受影响。",
+    "zh-tw": "### Command Code\n- 修正 Command Code 的 DeepSeek V4.1 Flash 在工具讀取圖片後反覆回傳 HTTP 400 的問題。保留圖片與本機歷史，其他模型和供應商不受影響。",
+    "en": "### Command Code\n- Fixed repeated HTTP 400 errors on Command Code’s DeepSeek V4.1 Flash after tools returned images. Images and local history are preserved. Other models and providers are unaffected.",
+    "ja": "### Command Code\n- Command Code の DeepSeek V4.1 Flash でツールが画像を返すと HTTP 400 が繰り返し発生する問題を修正しました。画像とローカル履歴は保持され、他のモデルやプロバイダーには影響しません。",
+    "ko": "### Command Code\n- Command Code의 DeepSeek V4.1 Flash에서 도구가 이미지를 반환한 후 HTTP 400 오류가 반복되는 문제를 수정했습니다. 이미지와 로컬 기록을 유지하며 다른 모델과 제공업체에는 영향을 주지 않습니다.",
+    "es": "### Command Code\n- Se corrigieron los errores HTTP 400 recurrentes de DeepSeek V4.1 Flash en Command Code al recibir imágenes de herramientas. Se conservan las imágenes y el historial local. Los demás modelos y proveedores no se ven afectados.",
+    "fr": "### Command Code\n- Correction des erreurs HTTP 400 répétées de DeepSeek V4.1 Flash sur Command Code après réception d’images via des outils. Les images et l’historique local sont conservés. Les autres modèles et fournisseurs restent inchangés.",
+    "de": "### Command Code\n- Wiederholte HTTP-400-Fehler bei DeepSeek V4.1 Flash über Command Code nach Werkzeugaufrufen mit Bildern behoben. Bilder und lokaler Verlauf bleiben erhalten. Andere Modelle und Anbieter sind nicht betroffen.",
+    "pt": "### Command Code\n- Corrigimos os erros HTTP 400 recorrentes do DeepSeek V4.1 Flash no Command Code quando ferramentas retornavam imagens. As imagens e o histórico local são preservados. Outros modelos e provedores não são afetados.",
+    "ru": "### Command Code\n- Исправлены повторяющиеся ошибки HTTP 400 в DeepSeek V4.1 Flash через Command Code после получения изображений от инструментов. Изображения и локальная история сохраняются. Другие модели и поставщики не затронуты.",
+    "vi": "### Command Code\n- Đã sửa lỗi HTTP 400 lặp lại trên DeepSeek V4.1 Flash của Command Code khi công cụ trả về hình ảnh. Hình ảnh và lịch sử cục bộ được giữ nguyên. Các mô hình và nhà cung cấp khác không bị ảnh hưởng.",
+    "tr": "### Command Code\n- Araçlar görüntü döndürdüğünde Command Code üzerindeki DeepSeek V4.1 Flash modelinde tekrarlanan HTTP 400 hatası giderildi. Görüntüler ve yerel geçmiş korunur. Diğer modeller ve sağlayıcılar etkilenmez."
   }
 }
