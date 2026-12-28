@@ -227,6 +227,51 @@ async fn native_candidate_receives_beta_grants_and_an_unmodified_body() {
 }
 
 #[tokio::test]
+async fn only_commandcode_reorders_interleaved_tool_results_on_the_wire() {
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let addr = capture_server(captured.clone()).await;
+    let mut state = AppState::for_tests().unwrap();
+    state.http_client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("api.commandcode.ai", addr)
+        .build()
+        .unwrap();
+    let mut native = stub_candidate("native");
+    native.model_id = "deepseek/deepseek-v4.1-flash".into();
+    let first = json!({"type":"tool_result","tool_use_id":"a","content":"one"});
+    let second = json!({"type":"tool_result","tool_use_id":"b","content":"two","is_error":true});
+    let note = json!({"type":"text","text":"notification","cache_control":{"type":"ephemeral"}});
+    let mut body = messages_body();
+    body["messages"] = json!([
+        {"role":"user","content":"start"},
+        {"role":"assistant","content":[
+            {"type":"tool_use","id":"a","name":"read","input":{}},
+            {"type":"tool_use","id":"b","name":"read","input":{}}
+        ]},
+        {"role":"user","content":[first]},
+        {"role":"user","content":[note]},
+        {"role":"user","content":[second]}
+    ]);
+    let mut expected = body.clone();
+    expected["messages"][3]["content"] = json!([second]);
+    expected["messages"][4]["content"] = json!([note]);
+    for (url, expected_body) in [
+        (
+            format!("http://api.commandcode.ai:{}", addr.port()),
+            &expected,
+        ),
+        (format!("http://{addr}"), &body),
+    ] {
+        native.anthropic_url = Some(url);
+        let response = send_native_messages(&state, &HeaderMap::new(), &native, body.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(&captured.lock().unwrap().body, expected_body);
+    }
+}
+
+#[tokio::test]
 async fn native_candidate_answers_without_openai_conversion() {
     let native_body = json!({
         "id": "msg_native",

@@ -9,8 +9,8 @@
 //   • POST /v1/messages            → ~/.echobird/claudedesktop.json
 //   • POST /claudecode/v1/messages → ~/.echobird/claudecode.json
 //
-// Both sides speak the same Anthropic Messages API. The only transformation is
-// model-id substitution: Claude Desktop hard-codes "claude-sonnet-4-*"
+// Both sides speak the same Anthropic Messages API. We apply provider-specific
+// compatibility fixes and substitute model IDs: Claude Desktop hard-codes "claude-sonnet-4-*"
 // / "claude-opus-*" / "claude-haiku-4-*" as the request model field,
 // but strict upstreams (Xiaomi MiMo, etc.) reject those names and
 // require their own real id (e.g. "mimo-v2.5-pro"). Smart upstreams
@@ -30,6 +30,7 @@ pub use messages_handler::{
 pub use server::AppState;
 
 pub(crate) mod billing_line;
+pub(crate) mod commandcode;
 mod messages_handler;
 mod server;
 
