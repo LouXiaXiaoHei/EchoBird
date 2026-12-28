@@ -58,10 +58,14 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install Rust 1.93
-        uses: dtolnay/rust-toolchain@1.93
-        with:
-          targets: aarch64-apple-darwin
+      # Install for the checked-out tag's rust-toolchain.toml, not the latest
+      # patch in the runner's default toolchain.
+      - name: Install ARM target for the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin
+          rustup target list --installed | grep -Fx aarch64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
